@@ -2,7 +2,9 @@
 ; Build: iscc installer\SimplePlayer.iss (after running scripts\build-release.ps1)
 
 #define MyAppName "SimplePlayer"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "SimplePlayer"
 #define MyAppExeName "simpleplayer.exe"
 

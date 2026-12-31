@@ -1,7 +1,8 @@
 ﻿param(
     [switch]$Zip,
     [switch]$Installer,
-    [switch]$Offline
+    [switch]$Offline,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,7 +71,14 @@ Write-Host "[2/3] Portable build ready: $PortableDir"
 if ($Zip) {
     $ZipPath = Join-Path $Root "dist\SimplePlayer-Portable-x64.zip"
     if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-    Compress-Archive -Path "$PortableDir\*" -DestinationPath $ZipPath
+    $ZipItems = @(
+        (Join-Path $PortableDir "simpleplayer.exe"),
+        (Join-Path $PortableDir "libmpv-2.dll"),
+        (Join-Path $PortableDir "THIRD_PARTY_LICENSES.txt")
+    )
+    $LicDir = Join-Path $PortableDir "licenses"
+    if (Test-Path $LicDir) { $ZipItems += $LicDir }
+    Compress-Archive -Path $ZipItems -DestinationPath $ZipPath
     Write-Host "      Created portable archive: $ZipPath"
 }
 
@@ -86,11 +94,15 @@ if ($Installer) {
         $IsccPath = $Iscc.Source
     }
     if (-not $IsccPath) {
-        Write-Warning "Inno Setup (ISCC.exe) が見つかりませんでした。Inno Setup 6 をインストール後、installer\SimplePlayer.iss をコンパイルしてください。"
-    } else {
-        Write-Host "[3/3] Compiling Inno Setup installer..."
-        & $IsccPath (Join-Path $Root "installer\SimplePlayer.iss")
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "      Installer ready in dist\installer"
+        throw "Inno Setup (ISCC.exe) が見つかりませんでした。Inno Setup 6 をインストール後、installer\SimplePlayer.iss をコンパイルしてください。"
     }
+    Write-Host "[3/3] Compiling Inno Setup installer..."
+    $IsccArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $IsccArgs += "/DMyAppVersion=$Version"
+    }
+    $IsccArgs += (Join-Path $Root "installer\SimplePlayer.iss")
+    & $IsccPath @IsccArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "      Installer ready in dist\installer"
 }
