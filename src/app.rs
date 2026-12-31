@@ -1,0 +1,8946 @@
+use crate::audio_meter::AudioVisualizer;
+use crate::config::*;
+use crate::dialogs;
+use crate::file_assoc;
+use crate::glass;
+use crate::glass_shader::GlassPassParams;
+use crate::image_viewer::{save_still_image_wic, DecodedStillImage, ImageCacheService, WM_APP_IMAGE_READY};
+use crate::metadata::{read_audio_metadata, AudioMeta};
+use crate::mpv_ffi::MpvApi;
+use crate::player::{
+    describe_audio_sample_fmt, describe_channels, describe_hdr_transfer,
+    describe_pixel_format_bits, format_aspect_ratio, format_bitrate_bps, format_duration_detail,
+    format_file_size, Player, PlayerNotification, WM_APP_MPV_RENDER, WM_APP_MPV_WAKEUP,
+};
+use crate::playlist::{classify_path, is_animated_image_ext, is_subtitle_path, MediaKind, Playlist};
+use crate::thumbnail::{ThumbnailService, WM_APP_THUMB_READY};
+use crate::ui_renderer::{
+    compute_audio_layout, compute_audio_top_buttons, compute_empty_layout,
+    generate_audio_canvas_bgra, HwndSurface, InWindowGlassCard, UiResources,
+};
+use crate::ui_state::*;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, ValidateRect, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE,
+    APPBARDATA, HDROP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const TIMER_HIDE_OVERLAY: usize = 1;
+const TIMER_SINGLE_CLICK: usize = 2;
+const TIMER_VIS: usize = 3;
+const TIMER_TOAST_HIDE: usize = 4;
+const TIMER_VSR_DEBOUNCE: usize = 5;
+const TIMER_SAVE_CONFIG: usize = 6;
+const TIMER_SUBMENU_CLOSE: usize = 7;
+const TIMER_ANIM: usize = 9;
+const TIMER_INFO_REFRESH: usize = 10;
+
+const WM_APP_SYNC_GEOM: u32 = 0x8000 + 103;
+const WM_APP_OPEN_DIALOG: u32 = 0x8000 + 104;
+const WM_APP_META_READY: u32 = 0x8000 + 105;
+
+const AUDIO_WIN_W: i32 = 516;
+const AUDIO_WIN_H: i32 = 188;
+const SETTINGS_WIN_W: i32 = 640;
+const SETTINGS_WIN_H: i32 = 560;
+const PLAYLIST_WIN_W: i32 = 340;
+const PLAYLIST_WIN_H: i32 = 420;
+const INFO_WIN_W: i32 = 420;
+const INFO_WIN_H: i32 = 500;
+const RESIZE_BORDER_DIP: f32 = 7.0;
+
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (lk, cv) = &*self.0;
+        if let Ok(mut d) = lk.lock() {
+            *d = true;
+            cv.notify_all();
+        }
+    }
+}
+
+struct MetaWorker {
+    req: Arc<(Mutex<Option<(u64, PathBuf)>>, Condvar)>,
+    result: Arc<Mutex<Option<(u64, AudioMeta)>>>,
+    shutdown: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MetaWorker {
+    fn new(notify_hwnd: HWND) -> Self {
+        let req = Arc::new((Mutex::new(None::<(u64, PathBuf)>), Condvar::new()));
+        let result = Arc::new(Mutex::new(None::<(u64, AudioMeta)>));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let req_w = Arc::clone(&req);
+        let res_w = Arc::clone(&result);
+        let sd_w = Arc::clone(&shutdown);
+        let done_w = Arc::clone(&done);
+        let raw_hwnd = notify_hwnd.0 as isize;
+        let thread = std::thread::Builder::new()
+            .name("sp-meta".into())
+            .spawn(move || {
+                let _done_guard = DoneGuard(done_w);
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                loop {
+                    let job = {
+                        let (lk, cv) = &*req_w;
+                        let mut g = match lk.lock() { Ok(v) => v, Err(_) => break };
+                        while g.is_none() && !sd_w.load(Ordering::Acquire) {
+                            g = match cv.wait(g) { Ok(v) => v, Err(_) => { if com_ok { unsafe { CoUninitialize(); } } return; } };
+                        }
+                        if sd_w.load(Ordering::Acquire) { break; }
+                        g.take()
+                    };
+                    let Some((gen, path)) = job else { continue };
+                    let meta = read_audio_metadata(&path);
+                    if sd_w.load(Ordering::Acquire) { break; }
+                    if let Ok(mut slot) = res_w.lock() {
+                        *slot = Some((gen, meta));
+                    }
+                    if raw_hwnd != 0 && !sd_w.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = PostMessageW(HWND(raw_hwnd as *mut c_void), WM_APP_META_READY, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                if com_ok {
+                    unsafe { CoUninitialize(); }
+                }
+            })
+            .ok();
+        Self { req, result, shutdown, done, thread }
+    }
+
+    fn request(&self, gen: u64, path: PathBuf) {
+        let (lk, cv) = &*self.req;
+        if let Ok(mut g) = lk.lock() {
+            *g = Some((gen, path));
+            cv.notify_one();
+        }
+    }
+
+    fn take_result(&self) -> Option<(u64, AudioMeta)> {
+        self.result.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn begin_shutdown(&self) {
+        let (lk, cv) = &*self.req;
+        if let Ok(mut g) = lk.lock() {
+            *g = None;
+            self.shutdown.store(true, Ordering::Release);
+            cv.notify_all();
+        } else {
+            self.shutdown.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+    }
+
+    fn shutdown_bounded(&mut self, timeout_ms: u64) {
+        self.begin_shutdown();
+        if self.thread.is_none() {
+            return;
+        }
+        let finished = 'wait: {
+            let (lk, cv) = &*self.done;
+            let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            match lk.lock() {
+                Ok(mut g) => {
+                    while !*g {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match cv.wait_timeout(g, rem) {
+                            Ok((ng, _)) => g = ng,
+                            Err(_) => break 'wait false,
+                        }
+                    }
+                    *g
+                }
+                Err(_) => false,
+            }
+        };
+        if let Some(h) = self.thread.take() {
+            if finished {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for MetaWorker {
+    fn drop(&mut self) {
+        self.shutdown_bounded(2000);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingDialog {
+    OpenMedia,
+    OpenSubtitle,
+    PickScreenshotDir,
+}
+
+/// Lock-free window flags readable from synchronous Win32 callbacks (WM_NCCALCSIZE / WM_NCHITTEST)
+/// without ever borrowing `APP_STATE`.
+struct WinFlags {
+    fullscreen: Cell<bool>,
+    in_audio_layout: Cell<bool>,
+    always_on_top: Cell<bool>,
+    main_hwnd: Cell<isize>,
+}
+
+impl WinFlags {
+    const fn new() -> Self {
+        Self {
+            fullscreen: Cell::new(false),
+            in_audio_layout: Cell::new(false),
+            always_on_top: Cell::new(false),
+            main_hwnd: Cell::new(0),
+        }
+    }
+}
+
+thread_local! {
+    static WIN_FLAGS: WinFlags = const { WinFlags::new() };
+    static APP_STATE: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
+}
+
+struct App {
+    main_hwnd: HWND,
+    canvas_hwnd: HWND,
+    video_hwnd: HWND,
+    top_title_hwnd: HWND,
+    top_chrome_hwnd: HWND,
+    bottom_hwnd: HWND,
+    thumb_hwnd: HWND,
+    toast_hwnd: HWND,
+    menu_hwnd: HWND,
+    submenu_hwnd: HWND,
+    settings_hwnd: HWND,
+    playlist_hwnd: HWND,
+    info_hwnd: HWND,
+    main_surf: HwndSurface,
+    top_title_surf: HwndSurface,
+    top_chrome_surf: HwndSurface,
+    bottom_surf: HwndSurface,
+    thumb_surf: HwndSurface,
+    toast_surf: HwndSurface,
+    menu_surf: HwndSurface,
+    submenu_surf: HwndSurface,
+    settings_surf: HwndSurface,
+    playlist_surf: HwndSurface,
+    info_surf: HwndSurface,
+    // Declare `player` strictly before `res` so `mpv_render_context_free` runs before `d3d` drops on unwind!
+    player: Option<Player>,
+    res: UiResources,
+    config: AppConfig,
+    config_path: PathBuf,
+    portable_mode: bool,
+    playlist: Playlist,
+    thumbs: Option<ThumbnailService>,
+    image_cache: Option<ImageCacheService>,
+    active_still_image: Option<Arc<DecodedStillImage>>,
+    image_gen: u64,
+    visualizer: AudioVisualizer,
+    audio_meta: AudioMeta,
+    meta_worker: Option<MetaWorker>,
+    meta_generation: u64,
+    ui: UiState,
+    pre_fs_rect: RECT,
+    pre_fs_maximized: bool,
+    saved_video_rect: RECT,
+    pending_fit_video: bool,
+    pending_subtitles: Vec<PathBuf>,
+    last_time_redraw: Instant,
+    last_drawn_sec: i64,
+    last_drawn_bar_x: i32,
+    last_drawn_bar_y: i32,
+    last_drawn_bar_w: i32,
+    left_down_pt: Option<(i32, i32)>,
+    left_dragged: bool,
+    pan_last_pt: Option<(i32, i32)>,
+    drag_hwnd_origin: Option<(HWND, i32, i32)>,
+    vis_timer_running: bool,
+    anim_timer_ms: u32,
+    high_res_timer_active: bool,
+    video_frame_valid: bool,
+    last_luma_sample: Instant,
+    last_backdrop_cap: Instant,
+    last_cursor_draw: Instant,
+    cursor_dirty: bool,
+    last_main_origin: POINT,
+    canvas_bg_key: Option<(bool, u32, u32, u64, UiTheme, EmptyBgStyle)>,
+    empty_bg_epoch: Instant,
+    sleep_inhibited: bool,
+    last_maximized: bool,
+    last_gpu_recovery: Option<Instant>,
+    last_playlist_close: Option<Instant>,
+    closing: bool,
+    loading_file: bool,
+    cursor_hidden: bool,
+    dirty_main: bool,
+    dirty_settings: bool,
+    dirty_playlist: bool,
+    dirty_info: bool,
+    dirty_menu: bool,
+    last_settings_draw: Instant,
+    last_playlist_draw: Instant,
+    last_info_draw: Instant,
+    art_swipe_down: Option<(f32, Instant)>,
+    art_swipe_dx: f32,
+    art_swipe_active: bool,
+    menu_screen_rect: RECT,
+    submenu_item_rects: Vec<RectF>,
+    pending_dialog: Option<PendingDialog>,
+}
+
+impl App {
+    #[inline]
+    fn is_unified_video(&self) -> bool {
+        self.player.as_ref().map(|p| p.is_d3d11_render()).unwrap_or(false)
+    }
+
+    fn playback(&self) -> crate::player::PlaybackState {
+        self.player
+            .as_ref()
+            .map(|p| p.state.clone())
+            .unwrap_or_default()
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        dpi_scale_for(self.main_hwnd)
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.main_hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+    }
+
+    fn client_screen_origin(&self) -> POINT {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = ClientToScreen(self.main_hwnd, &mut pt);
+        }
+        pt
+    }
+
+    fn is_maximized(&self) -> bool {
+        unsafe { IsZoomed(self.main_hwnd).as_bool() }
+    }
+
+    fn is_minimized(&self) -> bool {
+        unsafe { IsIconic(self.main_hwnd).as_bool() }
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        WIN_FLAGS.with(|f| f.fullscreen.get())
+    }
+
+    fn in_audio_layout(&self) -> bool {
+        WIN_FLAGS.with(|f| f.in_audio_layout.get())
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.player.as_ref().map(|p| p.state.loaded).unwrap_or(false)
+    }
+
+    fn is_audio_mode(&self) -> bool {
+        self.player
+            .as_ref()
+            .map(|p| p.state.loaded && p.state.media_kind == MediaKind::Audio)
+            .unwrap_or(false)
+    }
+
+    fn is_still_image(&self) -> bool {
+        self.player
+            .as_ref()
+            .map(|p| p.state.loaded && p.state.is_still_image)
+            .unwrap_or(false)
+    }
+
+    fn audio_window_size_px(&self) -> (i32, i32) {
+        let s = self.dpi_scale();
+        let min_w = (AUDIO_WIN_W as f32 * s).round() as i32;
+        let min_h = (AUDIO_WIN_H as f32 * s).round() as i32;
+        (
+            self.config.audio_window_w.max(min_w),
+            self.config.audio_window_h.max(min_h),
+        )
+    }
+
+    fn set_cursor_hidden(&mut self, hide: bool) {
+        if self.cursor_hidden == hide {
+            return;
+        }
+        self.cursor_hidden = hide;
+        unsafe {
+            let _ = ShowCursor(!hide);
+        }
+    }
+
+    fn is_wavy_active(&self) -> bool {
+        self.config.wavy_seekbar
+            && self.is_loaded()
+            && !self.is_still_image()
+            && self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false)
+            && (self.in_audio_layout() || self.ui.overlay_visible || self.ui.anim.overlay_alpha.value > 0.01)
+    }
+
+    fn is_audio_vis_active(&self) -> bool {
+        self.is_audio_mode()
+            && self.config.audio_visualizer
+            && !self.is_minimized()
+            && self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false)
+    }
+
+    fn current_monitor_work_area(&self) -> RECT {
+        monitor_work_for_window(self.main_hwnd)
+    }
+
+    fn current_monitor_full_area(&self) -> RECT {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let hmon = MonitorFromWindow(self.main_hwnd, MONITOR_DEFAULTTONEAREST);
+            let _ = GetMonitorInfoW(hmon, &mut mi);
+        }
+        mi.rcMonitor
+    }
+
+    fn owned_windows(&self) -> [HWND; 10] {
+        [
+            self.top_title_hwnd,
+            self.top_chrome_hwnd,
+            self.bottom_hwnd,
+            self.thumb_hwnd,
+            self.toast_hwnd,
+            self.menu_hwnd,
+            self.submenu_hwnd,
+            self.settings_hwnd,
+            self.playlist_hwnd,
+            self.info_hwnd,
+        ]
+    }
+
+    fn sync_z_order_all(&self) {
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.main_hwnd, z, 0, 0, 0, 0, flags);
+            for h in self.owned_windows() {
+                let _ = SetWindowPos(h, z, 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
+    /// Fast move-only repositioning via BeginDeferWindowPos (zero D2D redraws during window drag!).
+    fn reposition_floating_windows_only(&mut self) {
+        if self.ui.context_menu.is_some() {
+            self.close_menus();
+        }
+        if self.ui.seek_hover.active || self.ui.anim.thumb_alpha.value > 0.01 {
+            self.ui.seek_hover.active = false;
+            self.ui.anim.thumb_alpha.snap(0.0);
+            self.ui.anim.thumb_x_seeded = false;
+            unsafe {
+                let _ = ShowWindow(self.thumb_hwnd, SW_HIDE);
+            }
+        }
+        if self.is_minimized() {
+            return;
+        }
+        let (cw, ch) = self.client_size();
+        let s = self.dpi_scale();
+        let origin = self.client_screen_origin();
+        let dx = origin.x - self.last_main_origin.x;
+        let dy = origin.y - self.last_main_origin.y;
+        self.last_main_origin = origin;
+
+        if self.ui.toast_render_text().is_some() {
+            let mut tr = RECT::default();
+            if unsafe { GetWindowRect(self.toast_hwnd, &mut tr) }.is_ok() {
+                let tw = (tr.right - tr.left).max(1);
+                let th = (tr.bottom - tr.top).max(1);
+                let tx = origin.x + (cw - tw) / 2;
+                let ty = if self.in_audio_layout() {
+                    origin.y - th - (8.0 * s).round() as i32
+                } else {
+                    origin.y + (58.0 * s).round() as i32
+                };
+                let work = self.current_monitor_work_area();
+                let (cx, cy) = clamp_rect_to_work(tx, ty, tw, th, work);
+                unsafe {
+                    let _ = SetWindowPos(self.toast_hwnd, HWND::default(), cx, cy, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+                }
+            }
+        }
+
+        // Keep backdrop screen rect aligned 1:1 with the moved canvas_hwnd / video_hwnd in fallback modes
+        if dx != 0 || dy != 0 {
+            self.res.shift_backdrop_rect(dx, dy);
+        }
+
+        if !self.is_loaded() || self.in_audio_layout() || self.is_unified_video() {
+            return;
+        }
+        if (!self.ui.overlay_visible && self.ui.anim.overlay_alpha.value <= 0.01) || self.ui.settings.open {
+            return;
+        }
+        let lw = cw as f32 / s;
+
+        let chrome_lw = 188.0_f32;
+        let slide = self.ui.anim.overlay_slide.value;
+        let pad_top = 12.0_f32 - slide * 7.0;
+        let pad_side = 14.0_f32;
+        let chrome_px_w = (chrome_lw * s).round() as i32;
+        let chrome_x = origin.x + cw - chrome_px_w - (pad_side * s).round() as i32;
+        let top_y = origin.y + (pad_top * s).round() as i32;
+        let title_x = origin.x + (pad_side * s).round() as i32;
+
+        let is_still = self.is_still_image();
+        let max_bar_lw = (lw - 28.0).max(200.0);
+        let (bar_lw, bar_lh) = if is_still {
+            (max_bar_lw.min(440.0), 46.0_f32)
+        } else {
+            (max_bar_lw.min(1080.0), 76.0_f32)
+        };
+        let bar_px_w = (bar_lw * s).round() as i32;
+        let bar_px_h = (bar_lh * s).round() as i32;
+        let bar_x = origin.x + (cw - bar_px_w) / 2;
+        let bar_y = origin.y + ch - bar_px_h - ((16.0 - slide * 9.0) * s).round() as i32;
+        self.last_drawn_bar_x = bar_x;
+        self.last_drawn_bar_y = bar_y;
+        self.last_drawn_bar_w = bar_px_w;
+
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
+        unsafe {
+            if let Ok(hdwp) = BeginDeferWindowPos(3) {
+                if let Ok(hdwp) = DeferWindowPos(hdwp, self.top_title_hwnd, HWND::default(), title_x, top_y, 0, 0, flags) {
+                    if let Ok(hdwp) = DeferWindowPos(hdwp, self.top_chrome_hwnd, HWND::default(), chrome_x, top_y, 0, 0, flags) {
+                        if let Ok(hdwp) = DeferWindowPos(hdwp, self.bottom_hwnd, HWND::default(), bar_x, bar_y, 0, 0, flags) {
+                            let _ = EndDeferWindowPos(hdwp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_canvas_layer0(&mut self, pw: u32, ph: u32) {
+        let loaded = self.is_loaded();
+        let cover_id = if loaded {
+            self.audio_meta.cover.as_ref().map(|c| c.id).unwrap_or(0)
+        } else {
+            0
+        };
+        // Smooth Empty-state background is rendered on GPU (capped at 640px for low-power 60fps animation)
+        let (gw, gh) = if !loaded {
+            let max_dim = pw.max(ph).max(1) as f32;
+            let scale = (640.0 / max_dim).min(1.0);
+            let q = |v: u32| (((v.max(1) as f32 * scale) / 16.0).round() as u32 * 16).clamp(64, 640);
+            (q(pw), q(ph))
+        } else {
+            (pw.max(1), ph.max(1))
+        };
+        if !loaded {
+            if self.loading_file {
+                let key = (false, gw, gh, 0, self.config.ui_theme, EmptyBgStyle::SolidDark);
+                if self.canvas_bg_key == Some(key) && self.res.has_valid_canvas() {
+                    return;
+                }
+                if self.res.render_empty_bg_to_canvas(
+                    gw,
+                    gh,
+                    0.0,
+                    EmptyBgStyle::SolidDark,
+                    self.config.ui_theme,
+                ) {
+                    self.canvas_bg_key = Some(key);
+                }
+                return;
+            }
+            if self.config.empty_bg == EmptyBgStyle::AnimatedGradient {
+                let t = self
+                    .empty_bg_epoch
+                    .elapsed()
+                    .as_secs_f64()
+                    .rem_euclid(std::f64::consts::TAU * 64.0) as f32;
+                if self.res.render_empty_bg_to_canvas(
+                    gw,
+                    gh,
+                    t,
+                    EmptyBgStyle::AnimatedGradient,
+                    self.config.ui_theme,
+                ) {
+                    self.canvas_bg_key = None;
+                }
+                return;
+            }
+            let key = (false, gw, gh, 0, self.config.ui_theme, EmptyBgStyle::SolidDark);
+            if self.canvas_bg_key == Some(key) && self.res.has_valid_canvas() {
+                return;
+            }
+            if self.res.render_empty_bg_to_canvas(
+                gw,
+                gh,
+                0.0,
+                EmptyBgStyle::SolidDark,
+                self.config.ui_theme,
+            ) {
+                self.canvas_bg_key = Some(key);
+            }
+            return;
+        }
+        let key = (loaded, gw, gh, cover_id, self.config.ui_theme, self.config.empty_bg);
+        if self.canvas_bg_key == Some(key) && self.res.has_valid_canvas() {
+            return;
+        }
+        let bgra = generate_audio_canvas_bgra(
+            gw,
+            gh,
+            self.audio_meta.cover.as_ref(),
+            self.config.ui_theme,
+        );
+        if self.res.upload_canvas_layer0(&bgra, gw, gh) {
+            self.canvas_bg_key = Some(key);
+        }
+    }
+
+    fn invalidate_all_gpu_surfaces(&mut self) {
+        self.main_surf.invalidate();
+        self.top_title_surf.invalidate();
+        self.top_chrome_surf.invalidate();
+        self.bottom_surf.invalidate();
+        self.thumb_surf.invalidate();
+        self.toast_surf.invalidate();
+        self.menu_surf.invalidate();
+        self.submenu_surf.invalidate();
+        self.settings_surf.invalidate();
+        self.playlist_surf.invalidate();
+        self.info_surf.invalidate();
+    }
+
+    /// Recovers shared Direct3D11 / Direct2D / DirectComposition devices after GPU TDR / device loss.
+    /// Rate-limited to at most once every 1.5s so sustained failure can never spin CPU.
+    fn handle_gpu_failure(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_gpu_recovery {
+            if now.duration_since(prev).as_millis() < 1500 {
+                return;
+            }
+        }
+        self.last_gpu_recovery = Some(now);
+        self.video_frame_valid = false;
+        self.canvas_bg_key = None;
+        let was_unified = self.player.as_ref().map(|p| p.is_d3d11_render()).unwrap_or(false);
+        if was_unified {
+            if let Some(p) = self.player.as_mut() {
+                p.detach_d3d11_render_context();
+            }
+        }
+        self.res.invalidate_canvas();
+        self.invalidate_all_gpu_surfaces();
+        if self.res.recreate_gpu_devices() {
+            if was_unified {
+                if let (Some(p), Some(dev)) = (self.player.as_mut(), self.res.d3d.as_ref()) {
+                    let _ = p.reattach_d3d11_render_context(dev, self.main_hwnd);
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(self.main_hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            }
+            if self.ui.settings.open {
+                let s = dpi_scale_for(self.settings_hwnd);
+                let cfg = &self.config;
+                let cfg_str = self.config_path.to_string_lossy().into_owned();
+                let gp = GlassPassParams {
+                    corner_radius_dip: 18.0,
+                    style: cfg.glass_style,
+                    theme: cfg.ui_theme,
+                    light_backdrop: 0.0,
+                    surface_kind: 3,
+                    materialize: self.ui.anim.settings_alpha.value,
+                    opacity: self.ui.anim.settings_alpha.value,
+                    content_scale: self.ui.anim.settings_scale.value,
+                    cursor_dip: self.ui.anim.cur_settings,
+                    cursor_active: self.ui.anim.cur_settings_a.value,
+                    press_swell: 0.0,
+                    screen_rect: hwnd_client_screen_rect(self.settings_hwnd),
+                };
+                let res = &self.res;
+                let anim_ref = &self.ui.anim;
+                let st = &mut self.ui.settings;
+                let _ = self.settings_surf.draw(res, s, &gp, Some(anim_ref), |ctx, w, h, _| {
+                    ctx.draw_settings_window(w, h, cfg, &cfg_str, st);
+                });
+            }
+        }
+    }
+
+    fn apply_glass_style_all(&self) {
+        // Opaque main_hwnd uses native Windows 11 rounded corners in ALL modes (Empty/Audio/Video/Image)
+        let round_main = !self.is_fullscreen() && !self.is_maximized();
+        glass::apply_acrylic_glass(self.main_hwnd, round_main);
+        for h in [
+            self.top_title_hwnd,
+            self.top_chrome_hwnd,
+            self.bottom_hwnd,
+            self.thumb_hwnd,
+            self.toast_hwnd,
+            self.menu_hwnd,
+            self.submenu_hwnd,
+            self.settings_hwnd,
+            self.playlist_hwnd,
+            self.info_hwnd,
+        ] {
+            // Pure DirectComposition premultiplied-alpha surfaces: never enable DWMSBT_TRANSIENTWINDOW
+            // or 8px DWMWCP_ROUND, preventing inactive-gray slabs and 8px corner ears on Windows 11.
+            glass::apply_acrylic_glass(h, false);
+        }
+    }
+
+    fn hide_video_floating_bars(&mut self) {
+        self.ui.anim.overlay_alpha.snap(0.0);
+        self.ui.anim.overlay_slide.snap(1.0);
+        self.ui.anim.thumb_alpha.snap(0.0);
+        self.ui.anim.thumb_x_seeded = false;
+        self.ui.video_title_rect = None;
+        self.ui.video_info_btn_rect = None;
+        self.ui.video_chrome_rect = None;
+        self.ui.video_bottom_rect = None;
+        self.ui.video_thumb_rect = None;
+        self.ui.video_toast_rect = None;
+        self.hide_popup_bar_windows();
+        self.ensure_anim_timer();
+    }
+
+    fn hide_popup_bar_windows(&self) {
+        unsafe {
+            let _ = ShowWindow(self.top_title_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.top_chrome_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.bottom_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.thumb_hwnd, SW_HIDE);
+        }
+    }
+
+    fn any_floating_glass_visible(&self) -> bool {
+        self.ui.overlay_visible
+            || self.ui.anim.overlay_alpha.value > 0.01
+            || self.ui.settings.open
+            || self.ui.anim.settings_alpha.value > 0.01
+            || self.ui.context_menu.is_some()
+            || self.ui.toast_render_text().is_some()
+    }
+
+    /// Adaptive live-video backdrop capture cadence when falling back to `PrintWindow`.
+    fn video_capture_interval_ms(&self) -> u32 {
+        let (cw, ch) = self.client_size();
+        let px = (cw.max(1) as u64) * (ch.max(1) as u64);
+        if px <= 1_000_000 {
+            16
+        } else if px <= 2_200_000 {
+            25
+        } else {
+            33
+        }
+    }
+
+    fn set_high_res_timer(&mut self, enable: bool) {
+        if self.high_res_timer_active == enable {
+            return;
+        }
+        self.high_res_timer_active = enable;
+        unsafe {
+            if enable {
+                let _ = timeBeginPeriod(1);
+            } else {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+
+    /// Smart 100Hz/adaptive/0Hz animation & fallback live-refraction timer controller:
+    /// - 10ms (with `timeBeginPeriod(1)`) while any spring/fade/hover/drag animation is active
+    /// - 0Hz (completely idle!) in unified D3D11 video mode when no animations are running
+    /// - 16/25/33ms fallback polling ONLY when legacy `wid` mode is active
+    fn ensure_anim_timer(&mut self) {
+        let want_ms: u32 = if self.is_minimized() {
+            0
+        } else if self.ui.anim.is_animating()
+            || self.dirty_main
+            || self.dirty_settings
+            || self.dirty_playlist
+            || self.dirty_info
+            || self.dirty_menu
+            || self.cursor_dirty
+            || self.is_wavy_active()
+            || self.is_audio_vis_active()
+            || (self.is_unified_video() && self.res.has_canvas_luma_in_flight())
+        {
+            16
+        } else if !self.is_loaded() && !self.loading_file && self.config.empty_bg == EmptyBgStyle::AnimatedGradient {
+            16
+        } else if !self.is_unified_video()
+            && self.is_loaded()
+            && !self.in_audio_layout()
+            && !self.is_still_image()
+            && self.any_floating_glass_visible()
+            && self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false)
+        {
+            self.video_capture_interval_ms()
+        } else {
+            0
+        };
+        self.set_high_res_timer(want_ms == 16);
+        if want_ms == self.anim_timer_ms {
+            return;
+        }
+        self.anim_timer_ms = want_ms;
+        unsafe {
+            if want_ms == 0 {
+                let _ = KillTimer(self.main_hwnd, TIMER_ANIM);
+            } else {
+                self.ui.anim.last_tick = Instant::now();
+                let _ = SetTimer(self.main_hwnd, TIMER_ANIM, want_ms, None);
+            }
+        }
+    }
+
+    fn update_adaptive_luma_targets_video(&mut self, lw: f32, lh: f32) {
+        if self.config.ui_theme != UiTheme::LiquidGlass {
+            self.ui.anim.luma_title.set_target(0.0);
+            self.ui.anim.luma_chrome.set_target(0.0);
+            self.ui.anim.luma_bottom.set_target(0.0);
+            self.ui.anim.luma_toast.set_target(0.0);
+            return;
+        }
+        let hyst = |prev_target: f32, luma: f32| -> f32 {
+            let was_light = prev_target > 0.5;
+            if was_light {
+                if luma > 0.65 { 1.0 } else { 0.0 }
+            } else if luma > 0.75 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let l_title = self
+            .ui
+            .video_title_rect
+            .and_then(|r| self.res.sample_canvas_luma(r.x, r.y, r.w, r.h, lw, lh));
+        let l_chrome = self
+            .ui
+            .video_chrome_rect
+            .and_then(|r| self.res.sample_canvas_luma(r.x, r.y, r.w, r.h, lw, lh));
+        let top_luma = match (l_title, l_chrome) {
+            (Some(a), Some(b)) => Some((a + b) * 0.5),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(l) = top_luma {
+            let nt = hyst(self.ui.anim.luma_title.target, l);
+            self.ui.anim.luma_title.set_target(nt);
+            self.ui.anim.luma_chrome.set_target(nt);
+        }
+        if let Some(r) = self.ui.video_bottom_rect {
+            if let Some(l) = self.res.sample_canvas_luma(r.x, r.y, r.w, r.h, lw, lh) {
+                let nt = hyst(self.ui.anim.luma_bottom.target, l);
+                self.ui.anim.luma_bottom.set_target(nt);
+            }
+        }
+        if let Some(r) = self.ui.video_toast_rect {
+            if let Some(l) = self.res.sample_canvas_luma(r.x, r.y, r.w, r.h, lw, lh) {
+                let nt = hyst(self.ui.anim.luma_toast.target, l);
+                self.ui.anim.luma_toast.set_target(nt);
+            }
+        }
+    }
+
+    fn update_adaptive_luma_targets(&mut self) {
+        if self.config.ui_theme != UiTheme::LiquidGlass {
+            self.ui.anim.luma_title.set_target(0.0);
+            self.ui.anim.luma_chrome.set_target(0.0);
+            self.ui.anim.luma_bottom.set_target(0.0);
+            self.ui.anim.luma_toast.set_target(0.0);
+            return;
+        }
+        let hyst = |prev_target: f32, luma: f32| -> f32 {
+            let was_light = prev_target > 0.5;
+            if was_light {
+                if luma > 0.65 { 1.0 } else { 0.0 }
+            } else if luma > 0.75 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let l_title = if unsafe { IsWindowVisible(self.top_title_hwnd).as_bool() } {
+            self.res.sample_backdrop_luma(hwnd_client_screen_rect(self.top_title_hwnd))
+        } else {
+            None
+        };
+        let l_chrome = self.res.sample_backdrop_luma(hwnd_client_screen_rect(self.top_chrome_hwnd));
+        let top_luma = match (l_title, l_chrome) {
+            (Some(a), Some(b)) => Some((a + b) * 0.5),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(l) = top_luma {
+            let nt = hyst(self.ui.anim.luma_title.target, l);
+            self.ui.anim.luma_title.set_target(nt);
+            self.ui.anim.luma_chrome.set_target(nt);
+        }
+        if let Some(l) = self.res.sample_backdrop_luma(hwnd_client_screen_rect(self.bottom_hwnd)) {
+            let nt = hyst(self.ui.anim.luma_bottom.target, l);
+            self.ui.anim.luma_bottom.set_target(nt);
+        }
+        if let Some(l) = self.res.sample_backdrop_luma(hwnd_client_screen_rect(self.toast_hwnd)) {
+            let nt = hyst(self.ui.anim.luma_toast.target, l);
+            self.ui.anim.luma_toast.set_target(nt);
+        }
+    }
+
+    /// Unified zero-latency video + Liquid Glass compositor:
+    /// 1) `mpv` renders directly into `canvas_tex.raw_tex` (same `ID3D11Device`!).
+    /// 2) When overlays/toast are visible, runs 2-pass blur + non-blocking luma downsample.
+    /// 3) Draws all visible glass pills & D2D controls into `canvas_hwnd`'s single swapchain
+    ///    in the EXACT same command buffer -> 0.0 ms translucency latency!
+    fn draw_video_canvas(&mut self, force_mpv: bool) {
+        if self.is_minimized() || !self.is_loaded() || self.in_audio_layout() || !self.is_unified_video() {
+            return;
+        }
+        let (cw, ch) = self.client_size();
+        let pw = cw.max(1) as u32;
+        let ph = ch.max(1) as u32;
+        let s = self.dpi_scale();
+        let lw = pw as f32 / s;
+        let lh = ph as f32 / s;
+
+        let Some((raw_tex, reallocated)) = self.res.ensure_canvas_video_target(pw, ph) else {
+            self.handle_gpu_failure();
+            return;
+        };
+        if reallocated {
+            self.video_frame_valid = false;
+        }
+
+        let is_still = self.is_still_image();
+        let bars_visible = !self.ui.settings.open
+            && (self.ui.overlay_visible || self.ui.anim.overlay_alpha.value > 0.01);
+        let oa = self.ui.anim.overlay_alpha.value.clamp(0.0, 1.0);
+        let slide = self.ui.anim.overlay_slide.value;
+        let bar_pos = self.config.control_bar_pos;
+        let is_vert_bar = !is_still && bar_pos.is_vertical();
+
+        let title_str = self
+            .playlist
+            .current()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("SimplePlayer")
+            .to_string();
+        let pos_str = self.playlist.position_text();
+
+        let (title_rect, info_btn_rect, playlist_btn_rect, chrome_rect, bottom_rect) = if bars_visible {
+            let chrome_lw = 188.0_f32;
+            let chrome_lh = 36.0_f32;
+            let pad_top = 12.0_f32 - slide * 7.0;
+            let pad_side = 14.0_f32;
+            let chrome_r = RectF::new(lw - chrome_lw - pad_side, pad_top, chrome_lw, chrome_lh);
+
+            let pl_r = if !pos_str.is_empty() && lw >= 360.0 {
+                let pl_w = (self.res.measure_text_width_tabular(&pos_str, &self.res.fmt_small) + 32.0)
+                    .clamp(64.0, 124.0);
+                Some(RectF::new(chrome_r.x - 8.0 - pl_w, pad_top, pl_w, chrome_lh))
+            } else {
+                None
+            };
+
+            let right_after_pl = pl_r.map(|p| p.x).unwrap_or(chrome_r.x);
+            let info_r = if lw >= 300.0 {
+                Some(RectF::new(right_after_pl - 8.0 - chrome_lh, pad_top, chrome_lh, chrome_lh))
+            } else {
+                None
+            };
+
+            let right_edge = info_r.map(|p| p.x).unwrap_or(right_after_pl);
+            let avail_title_lw = right_edge - pad_side - 14.0;
+            let title_r = if self.config.show_title_pill && avail_title_lw >= 72.0 {
+                let upper = avail_title_lw.min(580.0);
+                let lower = 96.0_f32.min(upper);
+                let measured = self.res.measure_text_width(&title_str, &self.res.fmt_body_med) + 34.0;
+                Some(RectF::new(pad_side, pad_top, measured.clamp(lower, upper), chrome_lh))
+            } else {
+                None
+            };
+
+            let bar_r = if is_still {
+                let max_bar_lw = (lw - 28.0).max(200.0);
+                let (bar_lw, bar_lh) = (max_bar_lw.min(440.0), 46.0_f32);
+                RectF::new((lw - bar_lw) * 0.5, lh - bar_lh - (16.0 - slide * 9.0), bar_lw, bar_lh)
+            } else {
+                match bar_pos {
+                    ControlBarPosition::Bottom => {
+                        let max_bar_lw = (lw - 28.0).max(200.0);
+                        let (bar_lw, bar_lh) = (max_bar_lw.min(1080.0), 76.0_f32);
+                        RectF::new((lw - bar_lw) * 0.5, lh - bar_lh - (16.0 - slide * 9.0), bar_lw, bar_lh)
+                    }
+                    ControlBarPosition::Top => {
+                        let max_bar_lw = (lw - 28.0).max(200.0);
+                        let (bar_lw, bar_lh) = (max_bar_lw.min(1080.0), 76.0_f32);
+                        RectF::new((lw - bar_lw) * 0.5, 56.0 - slide * 7.0, bar_lw, bar_lh)
+                    }
+                    ControlBarPosition::Left => {
+                        let bar_lw = 72.0_f32;
+                        let avail_h = (lh - 68.0).max(180.0);
+                        let bar_lh = avail_h.min(760.0);
+                        let by = 52.0 + (avail_h - bar_lh) * 0.5;
+                        RectF::new(14.0 - slide * 9.0, by, bar_lw, bar_lh)
+                    }
+                    ControlBarPosition::Right => {
+                        let bar_lw = 72.0_f32;
+                        let avail_h = (lh - 68.0).max(180.0);
+                        let bar_lh = avail_h.min(760.0);
+                        let by = 52.0 + (avail_h - bar_lh) * 0.5;
+                        RectF::new(lw - bar_lw - (14.0 - slide * 9.0), by, bar_lw, bar_lh)
+                    }
+                }
+            };
+            (title_r, info_r, pl_r, Some(chrome_r), Some(bar_r))
+        } else {
+            (None, None, None, None, None)
+        };
+
+        let thumb_visible = bars_visible
+            && self.config.thumbnail_preview
+            && !is_still
+            && (self.ui.seek_hover.active || self.ui.anim.thumb_alpha.value > 0.01);
+        let thumb_data = if thumb_visible { self.ui.seek_hover.thumb.clone() } else { None };
+        let ta_thumb = (self.ui.anim.thumb_alpha.value * oa).clamp(0.0, 1.0);
+        let thumb_rect = if let (true, Some(br)) = (thumb_visible, bottom_rect) {
+            let (tw_dip, th_dip) = if let Some(im) = thumb_data.as_ref() {
+                (im.width as f32 + 12.0, im.height as f32 + 34.0)
+            } else {
+                (68.0, 28.0)
+            };
+            if is_vert_bar {
+                let target_hy = self.ui.seek_hover.hover_y;
+                if !self.ui.anim.thumb_x_seeded {
+                    self.ui.anim.thumb_x.snap(target_hy);
+                    self.ui.anim.thumb_x_seeded = true;
+                } else {
+                    self.ui.anim.thumb_x.set_target(target_hy);
+                }
+                let ty_abs = (br.y + self.ui.anim.thumb_x.value - th_dip * 0.5)
+                    .clamp(br.y, (br.bottom() - th_dip).max(br.y));
+                let tx_abs = if bar_pos == ControlBarPosition::Left {
+                    br.right() + (12.0 - (1.0 - ta_thumb) * 5.0)
+                } else {
+                    br.x - tw_dip - (12.0 - (1.0 - ta_thumb) * 5.0)
+                };
+                Some(RectF::new(tx_abs, ty_abs, tw_dip, th_dip))
+            } else {
+                let target_hx = self.ui.seek_hover.hover_x;
+                if !self.ui.anim.thumb_x_seeded {
+                    self.ui.anim.thumb_x.snap(target_hx);
+                    self.ui.anim.thumb_x_seeded = true;
+                } else {
+                    self.ui.anim.thumb_x.set_target(target_hx);
+                }
+                let tx_abs = (br.x + self.ui.anim.thumb_x.value - tw_dip * 0.5)
+                    .clamp(br.x, (br.right() - tw_dip).max(br.x));
+                let ty_abs = if bar_pos == ControlBarPosition::Top {
+                    br.bottom() + (12.0 - (1.0 - ta_thumb) * 5.0)
+                } else {
+                    br.y - th_dip - (12.0 - (1.0 - ta_thumb) * 5.0)
+                };
+                Some(RectF::new(tx_abs, ty_abs, tw_dip, th_dip))
+            }
+        } else {
+            None
+        };
+
+        let toast_txt = self.ui.toast_render_text().map(str::to_string);
+        let ta_toast = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
+        let ts_toast = self.ui.anim.toast_scale.value;
+        let toast_base_y = if !is_still && bars_visible && bar_pos == ControlBarPosition::Top {
+            142.0
+        } else {
+            58.0
+        };
+        let toast_rect = toast_txt.as_ref().map(|txt| {
+            let max_tw = (lw - 28.0).clamp(96.0, 360.0);
+            let tw_dip = (self.res.measure_text_width(txt, &self.res.fmt_small) + 34.0).clamp(96.0, max_tw);
+            let th_dip = 32.0_f32;
+            let tx = (lw - tw_dip) * 0.5;
+            let ty = toast_base_y - (1.0 - ta_toast) * 5.0;
+            RectF::new(tx, ty, tw_dip, th_dip)
+        });
+
+        self.ui.video_title_rect = title_rect;
+        self.ui.video_info_btn_rect = info_btn_rect;
+        self.ui.video_playlist_btn_rect = playlist_btn_rect;
+        self.ui.video_chrome_rect = chrome_rect;
+        self.ui.video_bottom_rect = bottom_rect;
+        self.ui.video_thumb_rect = thumb_rect;
+        self.ui.video_toast_rect = toast_rect;
+
+        if !bars_visible {
+            self.ui.hits_chrome.clear();
+            self.ui.hits_bottom.clear();
+        }
+
+        let need_blur = self.config.ui_theme != UiTheme::Solid
+            && (title_rect.is_some()
+                || info_btn_rect.is_some()
+                || playlist_btn_rect.is_some()
+                || chrome_rect.is_some()
+                || bottom_rect.is_some()
+                || thumb_rect.is_some()
+                || toast_rect.is_some());
+        let dyn_opt = self.config.dynamic_transparency;
+        let video_paused = self
+            .player
+            .as_ref()
+            .map(|p| p.state.paused || p.state.eof_reached)
+            .unwrap_or(false);
+        let update_luma = self.last_luma_sample.elapsed().as_millis() >= 66;
+
+        let mut rendered_mpv = false;
+        if let Some(img) = self.active_still_image.as_ref() {
+            drop(raw_tex);
+            let (zoom, pan_x, pan_y) = self
+                .player
+                .as_ref()
+                .map(|p| (p.state.zoom, p.state.pan_x, p.state.pan_y))
+                .unwrap_or((0.0, 0.0, 0.0));
+            let ok = self.res.render_still_image_to_canvas(
+                pw,
+                ph,
+                img.id,
+                img.width,
+                img.height,
+                &img.pbgra,
+                zoom,
+                pan_x,
+                pan_y,
+                need_blur,
+                need_blur && (update_luma || !self.video_frame_valid),
+                dyn_opt,
+            );
+            if ok {
+                self.video_frame_valid = true;
+                if need_blur && update_luma {
+                    self.last_luma_sample = Instant::now();
+                    self.update_adaptive_luma_targets_video(lw, lh);
+                }
+            }
+        } else {
+            let need_poll = self.player.as_ref().map(|p| p.poll_render_update()).unwrap_or(false);
+            if force_mpv || reallocated || !self.video_frame_valid || need_poll {
+                if let (Some(p), Some(d3d_ctx)) = (self.player.as_ref(), self.res.d3d_ctx.as_ref()) {
+                    rendered_mpv = p.render_d3d11_frame(&raw_tex, d3d_ctx);
+                    if rendered_mpv {
+                        self.video_frame_valid = true;
+                    }
+                }
+            }
+            drop(raw_tex);
+
+            let update_mpv_luma = need_poll || update_luma;
+            if rendered_mpv {
+                let _ = self.res.finalize_canvas_video_frame(need_blur, update_mpv_luma);
+                if need_blur && update_mpv_luma {
+                    self.last_luma_sample = Instant::now();
+                    self.update_adaptive_luma_targets_video(lw, lh);
+                }
+            } else if need_blur {
+                if !self.res.has_canvas_blur() {
+                    let _ = self.res.ensure_canvas_blur(true);
+                    self.last_luma_sample = Instant::now();
+                    self.update_adaptive_luma_targets_video(lw, lh);
+                } else if dyn_opt && video_paused {
+                    // Static paused frame with valid blur: skip redundant blur/luma work
+                } else if self.res.has_canvas_luma_in_flight() {
+                    if self.res.poll_canvas_luma_only() {
+                        self.update_adaptive_luma_targets_video(lw, lh);
+                    }
+                } else if update_mpv_luma {
+                    self.last_luma_sample = Instant::now();
+                    self.update_adaptive_luma_targets_video(lw, lh);
+                }
+            }
+        }
+
+        let main_rc = hwnd_client_screen_rect(self.main_hwnd);
+        let style = self.config.glass_style;
+        let theme = self.config.ui_theme;
+        let swell = self.ui.anim.press_swell.value;
+        let mut cards: Vec<InWindowGlassCard> = Vec::with_capacity(6);
+        if let Some(r) = title_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: 18.0,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_title.value,
+                    surface_kind: 4,
+                    materialize: oa,
+                    opacity: oa,
+                    content_scale: 1.0,
+                    cursor_dip: (r.x + self.ui.anim.cur_title.0, r.y + self.ui.anim.cur_title.1),
+                    cursor_active: self.ui.anim.cur_title_a.value,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = info_btn_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: r.h * 0.5,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_chrome.value,
+                    surface_kind: 4,
+                    materialize: oa,
+                    opacity: oa,
+                    content_scale: 1.0,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = playlist_btn_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: 18.0,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_chrome.value,
+                    surface_kind: 4,
+                    materialize: oa,
+                    opacity: oa,
+                    content_scale: 1.0,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = chrome_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: 18.0,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_chrome.value,
+                    surface_kind: 4,
+                    materialize: oa,
+                    opacity: oa,
+                    content_scale: 1.0,
+                    cursor_dip: (r.x + self.ui.anim.cur_chrome.0, r.y + self.ui.anim.cur_chrome.1),
+                    cursor_active: self.ui.anim.cur_chrome_a.value,
+                    press_swell: swell,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = bottom_rect {
+            let rad = if is_still { 23.0 } else { 22.0 };
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: rad,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_bottom.value,
+                    surface_kind: 4,
+                    materialize: oa,
+                    opacity: oa,
+                    content_scale: 1.0,
+                    cursor_dip: (r.x + self.ui.anim.cur_bottom.0, r.y + self.ui.anim.cur_bottom.1),
+                    cursor_active: self.ui.anim.cur_bottom_a.value,
+                    press_swell: swell,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = thumb_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: 14.0,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_bottom.value,
+                    surface_kind: 4,
+                    materialize: ta_thumb,
+                    opacity: ta_thumb,
+                    content_scale: 0.94 + ta_thumb * 0.06,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+        if let Some(r) = toast_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: 16.0,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_toast.value,
+                    surface_kind: 4,
+                    materialize: ta_toast,
+                    opacity: ta_toast,
+                    content_scale: ts_toast,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+
+        let Some(player) = self.player.as_ref() else { return };
+        let pb = &player.state;
+        let aot = self.config.always_on_top;
+        let settings_open = self.ui.settings.open;
+        let maximized = self.is_maximized();
+        let fs = self.is_fullscreen();
+        let has_prev = self.playlist.has_prev() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
+        let has_next = self.playlist.has_next() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
+        let time_sec = self.ui.seek_hover.time_sec;
+        let playlist_open = self.ui.playlist_panel.open;
+        let info_open = self.ui.info_panel.open;
+        let cfg = &self.config;
+        let anim_snap = self.ui.anim.clone();
+        let res = &mut self.res;
+        let ui = &mut self.ui;
+
+        let ok = self.main_surf.draw_opaque_canvas(res, s, &cards, None, Some(&anim_snap), |ctx, _w, _h, cache| {
+            if let Some(r) = title_rect {
+                ctx.with_pill_transform(r, anim_snap.luma_title.value, oa, 1.0, |pctx| {
+                    pctx.draw_top_title_pill(r.w, r.h, &title_str, "", style);
+                });
+            }
+            let mut chrome_hits_all: Vec<HitBox> = Vec::new();
+            if let Some(r) = info_btn_rect {
+                let mut info_hits = Vec::new();
+                let info_hov = ui.hovered_chrome.as_ref() == Some(&HitId::BtnMediaInfo);
+                ctx.with_pill_transform(r, anim_snap.luma_chrome.value, oa, 1.0, |pctx| {
+                    pctx.draw_top_info_pill(r.w, r.h, info_open, info_hov, style, &mut info_hits);
+                });
+                for mut hb in info_hits {
+                    hb.rect.x += r.x;
+                    hb.rect.y += r.y;
+                    chrome_hits_all.push(hb);
+                }
+            }
+            if let Some(r) = playlist_btn_rect {
+                let mut pl_hits = Vec::new();
+                let pl_hov = ui.hovered_chrome.as_ref() == Some(&HitId::BtnPlaylist);
+                ctx.with_pill_transform(r, anim_snap.luma_chrome.value, oa, 1.0, |pctx| {
+                    pctx.draw_top_playlist_pill(r.w, r.h, &pos_str, playlist_open, pl_hov, style, &mut pl_hits);
+                });
+                for mut hb in pl_hits {
+                    hb.rect.x += r.x;
+                    hb.rect.y += r.y;
+                    chrome_hits_all.push(hb);
+                }
+            }
+            if let Some(r) = chrome_rect {
+                let mut local_hits = Vec::new();
+                ctx.with_pill_transform(r, anim_snap.luma_chrome.value, oa, 1.0, |pctx| {
+                    pctx.draw_top_chrome_pill(
+                        r.w,
+                        r.h,
+                        aot,
+                        settings_open,
+                        maximized,
+                        style,
+                        ui.hovered_chrome.as_ref(),
+                        &mut local_hits,
+                    );
+                });
+                for mut hb in local_hits {
+                    hb.rect.x += r.x;
+                    hb.rect.y += r.y;
+                    chrome_hits_all.push(hb);
+                }
+            }
+            ui.hits_chrome = chrome_hits_all;
+            if let Some(r) = bottom_rect {
+                ctx.with_pill_transform(r, anim_snap.luma_bottom.value, oa, 1.0, |pctx| {
+                    if pb.is_still_image {
+                        pctx.draw_image_bottom_capsule(r.w, r.h, pb, style, fs, has_prev, has_next, ui);
+                    } else if is_vert_bar {
+                        pctx.draw_video_vertical_capsule(r.w, r.h, pb, cfg, fs, has_prev, has_next, ui);
+                    } else {
+                        pctx.draw_video_bottom_capsule(r.w, r.h, pb, cfg, fs, has_prev, has_next, ui);
+                    }
+                });
+                if !pb.is_still_image {
+                    ui.seek_bar_rect.x += r.x;
+                    ui.seek_bar_rect.y += r.y;
+                    if ui.volume_bar_rect.w > 0.0 && ui.volume_bar_rect.h > 0.0 {
+                        ui.volume_bar_rect.x += r.x;
+                        ui.volume_bar_rect.y += r.y;
+                    }
+                }
+                for hb in &mut ui.hits_bottom {
+                    hb.rect.x += r.x;
+                    hb.rect.y += r.y;
+                }
+            }
+            if let Some(r) = thumb_rect {
+                ctx.with_pill_transform(r, anim_snap.luma_bottom.value, ta_thumb, 0.94 + ta_thumb * 0.06, |pctx| {
+                    pctx.draw_thumb_preview_window(r.w, r.h, time_sec, thumb_data.as_deref(), style, cache);
+                });
+            }
+            if let (Some(r), Some(txt)) = (toast_rect, toast_txt.as_deref()) {
+                ctx.with_pill_transform(r, anim_snap.luma_toast.value, ta_toast, ts_toast, |pctx| {
+                    pctx.draw_toast_window(r.w, r.h, txt, style);
+                });
+            }
+        });
+
+        if rendered_mpv && ok {
+            if let Some(p) = self.player.as_ref() {
+                p.report_d3d11_swap();
+            }
+        }
+        if !ok {
+            self.handle_gpu_failure();
+        } else if self.ui.anim.is_animating() || self.res.has_canvas_luma_in_flight() {
+            self.ensure_anim_timer();
+        }
+    }
+
+    /// Captures live video (`PrintWindow` fallback ONLY when legacy `wid` mode is active).
+    /// Unified D3D11 video mode never scrapes DWM/desktop.
+    fn refresh_backdrop_if_needed(&mut self, force: bool) {
+        if self.is_minimized() || !self.is_loaded() || self.in_audio_layout() || self.is_unified_video() {
+            return;
+        }
+        if !self.any_floating_glass_visible() {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(self.last_backdrop_cap).as_millis() as u64;
+        let cap_ms = self.video_capture_interval_ms() as u64;
+        if !force && elapsed_ms < cap_ms.saturating_sub(4) {
+            return;
+        }
+        self.last_backdrop_cap = now;
+
+        if self.res.capture_video_backdrop(self.video_hwnd) {
+            self.update_adaptive_luma_targets();
+        } else if self.config.ui_theme != UiTheme::LiquidGlass {
+            self.update_adaptive_luma_targets();
+        }
+    }
+
+    fn on_anim_tick(&mut self) {
+        if self.is_minimized() {
+            self.dirty_main = false;
+            self.dirty_settings = false;
+            self.dirty_playlist = false;
+            self.dirty_info = false;
+            self.dirty_menu = false;
+            self.cursor_dirty = false;
+            self.ensure_anim_timer();
+            return;
+        }
+        // Expire toast smoothly into dissolve
+        if self.ui.toast.is_some() && self.ui.toast_active().is_none() {
+            self.ui.anim.toast_alpha.set_target(0.0);
+            self.ui.anim.toast_scale.set_target(0.95);
+        }
+
+        let wavy_target = self.is_wavy_active();
+        self.ui.anim.seek_wave_amp.set_target(if wavy_target { 1.0 } else { 0.0 });
+        let _anim_active = self.ui.anim.tick();
+        let wavy_vis = wavy_target && self.ui.anim.seek_wave_amp.value > 0.01;
+
+        let vis_active = self.is_audio_vis_active()
+            && self.player.as_ref().map(|p| !p.state.muted).unwrap_or(false);
+        let mut vis_dirty = false;
+        if self.in_audio_layout() && self.config.audio_visualizer {
+            if vis_active
+                || self.visualizer.bars.iter().any(|&v| v > 0.004)
+                || self.visualizer.spectrum.iter().any(|&v| v > 0.004)
+                || self.visualizer.waveform.iter().any(|&v| v.abs() > 0.004)
+            {
+                self.visualizer.tick(vis_active, self.config.audio_vis_style);
+                vis_dirty = true;
+            }
+        }
+
+        let need_main = self.dirty_main
+            || self.cursor_dirty
+            || vis_dirty
+            || self.ui.anim.is_main_animating()
+            || wavy_vis
+            || (!self.is_loaded() && !self.loading_file && self.config.empty_bg == EmptyBgStyle::AnimatedGradient)
+            || (self.is_unified_video() && self.res.has_canvas_luma_in_flight());
+        let need_settings = self.dirty_settings || self.ui.anim.is_settings_animating();
+        let need_playlist = self.dirty_playlist || self.ui.anim.is_playlist_animating();
+        let need_info = self.dirty_info || self.ui.anim.is_info_animating();
+        let need_menu = self.dirty_menu || self.ui.anim.is_menu_animating();
+        self.dirty_main = false;
+        self.dirty_settings = false;
+        self.dirty_playlist = false;
+        self.dirty_info = false;
+        self.dirty_menu = false;
+        self.cursor_dirty = false;
+
+        // Complete smooth hides once opacity reaches 0
+        if !self.ui.overlay_visible && self.ui.anim.overlay_alpha.value <= 0.01 {
+            self.hide_video_floating_bars();
+        }
+        if !self.ui.settings.open && self.ui.anim.settings_alpha.value <= 0.01 {
+            unsafe {
+                let _ = ShowWindow(self.settings_hwnd, SW_HIDE);
+            }
+        }
+        if !self.ui.playlist_panel.open && self.ui.anim.playlist_alpha.value <= 0.01 {
+            unsafe {
+                let _ = ShowWindow(self.playlist_hwnd, SW_HIDE);
+            }
+        }
+        if !self.ui.info_panel.open && self.ui.anim.info_alpha.value <= 0.01 {
+            unsafe {
+                let _ = ShowWindow(self.info_hwnd, SW_HIDE);
+            }
+        }
+        if self.ui.toast.is_some()
+            && self.ui.toast_active().is_none()
+            && self.ui.anim.toast_alpha.value <= 0.01
+        {
+            self.ui.toast = None;
+            unsafe {
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+        }
+        if !self.ui.seek_hover.active && self.ui.anim.thumb_alpha.value <= 0.01 {
+            self.ui.anim.thumb_x_seeded = false;
+            unsafe {
+                let _ = ShowWindow(self.thumb_hwnd, SW_HIDE);
+            }
+        }
+
+        let (cw, ch) = self.client_size();
+        let s = self.dpi_scale();
+        let origin = self.client_screen_origin();
+
+        if !self.is_loaded() || self.in_audio_layout() {
+            if need_main {
+                self.refresh_backdrop_if_needed(false);
+                self.draw_main_window();
+                if self.ui.toast_render_text().is_some() {
+                    self.position_and_draw_toast(origin, cw, s);
+                }
+            }
+            if need_settings && (self.ui.settings.open || self.ui.anim.settings_alpha.value > 0.01) {
+                self.draw_settings();
+            }
+            if need_playlist && (self.ui.playlist_panel.open || self.ui.anim.playlist_alpha.value > 0.01) {
+                self.draw_playlist_panel();
+            }
+            if need_info && (self.ui.info_panel.open || self.ui.anim.info_alpha.value > 0.01) {
+                self.draw_info_panel();
+            }
+            if need_menu && self.ui.context_menu.is_some() {
+                self.draw_menu();
+                self.draw_submenu();
+            }
+            self.ensure_anim_timer();
+            return;
+        }
+
+        if self.is_unified_video() {
+            if need_main {
+                self.draw_video_canvas(false);
+            }
+            if need_settings && (self.ui.settings.open || self.ui.anim.settings_alpha.value > 0.01) {
+                self.draw_settings();
+            }
+            if need_playlist && (self.ui.playlist_panel.open || self.ui.anim.playlist_alpha.value > 0.01) {
+                self.draw_playlist_panel();
+            }
+            if need_info && (self.ui.info_panel.open || self.ui.anim.info_alpha.value > 0.01) {
+                self.draw_info_panel();
+            }
+            if need_menu && self.ui.context_menu.is_some() {
+                self.draw_menu();
+                self.draw_submenu();
+            }
+            self.ensure_anim_timer();
+            return;
+        }
+
+        // Legacy `wid` Video / Image mode fallback
+        self.refresh_backdrop_if_needed(false);
+
+        if need_main && (self.ui.overlay_visible || self.ui.anim.overlay_alpha.value > 0.01) && !self.ui.settings.open {
+            // Apply silky vertical entrance/exit slide while overlay_slide spring is moving
+            if self.ui.anim.overlay_slide.is_active() || self.ui.anim.overlay_alpha.is_active() {
+                let lw = cw as f32 / s;
+                let slide = self.ui.anim.overlay_slide.value;
+                let chrome_lw = 188.0_f32;
+                let pad_top = 12.0_f32 - slide * 7.0;
+                let pad_side = 14.0_f32;
+                let chrome_px_w = (chrome_lw * s).round() as i32;
+                let chrome_x = origin.x + cw - chrome_px_w - (pad_side * s).round() as i32;
+                let top_y = origin.y + (pad_top * s).round() as i32;
+                let title_x = origin.x + (pad_side * s).round() as i32;
+                let is_still = self.is_still_image();
+                let max_bar_lw = (lw - 28.0).max(200.0);
+                let (bar_lw, bar_lh) = if is_still {
+                    (max_bar_lw.min(440.0), 46.0_f32)
+                } else {
+                    (max_bar_lw.min(1080.0), 76.0_f32)
+                };
+                let bar_px_w = (bar_lw * s).round() as i32;
+                let bar_px_h = (bar_lh * s).round() as i32;
+                let bar_x = origin.x + (cw - bar_px_w) / 2;
+                let bar_y = origin.y + ch - bar_px_h - ((16.0 - slide * 9.0) * s).round() as i32;
+                self.last_drawn_bar_x = bar_x;
+                self.last_drawn_bar_y = bar_y;
+                self.last_drawn_bar_w = bar_px_w;
+                let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
+                unsafe {
+                    if let Ok(hdwp) = BeginDeferWindowPos(3) {
+                        if let Ok(hdwp) = DeferWindowPos(hdwp, self.top_title_hwnd, HWND::default(), title_x, top_y, 0, 0, flags) {
+                            if let Ok(hdwp) = DeferWindowPos(hdwp, self.top_chrome_hwnd, HWND::default(), chrome_x, top_y, 0, 0, flags) {
+                                if let Ok(hdwp) = DeferWindowPos(hdwp, self.bottom_hwnd, HWND::default(), bar_x, bar_y, 0, 0, flags) {
+                                    let _ = EndDeferWindowPos(hdwp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.draw_top_bars();
+            self.draw_bottom_bar();
+            if self.ui.seek_hover.active || self.ui.anim.thumb_alpha.value > 0.01 {
+                self.position_and_draw_thumb(self.last_drawn_bar_x, self.last_drawn_bar_y, self.last_drawn_bar_w, s);
+            }
+        }
+        if need_main && self.ui.toast_render_text().is_some() {
+            self.position_and_draw_toast(origin, cw, s);
+        }
+        if need_settings && (self.ui.settings.open || self.ui.anim.settings_alpha.value > 0.01) {
+            self.draw_settings();
+        }
+        if need_playlist && (self.ui.playlist_panel.open || self.ui.anim.playlist_alpha.value > 0.01) {
+            self.draw_playlist_panel();
+        }
+        if need_info && (self.ui.info_panel.open || self.ui.anim.info_alpha.value > 0.01) {
+            self.draw_info_panel();
+        }
+        if need_menu && self.ui.context_menu.is_some() {
+            self.draw_menu();
+            self.draw_submenu();
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn sync_floating_geometry_and_draw(&mut self) {
+        self.update_vis_timer();
+        if self.is_minimized() {
+            self.hide_video_floating_bars();
+            unsafe {
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+            return;
+        }
+
+        let cur_max = self.is_maximized();
+        if cur_max != self.last_maximized {
+            self.last_maximized = cur_max;
+            self.apply_glass_style_all();
+        }
+
+        let (cw, ch) = self.client_size();
+        let s = self.dpi_scale();
+        let lw = cw as f32 / s;
+        let origin = self.client_screen_origin();
+        self.last_main_origin = origin;
+
+        if !self.is_loaded() || self.in_audio_layout() {
+            unsafe {
+                let _ = ShowWindow(self.video_hwnd, SW_HIDE);
+                let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
+                let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+            }
+            if self.ui.toast_render_text().is_some() {
+                self.ui.anim.luma_toast.set_target(0.0);
+            } else {
+                self.ui.anim.luma_toast.snap(0.0);
+            }
+            self.hide_video_floating_bars();
+            self.draw_main_window();
+            if self.ui.settings.open {
+                self.draw_settings();
+            }
+            self.position_and_draw_toast(origin, cw, s);
+            self.ensure_anim_timer();
+            return;
+        }
+
+        if self.is_unified_video() {
+            unsafe {
+                let _ = ShowWindow(self.video_hwnd, SW_HIDE);
+                let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
+                let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+            self.hide_popup_bar_windows();
+            if let Some(p) = self.player.as_mut() {
+                p.set_viewport_size(cw, ch);
+            }
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, TIMER_VSR_DEBOUNCE, 180, None);
+            }
+            if self.ui.overlay_visible && !self.ui.settings.open && self.ui.anim.overlay_alpha.target < 0.5 {
+                self.ui.anim.overlay_alpha.set_target(1.0);
+                self.ui.anim.overlay_slide.set_target(0.0);
+            }
+            self.draw_video_canvas(false);
+            self.ensure_anim_timer();
+            return;
+        }
+
+        unsafe {
+            let _ = ShowWindow(self.canvas_hwnd, SW_HIDE);
+            let _ = MoveWindow(self.video_hwnd, 0, 0, cw, ch, true);
+            let _ = ShowWindow(self.video_hwnd, SW_SHOW);
+        }
+
+        if let Some(p) = self.player.as_mut() {
+            p.set_viewport_size(cw, ch);
+        }
+        unsafe {
+            let _ = SetTimer(self.main_hwnd, TIMER_VSR_DEBOUNCE, 180, None);
+        }
+
+        // Hide underlying floating bars while settings modal is open or overlay completely faded out
+        if self.ui.settings.open || (!self.ui.overlay_visible && self.ui.anim.overlay_alpha.value <= 0.01) {
+            self.hide_video_floating_bars();
+            self.refresh_backdrop_if_needed(true);
+            self.position_and_draw_toast(origin, cw, s);
+            self.ensure_anim_timer();
+            return;
+        }
+        // Recover from hide_video_floating_bars() snap(0.0) (e.g., minimize-restore or cancelled file dialog)
+        if self.ui.overlay_visible && self.ui.anim.overlay_alpha.target < 0.5 {
+            self.ui.anim.overlay_alpha.set_target(1.0);
+            self.ui.anim.overlay_slide.set_target(0.0);
+        }
+
+        let slide = self.ui.anim.overlay_slide.value;
+        // 1. Top-right chrome pill (188 DIP concentric 18px-radius Apple capsule)
+        let chrome_lw = 188.0_f32;
+        let chrome_lh = 36.0_f32;
+        let pad_top = 12.0_f32 - slide * 7.0;
+        let pad_side = 14.0_f32;
+        let chrome_px_w = (chrome_lw * s).round() as i32;
+        let chrome_px_h = (chrome_lh * s).round() as i32;
+        let chrome_x = origin.x + cw - chrome_px_w - (pad_side * s).round() as i32;
+        let top_y = origin.y + (pad_top * s).round() as i32;
+
+        // 2. Top-left dynamic title pill (safe clamp at all DPIs; hides gracefully if too narrow)
+        let title_str = self
+            .playlist
+            .current()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("SimplePlayer");
+        let pos_str = self.playlist.position_text();
+        let display_title = if pos_str.is_empty() {
+            title_str.to_string()
+        } else {
+            format!("{}   ·   {}", title_str, pos_str)
+        };
+        let avail_title_lw = lw - chrome_lw - pad_side * 2.0 - 14.0;
+        let show_title_pill = self.config.show_title_pill && avail_title_lw >= 72.0;
+        let title_lw = if show_title_pill {
+            let upper = avail_title_lw.min(580.0);
+            let lower = 96.0_f32.min(upper);
+            let measured = self.res.measure_text_width(&display_title, &self.res.fmt_body_med) + 34.0;
+            measured.clamp(lower, upper)
+        } else {
+            0.0
+        };
+        let title_px_w = (title_lw * s).round() as i32;
+        let title_x = origin.x + (pad_side * s).round() as i32;
+
+        // 3. Bottom floating glass capsule (safe clamp at all DPIs)
+        let is_still = self.is_still_image();
+        let max_bar_lw = (lw - 28.0).max(200.0);
+        let (bar_lw, bar_lh) = if is_still {
+            (max_bar_lw.min(440.0), 46.0_f32)
+        } else {
+            (max_bar_lw.min(1080.0), 76.0_f32)
+        };
+        let bar_px_w = (bar_lw * s).round() as i32;
+        let bar_px_h = (bar_lh * s).round() as i32;
+        let bar_x = origin.x + (cw - bar_px_w) / 2;
+        let bar_y = origin.y + ch - bar_px_h - ((16.0 - slide * 9.0) * s).round() as i32;
+        self.last_drawn_bar_x = bar_x;
+        self.last_drawn_bar_y = bar_y;
+        self.last_drawn_bar_w = bar_px_w;
+
+        let z_flag = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER;
+        unsafe {
+            if show_title_pill {
+                let _ = SetWindowPos(self.top_title_hwnd, HWND::default(), title_x, top_y, title_px_w, chrome_px_h, z_flag);
+            } else {
+                let _ = ShowWindow(self.top_title_hwnd, SW_HIDE);
+            }
+            let _ = SetWindowPos(self.top_chrome_hwnd, HWND::default(), chrome_x, top_y, chrome_px_w, chrome_px_h, z_flag);
+            let _ = SetWindowPos(self.bottom_hwnd, HWND::default(), bar_x, bar_y, bar_px_w, bar_px_h, z_flag);
+        }
+
+        // Capture live video backdrop + luma AFTER positioning so UV coordinates match 1:1!
+        self.refresh_backdrop_if_needed(true);
+        self.draw_top_bars();
+        self.draw_bottom_bar();
+        self.position_and_draw_thumb(bar_x, bar_y, bar_px_w, s);
+        self.position_and_draw_toast(origin, cw, s);
+        self.ensure_anim_timer();
+    }
+
+    fn draw_main_window(&mut self) {
+        let (cw, ch) = self.client_size();
+        let s = self.dpi_scale();
+        let lw = cw as f32 / s;
+        let lh = ch as f32 / s;
+        self.ensure_canvas_layer0(cw as u32, ch as u32);
+
+        let loaded = self.is_loaded();
+        let maximized = self.is_maximized();
+        let file_label = self
+            .playlist
+            .current()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let pos_str = self.playlist.position_text();
+        let has_prev = self.playlist.has_prev() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
+        let has_next = self.playlist.has_next() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
+        let main_rc = hwnd_client_screen_rect(self.main_hwnd);
+        let cfg = &self.config;
+        let cur = self.ui.anim.cur_main;
+        let cur_a = self.ui.anim.cur_main_a.value;
+        let swell = self.ui.anim.press_swell.value;
+
+        let make_card = |rect: RectF, rad: f32| InWindowGlassCard {
+            rect_dip: (rect.x, rect.y, rect.w, rect.h),
+            params: GlassPassParams {
+                corner_radius_dip: rad,
+                style: cfg.glass_style,
+                theme: cfg.ui_theme,
+                light_backdrop: 0.0,
+                surface_kind: 4,
+                materialize: 1.0,
+                opacity: 1.0,
+                content_scale: 1.0,
+                cursor_dip: cur,
+                cursor_active: cur_a,
+                press_swell: swell,
+                screen_rect: main_rc,
+            },
+        };
+
+        let loading = !loaded && self.loading_file;
+        let mut cards = if loading {
+            let lay = compute_empty_layout(lw, lh);
+            vec![make_card(lay.chrome_pill, lay.chrome_pill.h * 0.5)]
+        } else if !loaded {
+            let lay = compute_empty_layout(lw, lh);
+            vec![
+                make_card(lay.chrome_pill, lay.chrome_pill.h * 0.5),
+                make_card(lay.drop_card, lay.drop_radius),
+            ]
+        } else {
+            let lay = compute_audio_layout(lw, lh);
+            let mut c = vec![
+                make_card(lay.chrome_pill, lay.chrome_pill.h * 0.5),
+                make_card(lay.dock_rect, lay.dock_radius),
+            ];
+            let (pl_rect, info_rect, _) = compute_audio_top_buttons(&lay, &pos_str, &self.res);
+            if let Some(r) = pl_rect {
+                c.push(make_card(r, r.h * 0.5));
+            }
+            if let Some(r) = info_rect {
+                c.push(make_card(r, r.h * 0.5));
+            }
+            c
+        };
+
+        // In-window OSD toast in Audio mode (strictly clamped inside the 516x188 window, zero overflow!)
+        let toast_txt = if loaded {
+            self.ui.toast_render_text().map(str::to_string)
+        } else {
+            None
+        };
+        let ta_toast = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
+        let ts_toast = self.ui.anim.toast_scale.value;
+        let toast_rect = toast_txt.as_ref().map(|txt| {
+            let max_tw = (lw - 28.0).clamp(88.0, 320.0);
+            let tw_dip = (self.res.measure_text_width(txt, &self.res.fmt_small) + 34.0).clamp(88.0, max_tw);
+            let th_dip = 30.0_f32;
+            let tx = (lw - tw_dip) * 0.5;
+            let ty = 64.0 - (1.0 - ta_toast) * 4.0;
+            RectF::new(tx, ty, tw_dip, th_dip)
+        });
+        if let Some(tr) = toast_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (tr.x, tr.y, tr.w, tr.h),
+                params: GlassPassParams {
+                    corner_radius_dip: tr.h * 0.5,
+                    style: cfg.glass_style,
+                    theme: cfg.ui_theme,
+                    light_backdrop: 0.0,
+                    surface_kind: 4,
+                    materialize: ta_toast,
+                    opacity: ta_toast,
+                    content_scale: ts_toast,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
+
+        let capture_rc = if self.ui.settings.open
+            || self.ui.playlist_panel.open
+            || self.ui.context_menu.is_some()
+        {
+            Some(main_rc)
+        } else {
+            None
+        };
+        let is_fs = self.is_fullscreen();
+        let res = &mut self.res;
+        let meta = &self.audio_meta;
+        let vis_bars = &self.visualizer.bars;
+        let vis_spec = &self.visualizer.spectrum;
+        let vis_wave = &self.visualizer.waveform;
+        let ui = &mut self.ui;
+        let anim_snap = ui.anim.clone();
+        let ok = if loading {
+            let lay = compute_empty_layout(lw, lh);
+            let aot = cfg.always_on_top;
+            let settings_open = ui.settings.open;
+            let glass_style = cfg.glass_style;
+            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, _w, _h, _| {
+                ui.hits_main.clear();
+                let mut local_hits = Vec::new();
+                ctx.with_pill_transform(lay.chrome_pill, 0.0, 1.0, 1.0, |pctx| {
+                    pctx.draw_top_chrome_pill(
+                        lay.chrome_pill.w,
+                        lay.chrome_pill.h,
+                        aot,
+                        settings_open,
+                        maximized,
+                        glass_style,
+                        ui.hovered_main.as_ref(),
+                        &mut local_hits,
+                    );
+                });
+                for mut hb in local_hits {
+                    hb.rect.x += lay.chrome_pill.x;
+                    hb.rect.y += lay.chrome_pill.y;
+                    ui.hits_main.push(hb);
+                }
+            })
+        } else if !loaded {
+            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, _| {
+                ctx.draw_empty_window(w, h, maximized, cfg, ui.hovered_main.as_ref(), &mut ui.hits_main);
+            })
+        } else if let Some(player) = self.player.as_ref() {
+            let pb = &player.state;
+            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, cache| {
+                ctx.draw_audio_mini_player(
+                    w, h, &file_label, &pos_str, has_prev, has_next, pb, meta,
+                    vis_bars, vis_spec, vis_wave, cfg, maximized, is_fs, ui, cache,
+                );
+                if let (Some(tr), Some(txt)) = (toast_rect, toast_txt.as_deref()) {
+                    ctx.with_pill_transform(tr, 0.0, ta_toast, ts_toast, |pctx| {
+                        pctx.draw_audio_toast_pill(tr.w, tr.h, txt, cfg.glass_style);
+                    });
+                }
+            })
+        } else {
+            true
+        };
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn draw_top_bars(&mut self) {
+        if self.is_unified_video() {
+            self.draw_video_canvas(false);
+            return;
+        }
+        let s_title = dpi_scale_for(self.top_title_hwnd);
+        let s_chrome = dpi_scale_for(self.top_chrome_hwnd);
+        let title_str = self
+            .playlist
+            .current()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("SimplePlayer")
+            .to_string();
+        let pos_str = self.playlist.position_text();
+        let theme = self.config.ui_theme;
+        let style = self.config.glass_style;
+        let aot = self.config.always_on_top;
+        let settings_open = self.ui.settings.open;
+        let maximized = self.is_maximized();
+        let oa = self.ui.anim.overlay_alpha.value.clamp(0.0, 1.0);
+        let gp_title = GlassPassParams {
+            corner_radius_dip: 18.0,
+            style,
+            theme,
+            light_backdrop: self.ui.anim.luma_title.value,
+            surface_kind: 0,
+            materialize: oa,
+            opacity: oa,
+            content_scale: 1.0,
+            cursor_dip: self.ui.anim.cur_title,
+            cursor_active: self.ui.anim.cur_title_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.top_title_hwnd),
+        };
+        let gp_chrome = GlassPassParams {
+            corner_radius_dip: 18.0,
+            style,
+            theme,
+            light_backdrop: self.ui.anim.luma_chrome.value,
+            surface_kind: 0,
+            materialize: oa,
+            opacity: oa,
+            content_scale: 1.0,
+            cursor_dip: self.ui.anim.cur_chrome,
+            cursor_active: self.ui.anim.cur_chrome_a.value,
+            press_swell: self.ui.anim.press_swell.value,
+            screen_rect: hwnd_client_screen_rect(self.top_chrome_hwnd),
+        };
+        let anim_snap = self.ui.anim.clone();
+        let res = &self.res;
+        let ui = &mut self.ui;
+
+        let ok1 = self.top_title_surf.draw(res, s_title, &gp_title, Some(&anim_snap), |ctx, w, h, _| {
+            ctx.draw_top_title_pill(w, h, &title_str, &pos_str, style);
+        });
+        let ok2 = self.top_chrome_surf.draw(res, s_chrome, &gp_chrome, Some(&anim_snap), |ctx, w, h, _| {
+            ctx.draw_top_chrome_pill(
+                w, h, aot, settings_open, maximized, style, ui.hovered_chrome.as_ref(), &mut ui.hits_chrome,
+            );
+        });
+        if !ok1 || !ok2 {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn draw_bottom_bar(&mut self) {
+        if self.is_unified_video() {
+            self.draw_video_canvas(false);
+            return;
+        }
+        let s = dpi_scale_for(self.bottom_hwnd);
+        let Some(player) = self.player.as_ref() else { return };
+        let pb = &player.state;
+        let fs = self.is_fullscreen();
+        let has_prev = self.playlist.has_prev();
+        let has_next = self.playlist.has_next();
+        let cfg = &self.config;
+        let oa = self.ui.anim.overlay_alpha.value.clamp(0.0, 1.0);
+        let rad = if pb.is_still_image { 23.0 } else { 22.0 };
+        let gp = GlassPassParams {
+            corner_radius_dip: rad,
+            style: cfg.glass_style,
+            theme: cfg.ui_theme,
+            light_backdrop: self.ui.anim.luma_bottom.value,
+            surface_kind: 0,
+            materialize: oa,
+            opacity: oa,
+            content_scale: 1.0,
+            cursor_dip: self.ui.anim.cur_bottom,
+            cursor_active: self.ui.anim.cur_bottom_a.value,
+            press_swell: self.ui.anim.press_swell.value,
+            screen_rect: hwnd_client_screen_rect(self.bottom_hwnd),
+        };
+        let anim_snap = self.ui.anim.clone();
+        let res = &self.res;
+        let ui = &mut self.ui;
+
+        let ok = self.bottom_surf.draw(res, s, &gp, Some(&anim_snap), |ctx, w, h, _| {
+            if pb.is_still_image {
+                ctx.draw_image_bottom_capsule(w, h, pb, cfg.glass_style, fs, has_prev, has_next, ui);
+            } else {
+                ctx.draw_video_bottom_capsule(w, h, pb, cfg, fs, has_prev, has_next, ui);
+            }
+        });
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn redraw_thumb_if_visible(&mut self) {
+        if self.config.thumbnail_preview
+            && (self.ui.seek_hover.active || self.ui.anim.thumb_alpha.value > 0.01)
+            && (self.ui.overlay_visible || self.ui.anim.overlay_alpha.value > 0.01)
+            && !self.ui.settings.open
+            && !self.in_audio_layout()
+            && !self.is_still_image()
+        {
+            let s = dpi_scale_for(self.thumb_hwnd);
+            let thumb = self.ui.seek_hover.thumb.clone();
+            let time_sec = self.ui.seek_hover.time_sec;
+            let style = self.config.glass_style;
+            let ta = (self.ui.anim.thumb_alpha.value * self.ui.anim.overlay_alpha.value).clamp(0.0, 1.0);
+            let gp = GlassPassParams {
+                corner_radius_dip: 14.0,
+                style,
+                theme: self.config.ui_theme,
+                light_backdrop: self.ui.anim.luma_bottom.value,
+                surface_kind: 0,
+                materialize: ta,
+                opacity: ta,
+                content_scale: 0.94 + ta * 0.06,
+                cursor_dip: (0.0, 0.0),
+                cursor_active: 0.0,
+                press_swell: 0.0,
+                screen_rect: hwnd_client_screen_rect(self.thumb_hwnd),
+            };
+            let res = &self.res;
+            let ok = self.thumb_surf.draw(res, s, &gp, None, |ctx, w, h, cache| {
+                ctx.draw_thumb_preview_window(w, h, time_sec, thumb.as_deref(), style, cache);
+            });
+            if !ok {
+                self.handle_gpu_failure();
+            }
+        }
+    }
+
+    fn redraw_toast_if_visible(&mut self) {
+        if self.in_audio_layout() {
+            return;
+        }
+        if self.is_unified_video() && self.is_loaded() && !self.in_audio_layout() {
+            self.draw_video_canvas(false);
+            return;
+        }
+        if let Some(txt) = self.ui.toast_render_text().map(str::to_string) {
+            let s = dpi_scale_for(self.toast_hwnd);
+            let style = self.config.glass_style;
+            let ta = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
+            let ts = self.ui.anim.toast_scale.value;
+            let gp = GlassPassParams {
+                corner_radius_dip: 16.0,
+                style,
+                theme: self.config.ui_theme,
+                light_backdrop: self.ui.anim.luma_toast.value,
+                surface_kind: 0,
+                materialize: ta,
+                opacity: ta,
+                content_scale: ts,
+                cursor_dip: (0.0, 0.0),
+                cursor_active: 0.0,
+                press_swell: 0.0,
+                screen_rect: hwnd_client_screen_rect(self.toast_hwnd),
+            };
+            let res = &self.res;
+            let ok = self.toast_surf.draw(res, s, &gp, None, |ctx, w, h, _| {
+                ctx.draw_toast_window(w, h, &txt, style);
+            });
+            if !ok {
+                self.handle_gpu_failure();
+            }
+        }
+    }
+
+    fn position_and_draw_thumb(&mut self, bar_x: i32, bar_y: i32, bar_px_w: i32, s: f32) {
+        if !self.config.thumbnail_preview
+            || (!self.ui.seek_hover.active && self.ui.anim.thumb_alpha.value <= 0.01)
+            || (!self.ui.overlay_visible && self.ui.anim.overlay_alpha.value <= 0.01)
+            || self.ui.settings.open
+            || self.is_still_image()
+            || self.in_audio_layout()
+        {
+            unsafe {
+                let _ = ShowWindow(self.thumb_hwnd, SW_HIDE);
+            }
+            return;
+        }
+        let thumb = self.ui.seek_hover.thumb.clone();
+        let (pw_dip, ph_dip) = if let Some(im) = thumb.as_ref() {
+            (im.width as f32 + 12.0, im.height as f32 + 34.0)
+        } else {
+            (68.0, 28.0)
+        };
+        let pw = (pw_dip * s).round() as i32;
+        let ph = (ph_dip * s).round() as i32;
+        let target_hx = self.ui.seek_hover.hover_x;
+        if !self.ui.anim.thumb_x_seeded {
+            self.ui.anim.thumb_x.snap(target_hx);
+            self.ui.anim.thumb_x_seeded = true;
+        } else {
+            self.ui.anim.thumb_x.set_target(target_hx);
+        }
+        let hx = bar_x + (self.ui.anim.thumb_x.value * s).round() as i32;
+        let tx = (hx - pw / 2).clamp(bar_x, (bar_x + bar_px_w - pw).max(bar_x));
+        let ta = (self.ui.anim.thumb_alpha.value * self.ui.anim.overlay_alpha.value).clamp(0.0, 1.0);
+        let ty = bar_y - ph - ((12.0 - (1.0 - ta) * 5.0) * s).round() as i32;
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.thumb_hwnd,
+                HWND::default(),
+                tx,
+                ty,
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
+            );
+        }
+        let time_sec = self.ui.seek_hover.time_sec;
+        let style = self.config.glass_style;
+        let gp = GlassPassParams {
+            corner_radius_dip: 14.0,
+            style,
+            theme: self.config.ui_theme,
+            light_backdrop: self.ui.anim.luma_bottom.value,
+            surface_kind: 0,
+            materialize: ta,
+            opacity: ta,
+            content_scale: 0.94 + ta * 0.06,
+            cursor_dip: (0.0, 0.0),
+            cursor_active: 0.0,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.thumb_hwnd),
+        };
+        let res = &self.res;
+        let ok = self.thumb_surf.draw(res, s, &gp, None, |ctx, w, h, cache| {
+            ctx.draw_thumb_preview_window(w, h, time_sec, thumb.as_deref(), style, cache);
+        });
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn position_and_draw_toast(&mut self, origin: POINT, cw: i32, s: f32) {
+        if self.in_audio_layout() {
+            unsafe {
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+            self.draw_main_window();
+            return;
+        }
+        if self.is_unified_video() && self.is_loaded() {
+            unsafe {
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+            self.draw_video_canvas(false);
+            return;
+        }
+        let Some(txt) = self.ui.toast_render_text().map(str::to_string) else {
+            unsafe {
+                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
+            }
+            return;
+        };
+        let tw_dip = (self.res.measure_text_width(&txt, &self.res.fmt_small) + 34.0).clamp(96.0, 360.0);
+        let th_dip = 32.0_f32;
+        let tw = (tw_dip * s).round() as i32;
+        let th = (th_dip * s).round() as i32;
+        let tx = origin.x + (cw - tw) / 2;
+        let ta = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
+        let slide_y = ((1.0 - ta) * 5.0 * s).round() as i32;
+        let ty = if self.in_audio_layout() {
+            origin.y - th - (8.0 * s).round() as i32 + slide_y
+        } else {
+            origin.y + (58.0 * s).round() as i32 - slide_y
+        };
+        let work = self.current_monitor_work_area();
+        let (cx, cy) = clamp_rect_to_work(tx, ty, tw, th, work);
+        // Ensure opaque canvas_hwnd VRAM CopyResource backdrop exists before showing toast in Empty/Audio mode
+        if (!self.is_loaded() || self.in_audio_layout()) && !self.res.has_valid_backdrop() {
+            self.draw_main_window();
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.toast_hwnd,
+                HWND::default(),
+                cx,
+                cy,
+                tw,
+                th,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
+            );
+        }
+        let style = self.config.glass_style;
+        let ts = self.ui.anim.toast_scale.value;
+        let gp = GlassPassParams {
+            corner_radius_dip: 16.0,
+            style,
+            theme: self.config.ui_theme,
+            light_backdrop: self.ui.anim.luma_toast.value,
+            surface_kind: 0,
+            materialize: ta,
+            opacity: ta,
+            content_scale: ts,
+            cursor_dip: (0.0, 0.0),
+            cursor_active: 0.0,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.toast_hwnd),
+        };
+        let res = &self.res;
+        let ok = self.toast_surf.draw(res, s, &gp, None, |ctx, w, h, _| {
+            ctx.draw_toast_window(w, h, &txt, style);
+        });
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.ui.show_toast(msg, self.config.osd_toast);
+        if self.config.osd_toast {
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, TIMER_TOAST_HIDE, 1250, None);
+            }
+            let (cw, _) = self.client_size();
+            let origin = self.client_screen_origin();
+            let s = self.dpi_scale();
+            self.refresh_backdrop_if_needed(false);
+            self.position_and_draw_toast(origin, cw, s);
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn wake_overlay(&mut self) {
+        self.set_cursor_hidden(false);
+        self.ui.last_mouse_move = Instant::now();
+        if !self.is_loaded() || self.in_audio_layout() || self.ui.settings.open {
+            return;
+        }
+        let need_redraw = !self.ui.overlay_visible || self.ui.anim.overlay_alpha.target < 0.5;
+        self.ui.overlay_visible = true;
+        self.ui.anim.overlay_alpha.set_target(1.0);
+        self.ui.anim.overlay_slide.set_target(0.0);
+        if need_redraw {
+            self.sync_floating_geometry_and_draw();
+        }
+        self.ensure_anim_timer();
+        self.arm_hide_timer(false);
+    }
+
+    fn arm_hide_timer(&self, fast_leave: bool) {
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_HIDE_OVERLAY);
+        }
+        if !self.is_loaded()
+            || self.in_audio_layout()
+            || self.config.overlay_hide_ms == 0
+            || self.ui.settings.open
+            || self.ui.context_menu.is_some()
+            || self.ui.dragging_seek
+            || self.ui.dragging_volume
+            || self.ui.mouse_inside_bar
+        {
+            return;
+        }
+        let paused = self.player.as_ref().map(|p| p.state.paused && !p.state.is_still_image).unwrap_or(false);
+        if paused {
+            return;
+        }
+        let delay = if fast_leave {
+            140
+        } else {
+            self.config.overlay_hide_ms.max(250)
+        };
+        unsafe {
+            let _ = SetTimer(self.main_hwnd, TIMER_HIDE_OVERLAY, delay, None);
+        }
+    }
+
+    fn on_hide_overlay_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_HIDE_OVERLAY);
+        }
+        if self.config.overlay_hide_ms == 0
+            || self.ui.settings.open
+            || self.ui.context_menu.is_some()
+            || self.ui.dragging_seek
+            || self.ui.dragging_volume
+            || self.ui.mouse_inside_bar
+        {
+            return;
+        }
+        let paused = self.player.as_ref().map(|p| p.state.paused && !p.state.is_still_image).unwrap_or(false);
+        if paused {
+            return;
+        }
+        self.ui.overlay_visible = false;
+        self.ui.seek_hover.active = false;
+        self.ui.anim.overlay_alpha.set_target(0.0);
+        self.ui.anim.overlay_slide.set_target(1.0);
+        self.ui.anim.thumb_alpha.set_target(0.0);
+        if !self.in_audio_layout()
+            && self.is_loaded()
+            && self.ui.mouse_inside_main
+            && !self.ui.settings.open
+            && !self.ui.playlist_panel.open
+            && self.ui.context_menu.is_none()
+            && unsafe { GetForegroundWindow() == self.main_hwnd }
+        {
+            self.set_cursor_hidden(true);
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn update_sleep_inhibition(&mut self) {
+        let want = self.config.prevent_sleep
+            && !self.is_minimized()
+            && self.is_loaded()
+            && !self.in_audio_layout()
+            && !self.is_still_image()
+            && self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false);
+        if want == self.sleep_inhibited {
+            return;
+        }
+        self.sleep_inhibited = want;
+        unsafe {
+            let flags = if want {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            SetThreadExecutionState(flags);
+        }
+    }
+
+    fn update_vis_timer(&mut self) {
+        self.update_sleep_inhibition();
+        let should_run = self.is_audio_vis_active();
+        let need_loopback = should_run
+            && matches!(
+                self.config.audio_vis_style,
+                AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
+            );
+        self.visualizer.set_loopback_needed(need_loopback);
+        if self.vis_timer_running {
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, TIMER_VIS);
+            }
+            self.vis_timer_running = false;
+        }
+        if !should_run && self.in_audio_layout() {
+            self.visualizer.tick(false, self.config.audio_vis_style);
+            self.dirty_main = true;
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn schedule_config_save(&self) {
+        unsafe {
+            let _ = SetTimer(self.main_hwnd, TIMER_SAVE_CONFIG, 500, None);
+        }
+    }
+
+    fn save_config_now(&self) {
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SAVE_CONFIG);
+        }
+        self.config.save(&self.config_path);
+    }
+
+    fn request_dialog(&mut self, dlg: PendingDialog) {
+        self.pending_dialog = Some(dlg);
+        unsafe {
+            let _ = PostMessageW(self.main_hwnd, WM_APP_OPEN_DIALOG, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    // =========================================================================
+    // MEDIA LOADING & LAYOUT TRANSITIONS
+    // =========================================================================
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        // Expand dropped folders (1 level)
+        let mut expanded = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        if ent.file_type().map(|t| t.is_file()).unwrap_or(false)
+                            && classify_path(&ep).is_some()
+                        {
+                            expanded.push(ep);
+                        }
+                    }
+                }
+            } else if p.is_file() {
+                expanded.push(p);
+            }
+        }
+        if expanded.is_empty() {
+            self.loading_file = false;
+            if !self.is_loaded() {
+                self.sync_floating_geometry_and_draw();
+            }
+            return;
+        }
+
+        let subs: Vec<PathBuf> = expanded.iter().filter(|p| is_subtitle_path(p)).cloned().collect();
+        let media: Vec<PathBuf> = expanded
+            .into_iter()
+            .filter(|p| !is_subtitle_path(p))
+            .collect();
+
+        if media.is_empty() && !subs.is_empty() && self.is_loaded() {
+            for s in &subs {
+                if let Some(p) = self.player.as_ref() {
+                    p.add_subtitle(s);
+                }
+            }
+            self.show_toast("外部字幕を読み込みました");
+            return;
+        }
+
+        // Filter out non-media files when multiple files are dropped together
+        let valid_media: Vec<PathBuf> = if media.len() > 1 {
+            media.into_iter().filter(|p| classify_path(p).is_some()).collect()
+        } else {
+            media
+        };
+        if valid_media.is_empty() {
+            self.loading_file = false;
+            if !self.is_loaded() {
+                self.sync_floating_geometry_and_draw();
+            }
+            return;
+        }
+
+        if valid_media.len() == 1 {
+            self.playlist.open_single_with_folder(valid_media[0].clone());
+        } else {
+            self.playlist.open_multiple(valid_media);
+        }
+
+        if let Some(cur) = self.playlist.current().cloned() {
+            // Queue simultaneous dropped subtitles until MPV_EVENT_FILE_LOADED!
+            self.pending_subtitles = subs;
+            self.load_current_file(&cur);
+        }
+    }
+
+    fn activate_still_image(&mut self, img: Arc<DecodedStillImage>) {
+        self.loading_file = false;
+        if let Some(p) = self.player.as_mut() {
+            if p.state.loaded && !p.state.is_still_image {
+                p.stop_playback();
+            }
+            p.reset_zoom_pan();
+            p.state.loaded = true;
+            p.state.file_path = img.path.to_string_lossy().into_owned();
+            p.state.media_kind = MediaKind::Image;
+            p.state.is_animated_image = false;
+            p.state.is_still_image = true;
+            p.state.eof_reached = false;
+            p.state.video_w = img.width as i32;
+            p.state.video_h = img.height as i32;
+            p.state.rotate = 0;
+            p.state.duration = 0.0;
+            p.state.time_pos = 0.0;
+        }
+        let (iw, ih) = (img.width, img.height);
+        self.active_still_image = Some(img);
+        self.video_frame_valid = false;
+        if self.pending_fit_video && iw > 0 && ih > 0 {
+            self.pending_fit_video = false;
+            self.resize_to_original_size(true);
+        }
+        self.sync_floating_geometry_and_draw();
+        self.wake_overlay();
+        self.refresh_media_info_if_open();
+    }
+
+    fn load_current_file(&mut self, path: &Path) {
+        if !self.is_loaded() {
+            self.loading_file = true;
+        }
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SINGLE_CLICK);
+        }
+        let kind = classify_path(path).unwrap_or(MediaKind::Video);
+        if let Some(t) = self.thumbs.as_ref() {
+            t.clear_for_file(Some(path));
+        }
+        self.ui.seek_hover.thumb = None;
+        self.ui.seek_hover.active = false;
+        self.pending_fit_video = self.config.startup_size == StartupSizeMode::FitVideo && kind != MediaKind::Audio;
+
+        self.meta_generation += 1;
+        if kind == MediaKind::Audio {
+            self.active_still_image = None;
+            self.audio_meta = AudioMeta {
+                title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio").to_string(),
+                ..Default::default()
+            };
+            if let Some(mw) = self.meta_worker.as_ref() {
+                mw.request(self.meta_generation, path.to_path_buf());
+            }
+        } else {
+            self.audio_meta = AudioMeta::default();
+        }
+        self.sync_accent_color();
+
+        // Fast native WIC + GPU still-image path (handles CMYK/YCCK/EXIF JPEGs & instant prefetched switching!)
+        let try_native_wic = kind == MediaKind::Image && !is_animated_image_ext(path) && self.is_unified_video();
+        if try_native_wic {
+            self.image_gen += 1;
+            let gen = self.image_gen;
+            let len = self.playlist.items.len();
+            let cur_i = self.playlist.index;
+            let wrap = self.config.loop_mode == LoopMode::All && len > 1;
+            let mut neighbors = Vec::new();
+            for off in [1isize, -1, 2, -2] {
+                if len <= 1 {
+                    break;
+                }
+                let ni = if wrap {
+                    ((cur_i as isize + off).rem_euclid(len as isize)) as usize
+                } else {
+                    let cand = cur_i as isize + off;
+                    if cand < 0 || cand >= len as isize {
+                        continue;
+                    }
+                    cand as usize
+                };
+                if ni == cur_i {
+                    continue;
+                }
+                if let Some(np) = self.playlist.items.get(ni) {
+                    if classify_path(np) == Some(MediaKind::Image) && !is_animated_image_ext(np) {
+                        neighbors.push(np.clone());
+                    }
+                }
+            }
+            let cached = self
+                .image_cache
+                .as_ref()
+                .and_then(|ic| ic.request_current_and_prefetch(gen, path.to_path_buf(), neighbors));
+            self.apply_layout_for_kind(kind);
+            self.update_window_title(path);
+            if let Some(img) = cached {
+                self.activate_still_image(img);
+            }
+            self.wake_overlay();
+            self.update_vis_timer();
+            return;
+        }
+
+        self.active_still_image = None;
+        self.image_gen += 1;
+        if let Some(p) = self.player.as_mut() {
+            self.video_frame_valid = false;
+            self.res.invalidate_canvas();
+            p.load_file(path);
+        }
+        self.apply_layout_for_kind(kind);
+        self.update_window_title(path);
+        self.wake_overlay();
+        self.update_vis_timer();
+    }
+
+    fn update_window_title(&self, path: &Path) {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("SimplePlayer");
+        let title = format!("{} - SimplePlayer", name);
+        let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.main_hwnd, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    fn apply_layout_for_kind(&mut self, kind: MediaKind) {
+        let want_audio = kind == MediaKind::Audio;
+        let currently_audio = self.in_audio_layout();
+
+        if want_audio == currently_audio {
+            self.apply_glass_style_all();
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        self.res.invalidate_backdrop();
+        self.res.invalidate_canvas();
+        self.canvas_bg_key = None;
+        self.video_frame_valid = false;
+
+        if want_audio {
+            self.set_cursor_hidden(false);
+            if self.is_fullscreen() {
+                self.set_fullscreen(false);
+            }
+            if !self.is_maximized() && !self.is_minimized() {
+                unsafe {
+                    let _ = GetWindowRect(self.main_hwnd, &mut self.saved_video_rect);
+                }
+            }
+            if self.is_maximized() {
+                unsafe {
+                    let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+                }
+            }
+            WIN_FLAGS.with(|f| f.in_audio_layout.set(true));
+            self.apply_glass_style_all();
+
+            let (aw, ah) = self.audio_window_size_px();
+            let work = self.current_monitor_work_area();
+            let (ax, ay) = match (self.config.audio_window_x, self.config.audio_window_y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => (work.left + (work.right - work.left - aw) / 2, work.top + (work.bottom - work.top - ah) / 2),
+            };
+            let (cx, cy) = clamp_rect_to_work(ax, ay, aw, ah, work);
+            unsafe {
+                let _ = SetWindowPos(self.main_hwnd, HWND::default(), cx, cy, aw, ah, SWP_NOZORDER);
+                if self.config.audio_window_maximized {
+                    let _ = ShowWindow(self.main_hwnd, SW_MAXIMIZE);
+                }
+            }
+        } else {
+            self.visualizer.set_loopback_needed(false);
+            if self.is_fullscreen() {
+                self.set_fullscreen(false);
+            }
+            if !self.is_minimized() && !self.is_fullscreen() {
+                let amax = self.is_maximized();
+                self.config.audio_window_maximized = amax;
+                if !amax {
+                    let mut rc = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.main_hwnd, &mut rc);
+                    }
+                    let s = self.dpi_scale();
+                    self.config.audio_window_x = Some(rc.left);
+                    self.config.audio_window_y = Some(rc.top);
+                    self.config.audio_window_w = (rc.right - rc.left).max((AUDIO_WIN_W as f32 * s).round() as i32);
+                    self.config.audio_window_h = (rc.bottom - rc.top).max((AUDIO_WIN_H as f32 * s).round() as i32);
+                } else {
+                    unsafe {
+                        let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+                    }
+                }
+            }
+            WIN_FLAGS.with(|f| f.in_audio_layout.set(false));
+            self.apply_glass_style_all();
+
+            let vw = (self.saved_video_rect.right - self.saved_video_rect.left).max(480);
+            let vh = (self.saved_video_rect.bottom - self.saved_video_rect.top).max(300);
+            let work = self.current_monitor_work_area();
+            let (cx, cy) = clamp_rect_to_work(self.saved_video_rect.left, self.saved_video_rect.top, vw, vh, work);
+            unsafe {
+                let _ = SetWindowPos(self.main_hwnd, HWND::default(), cx, cy, vw, vh, SWP_NOZORDER);
+            }
+        }
+        self.sync_floating_geometry_and_draw();
+    }
+
+    fn set_fullscreen(&mut self, enable: bool) {
+        if self.is_fullscreen() == enable {
+            return;
+        }
+        WIN_FLAGS.with(|f| f.fullscreen.set(enable));
+        self.apply_glass_style_all();
+        if enable {
+            self.pre_fs_maximized = self.is_maximized();
+            if !self.pre_fs_maximized {
+                unsafe {
+                    let _ = GetWindowRect(self.main_hwnd, &mut self.pre_fs_rect);
+                }
+            }
+            let mon = self.current_monitor_full_area();
+            unsafe {
+                if self.pre_fs_maximized {
+                    let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    self.main_hwnd,
+                    HWND_TOP,
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                    SWP_FRAMECHANGED,
+                );
+            }
+        } else {
+            let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe {
+                if self.pre_fs_maximized {
+                    let _ = ShowWindow(self.main_hwnd, SW_MAXIMIZE);
+                    let _ = SetWindowPos(self.main_hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                } else {
+                    let w = (self.pre_fs_rect.right - self.pre_fs_rect.left).max(400);
+                    let h = (self.pre_fs_rect.bottom - self.pre_fs_rect.top).max(188);
+                    let _ = SetWindowPos(
+                        self.main_hwnd,
+                        z,
+                        self.pre_fs_rect.left,
+                        self.pre_fs_rect.top,
+                        w,
+                        h,
+                        SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+        self.sync_floating_geometry_and_draw();
+    }
+
+    fn toggle_maximize(&mut self) {
+        if self.is_fullscreen() {
+            self.set_fullscreen(false);
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.main_hwnd, if self.is_maximized() { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+    }
+
+    fn set_always_on_top(&mut self, enable: bool) {
+        self.config.always_on_top = enable;
+        WIN_FLAGS.with(|f| f.always_on_top.set(enable));
+        self.sync_z_order_all();
+        self.schedule_config_save();
+        self.show_toast(if enable { "最前面表示: オン" } else { "最前面表示: オフ" });
+        self.sync_floating_geometry_and_draw();
+    }
+
+    fn resize_to_original_size(&mut self, silent: bool) {
+        if self.in_audio_layout() || !self.is_loaded() {
+            return;
+        }
+        let (vw, vh) = self
+            .player
+            .as_ref()
+            .map(|p| p.state.effective_video_size())
+            .unwrap_or((0, 0));
+        if vw <= 0 || vh <= 0 {
+            return;
+        }
+        if self.is_fullscreen() {
+            self.set_fullscreen(false);
+        }
+        if self.is_maximized() {
+            unsafe {
+                let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+            }
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.reset_zoom_pan();
+        }
+
+        let s = self.dpi_scale();
+        let min_w = (360.0 * s).round() as i32;
+        let min_h = (220.0 * s).round() as i32;
+        let work = self.current_monitor_work_area();
+        let max_w = (work.right - work.left).max(min_w);
+        let max_h = (work.bottom - work.top).max(min_h);
+
+        // Preserve exact aspect ratio; scale down if exceeding monitor work area
+        let (mut tw, mut th, fitted) = if vw <= max_w && vh <= max_h {
+            (vw, vh, false)
+        } else {
+            let scale = (max_w as f64 / vw as f64).min(max_h as f64 / vh as f64);
+            (
+                (vw as f64 * scale).round() as i32,
+                (vh as f64 * scale).round() as i32,
+                true,
+            )
+        };
+        let mut min_clamped = false;
+        if tw < min_w || th < min_h {
+            min_clamped = true;
+            let up = (min_w as f64 / tw.max(1) as f64).max(min_h as f64 / th.max(1) as f64);
+            tw = ((tw as f64 * up).round() as i32).min(max_w);
+            th = ((th as f64 * up).round() as i32).min(max_h);
+        }
+
+        let mut cur = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.main_hwnd, &mut cur);
+        }
+        let cx = (cur.left + cur.right) / 2;
+        let cy = (cur.top + cur.bottom) / 2;
+        let (nx, ny) = clamp_rect_to_work(cx - tw / 2, cy - th / 2, tw, th, work);
+
+        unsafe {
+            let _ = SetWindowPos(self.main_hwnd, HWND::default(), nx, ny, tw, th, SWP_NOZORDER);
+        }
+        self.sync_floating_geometry_and_draw();
+        if !silent {
+            if fitted {
+                self.show_toast(format!("画面にフィット ({}×{})", tw, th));
+            } else if min_clamped {
+                self.show_toast(format!("最小サイズに調整 ({}×{})", tw, th));
+            } else {
+                self.show_toast(format!("オリジナルサイズ ({}×{})", vw, vh));
+            }
+        }
+    }
+
+    // =========================================================================
+    // ACTIONS, CONTEXT MENU & INDEPENDENT SETTINGS WINDOW
+    // =========================================================================
+    fn execute_action(&mut self, action: Action) {
+        match action {
+            Action::PlayPause => {
+                if !self.is_still_image() {
+                    if let Some(p) = self.player.as_mut() {
+                        p.toggle_pause();
+                    }
+                    self.ui.anim.play_pulse.impulse(6.5);
+                    self.wake_overlay();
+                    self.update_vis_timer();
+                    self.sync_floating_geometry_and_draw();
+                }
+            }
+            Action::SeekBack => {
+                if self.is_still_image() {
+                    self.prev_file();
+                } else {
+                    let step = self.config.seek_step_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(-step);
+                    }
+                    self.show_toast(format!("-{}秒", step as i32));
+                }
+            }
+            Action::SeekForward => {
+                if self.is_still_image() {
+                    self.next_file();
+                } else {
+                    let step = self.config.seek_step_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(step);
+                    }
+                    self.show_toast(format!("+{}秒", step as i32));
+                }
+            }
+            Action::SeekBackFine => {
+                if !self.is_still_image() {
+                    let step = self.config.seek_fine_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(-step);
+                    }
+                    self.show_toast(format!("-{}秒", step));
+                }
+            }
+            Action::SeekForwardFine => {
+                if !self.is_still_image() {
+                    let step = self.config.seek_fine_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(step);
+                    }
+                    self.show_toast(format!("+{}秒", step));
+                }
+            }
+            Action::LongSeekBack => {
+                if !self.is_still_image() {
+                    let step = self.config.edge_seek_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(-step);
+                    }
+                    self.show_toast(format!("-{}秒", step.round() as i32));
+                }
+            }
+            Action::LongSeekForward => {
+                if !self.is_still_image() {
+                    let step = self.config.edge_seek_sec;
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_relative(step);
+                    }
+                    self.show_toast(format!("+{}秒", step.round() as i32));
+                }
+            }
+            Action::ToggleShuffle => {
+                let next = !self.config.shuffle;
+                self.config.shuffle = next;
+                self.playlist.set_shuffle(next);
+                self.schedule_config_save();
+                self.show_toast(if next { "シャッフル: オン" } else { "シャッフル: オフ" });
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() && self.is_loaded() {
+                    self.draw_video_canvas(false);
+                }
+            }
+            Action::VolumeUp => {
+                let step = self.config.volume_step;
+                self.adjust_volume(step);
+            }
+            Action::VolumeDown => {
+                let step = self.config.volume_step;
+                self.adjust_volume(-step);
+            }
+            Action::Mute => {
+                let muted = if let Some(p) = self.player.as_mut() {
+                    p.toggle_mute();
+                    p.state.muted
+                } else {
+                    false
+                };
+                self.config.muted = muted;
+                self.schedule_config_save();
+                self.show_toast(if muted { "ミュート" } else { "ミュート解除" });
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::Fullscreen => self.set_fullscreen(!self.is_fullscreen()),
+            Action::OriginalSize => self.resize_to_original_size(false),
+            Action::FitWindow => {
+                if self.in_audio_layout() || !self.is_loaded() {
+                    return;
+                }
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_zoom_pan();
+                }
+                self.show_toast("ウィンドウにフィット");
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::AlwaysOnTop => self.set_always_on_top(!self.config.always_on_top),
+            Action::NextFile => self.next_file(),
+            Action::PrevFile => self.prev_file(),
+            Action::ToggleLoop => {
+                let next_mode = self.config.loop_mode.next();
+                self.config.loop_mode = next_mode;
+                self.config.loop_file = next_mode == LoopMode::One;
+                self.config.end_action = match next_mode {
+                    LoopMode::Off => EndAction::Stop,
+                    LoopMode::All => EndAction::LoopAll,
+                    LoopMode::One => EndAction::LoopOne,
+                };
+                if let Some(p) = self.player.as_mut() {
+                    p.set_loop(next_mode == LoopMode::One);
+                }
+                self.schedule_config_save();
+                self.show_toast(format!("ループ: {}", next_mode.label_ja()));
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::SpeedUp => {
+                let step = self.config.speed_step;
+                let s = self.player.as_mut().map(|p| p.adjust_speed(step)).unwrap_or(1.0);
+                self.show_toast(format!("再生速度: {:.2}x", s));
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::SpeedDown => {
+                let step = self.config.speed_step;
+                let s = self.player.as_mut().map(|p| p.adjust_speed(-step)).unwrap_or(1.0);
+                self.show_toast(format!("再生速度: {:.2}x", s));
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::SpeedReset => {
+                if let Some(p) = self.player.as_mut() {
+                    p.set_speed(1.0);
+                }
+                self.show_toast("再生速度: 1.00x");
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::FrameStep => {
+                if let Some(p) = self.player.as_ref() {
+                    p.frame_step();
+                }
+                self.show_toast("コマ送り");
+            }
+            Action::FrameBackStep => {
+                if let Some(p) = self.player.as_ref() {
+                    p.frame_back_step();
+                }
+                self.show_toast("コマ戻し");
+            }
+            Action::Screenshot => {
+                let dir = self.config.resolved_screenshot_dir();
+                let fmt = self.config.screenshot_format;
+                let res = if let Some(img) = self.active_still_image.as_ref() {
+                    let ext = if fmt == ScreenshotFormat::Webp { "png" } else { fmt.mpv_name() };
+                    let stem = img
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    let out = dir.join(format!("SimplePlayer_{}.{}", stem, ext));
+                    save_still_image_wic(img, &out, fmt).map(|()| out.to_string_lossy().into_owned())
+                } else {
+                    self.player
+                        .as_ref()
+                        .map(|p| p.take_screenshot(&dir, fmt))
+                        .unwrap_or_else(|| Err("映像がありません".into()))
+                };
+                match res {
+                    Ok(_) => self.show_toast("スクリーンショットを保存しました"),
+                    Err(e) => self.show_toast(e),
+                }
+            }
+            Action::CycleSubtitle => {
+                let msg = if let Some(p) = self.player.as_mut() {
+                    p.refresh_tracks();
+                    p.cycle_subtitle()
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.show_toast(msg);
+                }
+            }
+            Action::CycleAudio => {
+                let msg = if let Some(p) = self.player.as_mut() {
+                    p.refresh_tracks();
+                    p.cycle_audio()
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.show_toast(msg);
+                }
+            }
+            Action::ZoomIn => {
+                if self.in_audio_layout() || !self.is_loaded() {
+                    return;
+                }
+                let pct = self.player.as_mut().map(|p| p.adjust_zoom(0.15)).unwrap_or(100);
+                self.show_toast(format!("ズーム: {}%", pct));
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::ZoomOut => {
+                if self.in_audio_layout() || !self.is_loaded() {
+                    return;
+                }
+                let pct = self.player.as_mut().map(|p| p.adjust_zoom(-0.15)).unwrap_or(100);
+                self.show_toast(format!("ズーム: {}%", pct));
+                self.sync_floating_geometry_and_draw();
+            }
+            Action::OpenFile => self.request_dialog(PendingDialog::OpenMedia),
+            Action::ToggleMediaInfo => self.toggle_media_info(),
+            Action::OpenSettings => self.toggle_settings(),
+            Action::Quit => unsafe {
+                let _ = PostMessageW(self.main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+        }
+    }
+
+    fn adjust_volume(&mut self, delta: f64) {
+        let max_v = self.config.volume_max;
+        let (vol, muted) = if let Some(p) = self.player.as_mut() {
+            let next = p.state.volume + delta;
+            p.set_volume(next, max_v);
+            (p.state.volume, p.state.muted)
+        } else {
+            return;
+        };
+        self.config.volume = vol;
+        self.config.muted = muted;
+        self.ui.anim.vol_display.set_target(vol as f32);
+        self.schedule_config_save();
+        self.show_toast(format!("音量: {}%", vol.round() as i32));
+        self.sync_floating_geometry_and_draw();
+        self.ensure_anim_timer();
+    }
+
+    fn prev_file(&mut self) {
+        let wrap = self.config.loop_mode == LoopMode::All;
+        if let Some(p) = self.playlist.move_prev_wrap(wrap).cloned() {
+            self.load_current_file(&p);
+        } else {
+            self.show_toast("最初のファイルです");
+        }
+    }
+
+    fn next_file(&mut self) {
+        let wrap = self.config.loop_mode == LoopMode::All;
+        if let Some(p) = self.playlist.move_next_wrap(wrap).cloned() {
+            self.load_current_file(&p);
+        } else {
+            self.show_toast("最後のファイルです");
+        }
+    }
+
+    fn toggle_playlist_panel(&mut self) {
+        if self.ui.playlist_panel.open {
+            self.close_playlist_panel();
+        } else {
+            if self.last_playlist_close.map(|t| t.elapsed().as_millis() < 220).unwrap_or(false) {
+                return;
+            }
+            self.open_playlist_panel();
+        }
+    }
+
+    fn open_playlist_panel(&mut self) {
+        if self.playlist.items.is_empty() {
+            return;
+        }
+        self.set_cursor_hidden(false);
+        self.close_menus();
+        self.close_settings();
+        self.ui.playlist_panel.open = true;
+        self.ui.playlist_panel.hovered = None;
+        self.ui.playlist_panel.dragging_scroll = false;
+
+        let s = self.dpi_scale();
+        let (cw, ch) = self.client_size();
+        let ch_dip = ch as f32 / s;
+        let row_h = 30.0_f32;
+        let max_h = if !self.in_audio_layout() && self.config.control_bar_pos == ControlBarPosition::Bottom {
+            (ch_dip - 56.0 - 102.0).clamp(132.0, PLAYLIST_WIN_H as f32)
+        } else {
+            PLAYLIST_WIN_H as f32
+        };
+        let ph_dip = (84.0 + self.playlist.items.len().max(1) as f32 * row_h + 10.0).clamp(126.0, max_h);
+
+        // Auto-scroll so the currently playing item is cleanly visible near top-third
+        let list_h = (ph_dip - 86.0).max(32.0);
+        let max_s = (self.playlist.items.len() as f32 * row_h + 4.0 - list_h).max(0.0);
+        let desired = (self.playlist.index as f32 * row_h - list_h * 0.35).clamp(0.0, max_s);
+        self.ui.playlist_panel.scroll_y = desired;
+        self.ui.playlist_panel.scroll_target = desired;
+        self.ui.anim.playlist_scroll_y.snap(desired);
+        self.ui.anim.playlist_alpha.snap(0.0);
+        self.ui.anim.playlist_alpha.set_target(1.0);
+
+        let pw = (PLAYLIST_WIN_W as f32 * s).round() as i32;
+        let ph = (ph_dip * s).round() as i32;
+        let origin = self.client_screen_origin();
+        let (ax, ay) = if self.in_audio_layout() {
+            if let Some(hb) = self.ui.hits_main.iter().find(|h| h.id == HitId::BtnPlaylist) {
+                (
+                    origin.x + (hb.rect.right() * s).round() as i32 - pw,
+                    origin.y + ((hb.rect.bottom() + 8.0) * s).round() as i32,
+                )
+            } else {
+                (origin.x + cw - pw - (12.0 * s).round() as i32, origin.y + (50.0 * s).round() as i32)
+            }
+        } else if let Some(r) = self.ui.video_playlist_btn_rect {
+            (origin.x + (r.right() * s).round() as i32 - pw, origin.y + ((r.bottom() + 8.0) * s).round() as i32)
+        } else {
+            (origin.x + cw - pw - (14.0 * s).round() as i32, origin.y + (56.0 * s).round() as i32)
+        };
+        let work = self.current_monitor_work_area();
+        let (px, py) = clamp_rect_to_work(ax, ay, pw, ph, work);
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        unsafe {
+            let _ = SetWindowPos(self.playlist_hwnd, z, px, py, pw, ph, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(self.playlist_hwnd);
+            let _ = SetFocus(self.playlist_hwnd);
+        }
+        self.draw_playlist_panel();
+        self.ensure_anim_timer();
+    }
+
+    fn close_playlist_panel(&mut self) {
+        if !self.ui.playlist_panel.open {
+            return;
+        }
+        self.ui.playlist_panel.open = false;
+        self.last_playlist_close = Some(Instant::now());
+        let was_dragging = self.ui.playlist_panel.dragging_scroll;
+        self.ui.playlist_panel.dragging_scroll = false;
+        self.ui.anim.playlist_alpha.set_target(0.0);
+        if was_dragging {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn draw_playlist_panel(&mut self) {
+        if !self.ui.playlist_panel.open && self.ui.anim.playlist_alpha.value <= 0.01 {
+            return;
+        }
+        let s = dpi_scale_for(self.playlist_hwnd);
+        let pa = self.ui.anim.playlist_alpha.value.clamp(0.0, 1.0);
+        let cfg = &self.config;
+        let gp = GlassPassParams {
+            corner_radius_dip: 16.0,
+            style: cfg.glass_style,
+            theme: cfg.ui_theme,
+            light_backdrop: 0.0,
+            surface_kind: 2,
+            materialize: pa,
+            opacity: pa,
+            content_scale: 0.96 + 0.04 * pa,
+            cursor_dip: self.ui.anim.cur_playlist,
+            cursor_active: self.ui.anim.cur_playlist_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.playlist_hwnd),
+        };
+        let anim_snap = self.ui.anim.clone();
+        let res = &self.res;
+        let pl = &self.playlist;
+        let st = &mut self.ui.playlist_panel;
+        let ok = self.playlist_surf.draw(res, s, &gp, Some(&anim_snap), |ctx, w, h, _| {
+            ctx.draw_playlist_window(w, h, pl, cfg, st);
+        });
+        self.last_playlist_draw = Instant::now();
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn update_playlist_scroll_from_y(&mut self, y_dip: f32) {
+        let tr = self.ui.playlist_panel.scroll_track;
+        if tr.h <= 1.0 || self.ui.playlist_panel.max_scroll_y <= 0.0 {
+            return;
+        }
+        let frac = ((y_dip - tr.y) / tr.h).clamp(0.0, 1.0);
+        let sy = frac * self.ui.playlist_panel.max_scroll_y;
+        self.ui.playlist_panel.scroll_y = sy;
+        self.ui.playlist_panel.scroll_target = sy;
+        self.ui.anim.playlist_scroll_y.snap(sy);
+        self.draw_playlist_panel();
+    }
+
+    fn toggle_media_info(&mut self) {
+        if self.ui.info_panel.open {
+            self.close_media_info();
+        } else {
+            self.open_media_info();
+        }
+    }
+
+    fn open_media_info(&mut self) {
+        self.close_menus();
+        self.ui.info_panel.open = true;
+        self.ui.info_panel.hovered = None;
+        self.ui.info_panel.dragging_scroll = false;
+        self.ui.info_panel.scroll_y = 0.0;
+        self.ui.info_panel.scroll_target = 0.0;
+        self.ui.info_panel.snapshot = self.build_media_info_snapshot();
+        self.ui.anim.info_scroll_y.snap(0.0);
+        self.ui.anim.info_alpha.snap(0.0);
+        self.ui.anim.info_alpha.set_target(1.0);
+        self.ui.anim.info_scale.snap(0.95);
+        self.ui.anim.info_scale.set_target(1.0);
+
+        let s = self.dpi_scale();
+        let iw = (INFO_WIN_W as f32 * s).round() as i32;
+        let ih = (INFO_WIN_H as f32 * s).round() as i32;
+        let mut mrc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.main_hwnd, &mut mrc);
+        }
+        let work = self.current_monitor_work_area();
+        let desired_x = if mrc.right + 12 + iw <= work.right {
+            mrc.right + 12
+        } else {
+            (mrc.left + mrc.right) / 2 - iw / 2
+        };
+        let desired_y = if mrc.right + 12 + iw <= work.right {
+            mrc.top
+        } else {
+            (mrc.top + mrc.bottom) / 2 - ih / 2
+        };
+        let (ix, iy) = clamp_rect_to_work(desired_x, desired_y, iw, ih, work);
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        unsafe {
+            let _ = SetWindowPos(self.info_hwnd, z, ix, iy, iw, ih, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(self.info_hwnd);
+            let _ = SetFocus(self.info_hwnd);
+            let _ = SetTimer(self.main_hwnd, TIMER_INFO_REFRESH, 500, None);
+        }
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        }
+        self.draw_info_panel();
+        self.ensure_anim_timer();
+    }
+
+    fn close_media_info(&mut self) {
+        if !self.ui.info_panel.open {
+            return;
+        }
+        self.ui.info_panel.open = false;
+        let was_dragging = self.ui.info_panel.dragging_scroll;
+        self.ui.info_panel.dragging_scroll = false;
+        self.ui.anim.info_alpha.set_target(0.0);
+        self.ui.anim.info_scale.set_target(0.95);
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_INFO_REFRESH);
+            if was_dragging {
+                let _ = ReleaseCapture();
+            }
+        }
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn refresh_media_info_if_open(&mut self) {
+        if !self.ui.info_panel.open {
+            return;
+        }
+        let next = self.build_media_info_snapshot();
+        let copy_flashing = self.ui.info_panel.is_copied_flash();
+        let changed = next != self.ui.info_panel.snapshot || copy_flashing;
+        if changed {
+            self.ui.info_panel.snapshot = next;
+            if self.ui.info_panel.copied_until.is_some() && !copy_flashing {
+                self.ui.info_panel.copied_until = None;
+            }
+            self.draw_info_panel();
+        }
+    }
+
+    fn draw_info_panel(&mut self) {
+        if !self.ui.info_panel.open && self.ui.anim.info_alpha.value <= 0.01 {
+            return;
+        }
+        let s = dpi_scale_for(self.info_hwnd);
+        let ia = self.ui.anim.info_alpha.value.clamp(0.0, 1.0);
+        let isc = self.ui.anim.info_scale.value.clamp(0.92, 1.04);
+        let cfg = &self.config;
+        let gp = GlassPassParams {
+            corner_radius_dip: 16.0,
+            style: cfg.glass_style,
+            theme: cfg.ui_theme,
+            light_backdrop: 0.0,
+            surface_kind: 2,
+            materialize: ia,
+            opacity: ia,
+            content_scale: isc,
+            cursor_dip: self.ui.anim.cur_info,
+            cursor_active: self.ui.anim.cur_info_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.info_hwnd),
+        };
+        let anim_snap = self.ui.anim.clone();
+        let res = &self.res;
+        let st = &mut self.ui.info_panel;
+        let ok = self.info_surf.draw(res, s, &gp, Some(&anim_snap), |ctx, w, h, _| {
+            ctx.draw_info_window(w, h, cfg, st);
+        });
+        self.last_info_draw = Instant::now();
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn update_info_scroll_from_y(&mut self, y_dip: f32) {
+        let tr = self.ui.info_panel.scroll_track;
+        if tr.h <= 1.0 || self.ui.info_panel.max_scroll_y <= 0.0 {
+            return;
+        }
+        let frac = ((y_dip - tr.y) / tr.h).clamp(0.0, 1.0);
+        let sy = frac * self.ui.info_panel.max_scroll_y;
+        self.ui.info_panel.scroll_y = sy;
+        self.ui.info_panel.scroll_target = sy;
+        self.ui.anim.info_scroll_y.snap(sy);
+        self.draw_info_panel();
+    }
+
+    fn copy_media_info_to_clipboard(&mut self) {
+        let text = self.ui.info_panel.snapshot.to_plain_text();
+        if text.is_empty() {
+            return;
+        }
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * std::mem::size_of::<u16>();
+        let ok = unsafe {
+            if OpenClipboard(self.info_hwnd).is_err() {
+                false
+            } else {
+                let _ = EmptyClipboard();
+                let mut copied = false;
+                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                    let ptr = GlobalLock(hmem) as *mut u16;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+                        let _ = GlobalUnlock(hmem);
+                        // CF_UNICODETEXT = 13
+                        if SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0)).is_ok() {
+                            copied = true;
+                        }
+                    }
+                    if !copied {
+                        let _ = GlobalFree(hmem);
+                    }
+                }
+                let _ = CloseClipboard();
+                copied
+            }
+        };
+        if ok {
+            self.ui.info_panel.copied_until = Some(Instant::now() + Duration::from_millis(1600));
+            self.show_toast("メディア情報をコピーしました");
+            self.draw_info_panel();
+        } else {
+            self.show_toast("クリップボードへのコピーに失敗しました");
+        }
+    }
+
+    fn handle_info_click(&mut self, hit: HitId, y_dip: f32) {
+        match hit {
+            HitId::InfoClose => self.close_media_info(),
+            HitId::InfoCopy => self.copy_media_info_to_clipboard(),
+            HitId::InfoScrollTrack => {
+                self.ui.info_panel.dragging_scroll = true;
+                self.update_info_scroll_from_y(y_dip);
+                unsafe { SetCapture(self.info_hwnd); }
+            }
+            _ => {}
+        }
+    }
+
+    fn build_media_info_snapshot(&self) -> MediaInfoSnapshot {
+        let Some(player) = self.player.as_ref() else {
+            return MediaInfoSnapshot::default();
+        };
+        if !player.state.loaded && self.active_still_image.is_none() {
+            return MediaInfoSnapshot::default();
+        }
+
+        let pb = &player.state;
+        let path_str = if let Some(img) = self.active_still_image.as_ref() {
+            img.path.to_string_lossy().into_owned()
+        } else {
+            pb.file_path.clone()
+        };
+        let path = Path::new(&path_str);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path_str)
+            .to_string();
+        let parent_dir = path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let file_size_fs = std::fs::metadata(path).ok().map(|m| m.len());
+
+        let is_still_wic = self.active_still_image.is_some();
+        let is_audio = pb.media_kind == MediaKind::Audio && !is_still_wic;
+        let details = if !is_still_wic {
+            player.query_media_details()
+        } else {
+            Default::default()
+        };
+
+        let push = |rows: &mut Vec<MediaInfoRow>, label: &str, value: String| {
+            let v = value.trim();
+            if !v.is_empty() {
+                rows.push(MediaInfoRow {
+                    label: label.to_string(),
+                    value: v.to_string(),
+                });
+            }
+        };
+
+        let mut sections = Vec::new();
+        let mut sub_parts: Vec<String> = Vec::new();
+
+        // 1. File section
+        let mut file_rows = Vec::new();
+        push(&mut file_rows, "ファイル名", file_name.clone());
+        let format_label = if let Some(img) = self.active_still_image.as_ref() {
+            img.container_format.clone()
+        } else if is_audio && !self.audio_meta.file_type_label.is_empty() {
+            self.audio_meta.file_type_label.clone()
+        } else if !details.file_format.is_empty() {
+            details.file_format.to_ascii_uppercase()
+        } else {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_default()
+        };
+        push(&mut file_rows, "形式 / コンテナ", format_label.clone());
+
+        let size_bytes = details.file_size.or(file_size_fs);
+        if let Some(sz) = size_bytes {
+            push(&mut file_rows, "ファイルサイズ", format_file_size(sz));
+        }
+        let duration_opt = details
+            .duration
+            .or_else(|| self.audio_meta.duration_sec)
+            .or_else(|| (pb.duration > 0.0).then_some(pb.duration));
+        if let Some(dur) = duration_opt {
+            push(&mut file_rows, "再生時間", format_duration_detail(dur));
+        }
+        let overall_bps = if let Some(kbps) = self.audio_meta.overall_bitrate_kbps.filter(|&k| k > 0) {
+            Some(kbps as f64 * 1_000.0)
+        } else if let (Some(sz), Some(dur)) = (size_bytes, duration_opt) {
+            (dur > 0.05).then_some((sz as f64 * 8.0) / dur)
+        } else {
+            None
+        };
+        if let Some(bps) = overall_bps {
+            push(&mut file_rows, "総ビットレート", format_bitrate_bps(bps));
+        }
+        push(&mut file_rows, "保存先", parent_dir);
+        sections.push(MediaInfoSection {
+            title: "ファイル".into(),
+            rows: file_rows,
+        });
+
+        // 2. Video / Image section
+        if let Some(img) = self.active_still_image.as_ref() {
+            let mut vrows = Vec::new();
+            let res_str = if img.orig_width != img.width || img.orig_height != img.height {
+                format!("{} × {} (表示: {} × {})", img.orig_width, img.orig_height, img.width, img.height)
+            } else {
+                format!("{} × {}", img.orig_width, img.orig_height)
+            };
+            push(&mut vrows, "解像度", res_str);
+            push(&mut vrows, "アスペクト比", format_aspect_ratio(img.orig_width as i32, img.orig_height as i32));
+            let mp = (img.orig_width as f64 * img.orig_height as f64) / 1_000_000.0;
+            push(&mut vrows, "画素数", format!("{:.2} MP", mp));
+            push(&mut vrows, "フォーマット", img.container_format.clone());
+            push(&mut vrows, "ピクセル形式", img.pixel_format_label.clone());
+            push(
+                &mut vrows,
+                "カラープロファイル",
+                if img.has_icc_profile {
+                    "ICC プロファイル適用 (sRGB 変換)".into()
+                } else {
+                    "sRGB".into()
+                },
+            );
+            if img.exif_orientation != 1 {
+                push(&mut vrows, "EXIF 向き", format!("Orientation {}", img.exif_orientation));
+            }
+            sub_parts.push(img.container_format.clone());
+            sub_parts.push(format!("{}×{}", img.orig_width, img.orig_height));
+            sub_parts.push(img.pixel_format_label.clone());
+            sections.push(MediaInfoSection {
+                title: "画像".into(),
+                rows: vrows,
+            });
+        } else if !is_audio {
+            let mut vrows = Vec::new();
+            let w = details.video_w.unwrap_or(pb.video_w as i64) as i32;
+            let h = details.video_h.unwrap_or(pb.video_h as i64) as i32;
+            let dw = details.video_dw.unwrap_or(w as i64) as i32;
+            let dh = details.video_dh.unwrap_or(h as i64) as i32;
+            if w > 0 && h > 0 {
+                let res_s = if dw > 0 && dh > 0 && (dw != w || dh != h) {
+                    format!("{} × {} (表示: {} × {})", w, h, dw, dh)
+                } else {
+                    format!("{} × {}", w, h)
+                };
+                push(&mut vrows, "解像度", res_s);
+                sub_parts.push(format!("{}×{}", w, h));
+                push(&mut vrows, "アスペクト比", format_aspect_ratio(dw.max(w), dh.max(h)));
+            }
+            let rot = ((details.rotate % 360) + 360) % 360;
+            if rot != 0 {
+                push(&mut vrows, "回転", format!("{}°", rot));
+            }
+            let fps_str = match (details.container_fps, details.estimated_vf_fps) {
+                (Some(cf), Some(ef)) if (cf - ef).abs() >= 0.25 && !pb.is_still_image => {
+                    sub_parts.push(format!("{:.2} fps", cf));
+                    format!("{:.3} fps (実測 {:.2} fps)", cf, ef)
+                }
+                (Some(cf), _) => {
+                    sub_parts.push(format!("{:.2} fps", cf));
+                    format!("{:.3} fps", cf)
+                }
+                (None, Some(ef)) => {
+                    sub_parts.push(format!("{:.2} fps", ef));
+                    format!("{:.2} fps", ef)
+                }
+                _ => String::new(),
+            };
+            push(&mut vrows, "フレームレート", fps_str);
+            if let Some(fc) = details.estimated_frame_count {
+                push(&mut vrows, "総フレーム数", format!("{} フレーム", fc));
+            }
+            let vcodec = if !details.video_codec.is_empty() {
+                details.video_codec.clone()
+            } else {
+                details.video_format.to_ascii_uppercase()
+            };
+            if !vcodec.is_empty() {
+                sub_parts.push(vcodec.split(' ').next().unwrap_or(&vcodec).to_string());
+                push(&mut vrows, "映像コーデック", vcodec);
+            }
+            if let Some(bps) = details.video_bitrate {
+                push(&mut vrows, "映像ビットレート", format_bitrate_bps(bps));
+            }
+            let active_pf = if !details.hw_pixelformat.is_empty() {
+                details.hw_pixelformat.as_str()
+            } else {
+                details.pixelformat.as_str()
+            };
+            if !active_pf.is_empty() {
+                let pf_label = match describe_pixel_format_bits(active_pf) {
+                    Some(desc) => format!("{} ({})", active_pf, desc),
+                    None => active_pf.to_string(),
+                };
+                push(&mut vrows, "ピクセル形式", pf_label);
+            }
+            let mut color_parts = Vec::new();
+            let hdr_label = describe_hdr_transfer(&details.gamma, &details.primaries);
+            color_parts.push(hdr_label);
+            if !details.primaries.is_empty() {
+                color_parts.push(details.primaries.to_ascii_uppercase());
+            }
+            if !details.colormatrix.is_empty() && details.colormatrix != details.primaries {
+                color_parts.push(details.colormatrix.to_ascii_uppercase());
+            }
+            if !details.colorlevels.is_empty() {
+                color_parts.push(details.colorlevels.clone());
+            }
+            if !color_parts.is_empty() {
+                push(&mut vrows, "色空間 / レンジ", color_parts.join(" · "));
+            }
+            let hw = details.hwdec_current.trim();
+            if !pb.is_still_image {
+                let dec_label = if !hw.is_empty() && hw != "no" {
+                    format!("ハードウェア ({})", hw)
+                } else {
+                    "ソフトウェア".into()
+                };
+                push(&mut vrows, "デコード方式", dec_label);
+            }
+            let vtrack_count = pb.tracks.iter().filter(|t| t.kind == "video" && !t.albumart).count();
+            if vtrack_count > 1 {
+                push(&mut vrows, "映像トラック数", format!("{} トラック", vtrack_count));
+            }
+            if !vrows.is_empty() {
+                sections.push(MediaInfoSection {
+                    title: "映像".into(),
+                    rows: vrows,
+                });
+            }
+        }
+
+        // 3. Audio section
+        let has_audio_info = is_audio
+            || !details.audio_codec.is_empty()
+            || !details.audio_codec_name.is_empty()
+            || details.audio_samplerate.is_some();
+        if has_audio_info {
+            let mut arows = Vec::new();
+            let acodec = if !details.audio_codec.is_empty() {
+                details.audio_codec.clone()
+            } else if !details.audio_codec_name.is_empty() {
+                details.audio_codec_name.to_ascii_uppercase()
+            } else if !self.audio_meta.file_type_label.is_empty() {
+                self.audio_meta.file_type_label.clone()
+            } else {
+                String::new()
+            };
+            if is_audio && !format_label.is_empty() {
+                sub_parts.push(format_label);
+            } else if !details.audio_codec_name.is_empty() {
+                sub_parts.push(details.audio_codec_name.to_ascii_uppercase());
+            }
+            push(&mut arows, "音声コーデック", acodec);
+
+            let sr = self
+                .audio_meta
+                .sample_rate
+                .map(|v| v as i64)
+                .or(details.audio_samplerate);
+            if let Some(hz) = sr {
+                let khz = hz as f64 / 1000.0;
+                let sr_str = if (khz - khz.round()).abs() < 0.01 {
+                    format!("{:.0} kHz ({} Hz)", khz, hz)
+                } else {
+                    format!("{:.1} kHz ({} Hz)", khz, hz)
+                };
+                if is_audio {
+                    sub_parts.push(if (khz - khz.round()).abs() < 0.01 {
+                        format!("{:.0}kHz", khz)
+                    } else {
+                        format!("{:.1}kHz", khz)
+                    });
+                }
+                push(&mut arows, "サンプリング周波数", sr_str);
+            }
+
+            let out_fmt = describe_audio_sample_fmt(&details.audio_format);
+            let bd_str = match (self.audio_meta.bit_depth.filter(|&b| b > 0), out_fmt.is_empty()) {
+                (Some(bd), false) => {
+                    if is_audio {
+                        sub_parts.push(format!("{}-bit", bd));
+                    }
+                    format!("{}-bit (出力: {})", bd, out_fmt)
+                }
+                (Some(bd), true) => {
+                    if is_audio {
+                        sub_parts.push(format!("{}-bit", bd));
+                    }
+                    format!("{}-bit", bd)
+                }
+                (None, false) => format!("出力: {}", out_fmt),
+                (None, true) => String::new(),
+            };
+            push(&mut arows, "量子化 / 出力形式", bd_str);
+
+            let ch = self
+                .audio_meta
+                .channels
+                .map(|c| c as u32)
+                .or_else(|| details.audio_channels.map(|c| c as u32))
+                .unwrap_or(0);
+            let ch_str = describe_channels(ch, &details.audio_hr_channels);
+            if is_audio && ch > 0 {
+                sub_parts.push(format!("{}ch", ch));
+            }
+            push(&mut arows, "チャンネル構成", ch_str);
+
+            let abps = details
+                .audio_bitrate
+                .or_else(|| self.audio_meta.audio_bitrate_kbps.filter(|&k| k > 0).map(|k| k as f64 * 1000.0));
+            if let Some(bps) = abps {
+                push(&mut arows, "音声ビットレート", format_bitrate_bps(bps));
+            }
+
+            let atracks: Vec<_> = pb.tracks.iter().filter(|t| t.kind == "audio").collect();
+            if atracks.len() > 1 {
+                let sel = atracks
+                    .iter()
+                    .find(|t| t.selected)
+                    .map(|t| t.display_label())
+                    .unwrap_or_default();
+                let txt = if sel.is_empty() {
+                    format!("{} トラック", atracks.len())
+                } else {
+                    format!("{} ({} トラック中)", sel, atracks.len())
+                };
+                push(&mut arows, "音声トラック", txt);
+            }
+            if !arows.is_empty() {
+                sections.push(MediaInfoSection {
+                    title: "音声".into(),
+                    rows: arows,
+                });
+            }
+        }
+
+        // 4. Tag metadata section (only shown when non-empty)
+        let mut trows = Vec::new();
+        let t_title = if is_audio && !self.audio_meta.title.is_empty() {
+            self.audio_meta.title.clone()
+        } else if !details.tag_title.is_empty() {
+            details.tag_title.clone()
+        } else {
+            String::new()
+        };
+        let t_artist = if !self.audio_meta.artist.is_empty() {
+            self.audio_meta.artist.clone()
+        } else {
+            details.tag_artist.clone()
+        };
+        let t_album = if !self.audio_meta.album.is_empty() {
+            self.audio_meta.album.clone()
+        } else {
+            details.tag_album.clone()
+        };
+        let t_date = if let Some(y) = self.audio_meta.year {
+            y.to_string()
+        } else {
+            details.tag_date.clone()
+        };
+        let t_track = match (self.audio_meta.track, self.audio_meta.track_total) {
+            (Some(tr), Some(tot)) if tot > 0 => format!("{} / {}", tr, tot),
+            (Some(tr), _) => tr.to_string(),
+            _ => details.tag_track.clone(),
+        };
+        let t_genre = if !self.audio_meta.genre.is_empty() {
+            self.audio_meta.genre.clone()
+        } else {
+            details.tag_genre.clone()
+        };
+        push(&mut trows, "タイトル", t_title);
+        push(&mut trows, "アーティスト", t_artist);
+        push(&mut trows, "アルバム", t_album);
+        push(&mut trows, "年 / 日付", t_date);
+        push(&mut trows, "トラック", t_track);
+        push(&mut trows, "ジャンル", t_genre);
+        push(&mut trows, "エンコーダ", self.audio_meta.encoder.clone());
+        if !trows.is_empty() {
+            sections.push(MediaInfoSection {
+                title: "タグ情報".into(),
+                rows: trows,
+            });
+        }
+
+        MediaInfoSnapshot {
+            headline: file_name,
+            subtitle: sub_parts.join(" · "),
+            sections,
+        }
+    }
+
+    fn handle_playlist_click(&mut self, hit: HitId, y_dip: f32) {
+        match hit {
+            HitId::PlaylistClose => self.close_playlist_panel(),
+            HitId::PlaylistSort(by) => {
+                let asc = if self.playlist.sort_by == by {
+                    !self.playlist.sort_asc
+                } else {
+                    true
+                };
+                self.playlist.set_sort(by, asc);
+                self.config.playlist_sort_by = by;
+                self.config.playlist_sort_asc = asc;
+                self.schedule_config_save();
+                self.draw_playlist_panel();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() && self.is_loaded() {
+                    self.draw_video_canvas(false);
+                }
+            }
+            HitId::PlaylistSortDir => {
+                let asc = !self.playlist.sort_asc;
+                self.playlist.set_sort(self.playlist.sort_by, asc);
+                self.config.playlist_sort_asc = asc;
+                self.schedule_config_save();
+                self.draw_playlist_panel();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() && self.is_loaded() {
+                    self.draw_video_canvas(false);
+                }
+            }
+            HitId::PlaylistReload => {
+                if self.playlist.reload_current_folder() {
+                    let count = self.playlist.items.len();
+                    self.show_toast(format!("一覧を再読み込み ({}件)", count));
+                } else {
+                    self.show_toast("再読み込みに失敗しました");
+                }
+                self.draw_playlist_panel();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() && self.is_loaded() {
+                    self.draw_video_canvas(false);
+                }
+            }
+            HitId::PlaylistItem(idx) => {
+                if let Some(p) = self.playlist.jump_to(idx).cloned() {
+                    self.load_current_file(&p);
+                    self.draw_playlist_panel();
+                }
+            }
+            HitId::PlaylistScrollTrack => {
+                self.ui.playlist_panel.dragging_scroll = true;
+                self.update_playlist_scroll_from_y(y_dip);
+                unsafe { SetCapture(self.playlist_hwnd); }
+            }
+            _ => {}
+        }
+    }
+
+    fn close_menus(&mut self) {
+        self.ui.context_menu = None;
+        self.ui.anim.menu_hover_seeded = false;
+        self.ui.anim.menu_hover_a.snap(0.0);
+        self.ui.anim.submenu_hover_seeded = false;
+        self.ui.anim.submenu_hover_a.snap(0.0);
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SUBMENU_CLOSE);
+            let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.submenu_hwnd, SW_HIDE);
+        }
+        self.arm_hide_timer(false);
+    }
+
+    fn open_context_menu_at_cursor(&mut self) {
+        self.set_cursor_hidden(false);
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SINGLE_CLICK);
+            // Bring main_hwnd to foreground so clicking outside ALWAYS fires WA_INACTIVE (no zombie menu!)
+            let _ = SetForegroundWindow(self.main_hwnd);
+        }
+        let mut cp = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cp);
+        }
+        self.close_settings();
+        self.close_playlist_panel();
+        if let Some(p) = self.player.as_mut() {
+            p.refresh_tracks();
+        }
+        let pb = self.playback();
+        let loaded = pb.loaded;
+        let is_still = pb.is_still_image;
+        let is_audio = self.is_audio_mode();
+        let key_of = |a: Action| self.config.keys.get(&a).cloned().unwrap_or_default();
+
+        let mut items = Vec::new();
+        items.push(MenuEntry {
+            label: "ファイルを開く...".into(),
+            shortcut: key_of(Action::OpenFile),
+            checked: false,
+            has_submenu: false,
+            enabled: true,
+            command: MenuCommand::OpenFile,
+        });
+        if loaded && !is_still {
+            items.push(MenuEntry {
+                label: if pb.paused || pb.eof_reached { "再生".into() } else { "一時停止".into() },
+                shortcut: key_of(Action::PlayPause),
+                checked: false,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::PlayPause,
+            });
+        }
+        if loaded {
+            items.push(MenuEntry {
+                label: "前のファイル".into(),
+                shortcut: key_of(Action::PrevFile),
+                checked: false,
+                has_submenu: false,
+                enabled: self.playlist.has_prev(),
+                command: MenuCommand::PrevFile,
+            });
+            items.push(MenuEntry {
+                label: "次のファイル".into(),
+                shortcut: key_of(Action::NextFile),
+                checked: false,
+                has_submenu: false,
+                enabled: self.playlist.has_next(),
+                command: MenuCommand::NextFile,
+            });
+        }
+        items.push(MenuEntry { label: String::new(), shortcut: String::new(), checked: false, has_submenu: false, enabled: false, command: MenuCommand::Separator });
+
+        if loaded && !is_audio {
+            items.push(MenuEntry {
+                label: "オリジナルサイズ (1:1)".into(),
+                shortcut: key_of(Action::OriginalSize),
+                checked: false,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::OriginalSize,
+            });
+            items.push(MenuEntry {
+                label: "ウィンドウにフィット".into(),
+                shortcut: key_of(Action::FitWindow),
+                checked: false,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::FitWindow,
+            });
+        }
+        if loaded && !is_still {
+            items.push(MenuEntry {
+                label: format!("再生速度 ({:.2}x)", pb.speed),
+                shortcut: String::new(),
+                checked: false,
+                has_submenu: true,
+                enabled: true,
+                command: MenuCommand::SubMenu(SubMenuKind::Speed),
+            });
+            items.push(MenuEntry {
+                label: "音声トラック".into(),
+                shortcut: String::new(),
+                checked: false,
+                has_submenu: true,
+                enabled: true,
+                command: MenuCommand::SubMenu(SubMenuKind::AudioTracks),
+            });
+            if !is_audio {
+                items.push(MenuEntry {
+                    label: "字幕トラック".into(),
+                    shortcut: String::new(),
+                    checked: false,
+                    has_submenu: true,
+                    enabled: true,
+                    command: MenuCommand::SubMenu(SubMenuKind::SubTracks),
+                });
+            }
+            items.push(MenuEntry { label: String::new(), shortcut: String::new(), checked: false, has_submenu: false, enabled: false, command: MenuCommand::Separator });
+            if !is_audio {
+                items.push(MenuEntry {
+                    label: "コマ送り".into(),
+                    shortcut: key_of(Action::FrameStep),
+                    checked: false,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::FrameStep,
+                });
+                items.push(MenuEntry {
+                    label: "コマ戻し".into(),
+                    shortcut: key_of(Action::FrameBackStep),
+                    checked: false,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::FrameBackStep,
+                });
+            }
+        }
+        if loaded && !is_audio {
+            items.push(MenuEntry {
+                label: "スクリーンショット保存".into(),
+                shortcut: key_of(Action::Screenshot),
+                checked: false,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::Screenshot,
+            });
+        }
+        if loaded && !is_still {
+            items.push(MenuEntry {
+                label: format!("ループ: {}", self.config.loop_mode.label_ja()),
+                shortcut: key_of(Action::ToggleLoop),
+                checked: self.config.loop_mode != LoopMode::Off,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::ToggleLoop,
+            });
+        }
+        items.push(MenuEntry {
+            label: "最前面表示".into(),
+            shortcut: key_of(Action::AlwaysOnTop),
+            checked: self.config.always_on_top,
+            has_submenu: false,
+            enabled: true,
+            command: MenuCommand::ToggleAlwaysOnTop,
+        });
+        items.push(MenuEntry { label: String::new(), shortcut: String::new(), checked: false, has_submenu: false, enabled: false, command: MenuCommand::Separator });
+        items.push(MenuEntry {
+            label: "メディア情報...".into(),
+            shortcut: key_of(Action::ToggleMediaInfo),
+            checked: self.ui.info_panel.open,
+            has_submenu: false,
+            enabled: loaded,
+            command: MenuCommand::ToggleMediaInfo,
+        });
+        items.push(MenuEntry {
+            label: "設定...".into(),
+            shortcut: key_of(Action::OpenSettings),
+            checked: false,
+            has_submenu: false,
+            enabled: true,
+            command: MenuCommand::OpenSettings,
+        });
+        items.push(MenuEntry {
+            label: "終了".into(),
+            shortcut: key_of(Action::Quit),
+            checked: false,
+            has_submenu: false,
+            enabled: true,
+            command: MenuCommand::Quit,
+        });
+
+        let (mw_dip, mh_dip) = self.res.measure_menu_size(&items);
+        let s = dpi_scale_for_point(cp, self.dpi_scale());
+        let mw = (mw_dip * s).round() as i32;
+        let mh = (mh_dip * s).round() as i32;
+
+        // Clamp strictly inside the monitor work area containing the cursor (works even from compact mini-player!)
+        let work = monitor_work_for_point(cp);
+        let (mx, my) = clamp_rect_to_work(cp.x, cp.y, mw, mh, work);
+        self.menu_screen_rect = RECT { left: mx, top: my, right: mx + mw, bottom: my + mh };
+
+        self.ui.context_menu = Some(ContextMenuState {
+            items,
+            item_rects: Vec::new(),
+            open_sub: None,
+            hovered_main: None,
+            hovered_sub: None,
+        });
+
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        unsafe {
+            let _ = ShowWindow(self.submenu_hwnd, SW_HIDE);
+        }
+        // Ensure opaque canvas_hwnd VRAM CopyResource backdrop exists before showing menu in Empty/Audio mode
+        if (!self.is_loaded() || self.in_audio_layout()) && !self.res.has_valid_backdrop() {
+            self.draw_main_window();
+        }
+        unsafe {
+            let _ = SetWindowPos(self.menu_hwnd, z, mx, my, mw, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        self.ui.anim.menu_hover_a.snap(0.0);
+        self.ui.anim.menu_hover_seeded = false;
+        self.ui.anim.submenu_hover_a.snap(0.0);
+        self.ui.anim.submenu_hover_seeded = false;
+        self.ui.anim.menu_alpha.snap(0.0);
+        self.ui.anim.menu_alpha.set_target(1.0);
+        self.refresh_backdrop_if_needed(true);
+        self.draw_menu();
+        self.ensure_anim_timer();
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_HIDE_OVERLAY);
+        }
+    }
+
+    fn draw_menu(&mut self) {
+        let s = dpi_scale_for(self.menu_hwnd);
+        let style = self.config.glass_style;
+        let ma = self.ui.anim.menu_alpha.value.clamp(0.0, 1.0);
+        let gp = GlassPassParams {
+            corner_radius_dip: 14.0,
+            style,
+            theme: self.config.ui_theme,
+            light_backdrop: 0.0,
+            surface_kind: 2,
+            materialize: ma,
+            opacity: ma,
+            content_scale: 0.96 + ma * 0.04,
+            cursor_dip: self.ui.anim.cur_menu,
+            cursor_active: self.ui.anim.cur_menu_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.menu_hwnd),
+        };
+        let Some(menu) = self.ui.context_menu.as_mut() else { return };
+        let res = &self.res;
+        let items = &menu.items;
+        let hovered = menu.hovered_main;
+        let hover_slide = if self.ui.anim.menu_hover_a.value > 0.01 {
+            Some((self.ui.anim.menu_hover_y.value, self.ui.anim.menu_hover_a.value))
+        } else {
+            None
+        };
+        let out_rects = &mut menu.item_rects;
+        let ok = self.menu_surf.draw(res, s, &gp, None, |ctx, w, h, _| {
+            ctx.draw_menu_window(w, h, items, hovered, hover_slide, style, out_rects);
+        });
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn open_submenu_for_row(&mut self, row_idx: usize, kind: SubMenuKind) {
+        let pb = self.playback();
+        let sub_items = match kind {
+            SubMenuKind::Speed => [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+                .into_iter()
+                .map(|sp| MenuEntry {
+                    label: format!("{:.2}x", sp),
+                    shortcut: String::new(),
+                    checked: (pb.speed - sp).abs() < 0.01,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::SetSpeed(sp),
+                })
+                .collect(),
+            SubMenuKind::AudioTracks => {
+                let mut v: Vec<MenuEntry> = pb
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == "audio")
+                    .map(|t| MenuEntry {
+                        label: t.display_label(),
+                        shortcut: String::new(),
+                        checked: t.selected,
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SelectAudio(t.id),
+                    })
+                    .collect();
+                if v.is_empty() {
+                    v.push(MenuEntry {
+                        label: "(音声トラックなし)".into(),
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: false,
+                        command: MenuCommand::Disabled,
+                    });
+                }
+                v
+            }
+            SubMenuKind::SubTracks => {
+                let any_sel = pb.tracks.iter().any(|t| t.kind == "sub" && t.selected);
+                let mut v = vec![MenuEntry {
+                    label: "オフ".into(),
+                    shortcut: String::new(),
+                    checked: !any_sel,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::SelectSubtitle(None),
+                }];
+                for t in pb.tracks.iter().filter(|t| t.kind == "sub") {
+                    v.push(MenuEntry {
+                        label: t.display_label(),
+                        shortcut: String::new(),
+                        checked: t.selected,
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SelectSubtitle(Some(t.id)),
+                    });
+                }
+                v.push(MenuEntry {
+                    label: "外部字幕を読み込む...".into(),
+                    shortcut: String::new(),
+                    checked: false,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::LoadExternalSubtitle,
+                });
+                v
+            }
+        };
+
+        let (sw_dip, sh_dip) = self.res.measure_menu_size(&sub_items);
+        let menu_anchor = POINT {
+            x: self.menu_screen_rect.left,
+            y: self.menu_screen_rect.top,
+        };
+        let s = dpi_scale_for_point(menu_anchor, dpi_scale_for(self.menu_hwnd));
+        let sw = (sw_dip * s).round() as i32;
+        let sh = (sh_dip * s).round() as i32;
+
+        let row_top_dip = self
+            .ui
+            .context_menu
+            .as_ref()
+            .and_then(|m| m.item_rects.get(row_idx))
+            .map(|r| r.y)
+            .unwrap_or(9.0);
+        let sy_raw = self.menu_screen_rect.top + ((row_top_dip - 9.0) * s).round() as i32;
+
+        let work = monitor_work_for_point(POINT {
+            x: self.menu_screen_rect.left,
+            y: self.menu_screen_rect.top,
+        });
+        let sx = if self.menu_screen_rect.right + 6 + sw <= work.right {
+            self.menu_screen_rect.right + 6
+        } else {
+            (self.menu_screen_rect.left - sw - 6).max(work.left)
+        };
+        let (_, sy) = clamp_rect_to_work(sx, sy_raw, sw, sh, work);
+
+        if let Some(m) = self.ui.context_menu.as_mut() {
+            m.open_sub = Some((kind, sub_items, row_top_dip));
+            m.hovered_sub = None;
+        }
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SUBMENU_CLOSE);
+            let _ = SetWindowPos(self.submenu_hwnd, z, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        self.ui.anim.submenu_hover_a.snap(0.0);
+        self.ui.anim.submenu_hover_seeded = false;
+        self.ui.anim.submenu_alpha.snap(0.0);
+        self.ui.anim.submenu_alpha.set_target(1.0);
+        self.draw_submenu();
+        self.ensure_anim_timer();
+    }
+
+    fn draw_submenu(&mut self) {
+        let s = dpi_scale_for(self.submenu_hwnd);
+        let style = self.config.glass_style;
+        let sa = self.ui.anim.submenu_alpha.value.clamp(0.0, 1.0);
+        let gp = GlassPassParams {
+            corner_radius_dip: 14.0,
+            style,
+            theme: self.config.ui_theme,
+            light_backdrop: 0.0,
+            surface_kind: 2,
+            materialize: sa,
+            opacity: sa,
+            content_scale: 0.96 + sa * 0.04,
+            cursor_dip: self.ui.anim.cur_submenu,
+            cursor_active: self.ui.anim.cur_submenu_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.submenu_hwnd),
+        };
+        let Some(menu) = self.ui.context_menu.as_ref() else { return };
+        let Some((_, ref items, _)) = menu.open_sub else { return };
+        let hovered = menu.hovered_sub;
+        let hover_slide = if self.ui.anim.submenu_hover_a.value > 0.01 {
+            Some((self.ui.anim.submenu_hover_y.value, self.ui.anim.submenu_hover_a.value))
+        } else {
+            None
+        };
+        let res = &self.res;
+        let rects = &mut self.submenu_item_rects;
+        let ok = self.submenu_surf.draw(res, s, &gp, None, |ctx, w, h, _| {
+            ctx.draw_menu_window(w, h, items, hovered, hover_slide, style, rects);
+        });
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn execute_menu_command(&mut self, cmd: MenuCommand, row_idx: usize) {
+        match cmd {
+            MenuCommand::SubMenu(kind) => {
+                self.open_submenu_for_row(row_idx, kind);
+                return;
+            }
+            MenuCommand::Separator | MenuCommand::Disabled => return,
+            _ => self.close_menus(),
+        }
+        match cmd {
+            MenuCommand::OpenFile => self.execute_action(Action::OpenFile),
+            MenuCommand::PlayPause => self.execute_action(Action::PlayPause),
+            MenuCommand::PrevFile => self.execute_action(Action::PrevFile),
+            MenuCommand::NextFile => self.execute_action(Action::NextFile),
+            MenuCommand::OriginalSize => self.execute_action(Action::OriginalSize),
+            MenuCommand::FitWindow => self.execute_action(Action::FitWindow),
+            MenuCommand::SetSpeed(sp) => {
+                if let Some(p) = self.player.as_mut() {
+                    p.set_speed(sp);
+                }
+                self.show_toast(format!("再生速度: {:.2}x", sp));
+                self.sync_floating_geometry_and_draw();
+            }
+            MenuCommand::SelectAudio(id) => {
+                if let Some(p) = self.player.as_mut() {
+                    p.select_audio(id);
+                    p.refresh_tracks();
+                    let msg = p.current_track_description("audio");
+                    self.show_toast(msg);
+                }
+            }
+            MenuCommand::SelectSubtitle(id) => {
+                if let Some(p) = self.player.as_mut() {
+                    p.select_subtitle(id);
+                    p.refresh_tracks();
+                    let msg = p.current_track_description("sub");
+                    self.show_toast(msg);
+                }
+            }
+            MenuCommand::LoadExternalSubtitle => self.request_dialog(PendingDialog::OpenSubtitle),
+            MenuCommand::FrameStep => self.execute_action(Action::FrameStep),
+            MenuCommand::FrameBackStep => self.execute_action(Action::FrameBackStep),
+            MenuCommand::Screenshot => self.execute_action(Action::Screenshot),
+            MenuCommand::ToggleLoop => self.execute_action(Action::ToggleLoop),
+            MenuCommand::ToggleAlwaysOnTop => self.execute_action(Action::AlwaysOnTop),
+            MenuCommand::ToggleMediaInfo => self.toggle_media_info(),
+            MenuCommand::OpenSettings => self.toggle_settings(),
+            MenuCommand::Quit => self.execute_action(Action::Quit),
+            _ => {}
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.ui.settings.open {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+
+    fn seed_settings_controls(&mut self) {
+        let seek_i = match self.config.seek_step_sec.round() as u32 { 3 => 0.0, 5 => 1.0, 10 => 2.0, _ => 3.0 };
+        let fine_i = match self.config.seek_fine_sec.round() as u32 { 1 => 0.0, 2 => 1.0, _ => 2.0 };
+        let vstep_i = match self.config.volume_step.round() as u32 { 2 => 0.0, 5 => 1.0, _ => 2.0 };
+        let vmax_i = match self.config.volume_max.round() as u32 { 100 => 0.0, 150 => 1.0, _ => 2.0 };
+        let end_i = match self.config.end_action { EndAction::Stop => 0.0, EndAction::NextFile => 1.0, EndAction::LoopAll => 2.0, EndAction::LoopOne => 3.0 };
+        let start_i = match self.config.startup_size { StartupSizeMode::RememberLast => 0.0, StartupSizeMode::FitVideo => 1.0 };
+        let qual_i = match self.config.quality_profile { QualityProfile::Lightweight => 0.0, QualityProfile::Balanced => 1.0, QualityProfile::HighSharp => 2.0 };
+        let theme_i = match self.config.ui_theme { UiTheme::LiquidGlass => 0.0, UiTheme::DarkSmoke => 1.0, UiTheme::Solid => 2.0 };
+        let glass_i = match self.config.glass_style {
+            GlassStyle::UltraClear => 0.0,
+            GlassStyle::Clear => 1.0,
+            GlassStyle::Standard => 2.0,
+            GlassStyle::Subtle => 3.0,
+        };
+        let hide_i = match self.config.overlay_hide_ms { 500 => 0.0, 900 => 1.0, 1500 => 2.0, 2500 => 3.0, _ => 4.0 };
+        let ss_i = match self.config.screenshot_format { ScreenshotFormat::Png => 0.0, ScreenshotFormat::Jpg => 1.0, ScreenshotFormat::Webp => 2.0 };
+        let empty_i = match self.config.empty_bg { EmptyBgStyle::AnimatedGradient => 0.0, EmptyBgStyle::SolidDark => 1.0 };
+        let speed_i = match (self.config.speed_step * 100.0).round() as u32 { 5 => 0.0, 10 => 1.0, _ => 2.0 };
+        let sub_i = match (self.config.sub_scale * 100.0).round() as u32 { 80 => 0.0, 100 => 1.0, 125 => 2.0, _ => 3.0 };
+        let pos_i = match self.config.control_bar_pos {
+            ControlBarPosition::Bottom => 0.0,
+            ControlBarPosition::Top => 1.0,
+            ControlBarPosition::Left => 2.0,
+            ControlBarPosition::Right => 3.0,
+        };
+        let edge_i = match self.config.edge_seek_sec.round() as u32 { 5 => 0.0, 10 => 1.0, 15 => 2.0, 30 => 3.0, _ => 4.0 };
+        let vis_i = match self.config.audio_vis_style {
+            AudioVisStyle::Bars => 0.0,
+            AudioVisStyle::Spectrum => 1.0,
+            AudioVisStyle::Waveform => 2.0,
+            AudioVisStyle::MirrorBars => 3.0,
+            AudioVisStyle::MirrorSpectrum => 4.0,
+        };
+        self.ui.anim.seed_segments(&[
+            seek_i, fine_i, vstep_i, vmax_i, end_i, start_i, qual_i, theme_i, glass_i, hide_i,
+            ss_i, empty_i, speed_i, sub_i, pos_i, edge_i, vis_i,
+        ]);
+        self.ui.anim.seed_toggles(&[
+            self.config.thumbnail_preview,
+            self.config.audio_visualizer,
+            self.config.osd_toast,
+            self.config.show_title_pill,
+            self.config.always_on_top,
+            self.config.hwdec_enabled,
+            self.config.audio_pitch_correction,
+            self.config.hr_seek,
+            self.config.sub_auto_load,
+            self.config.remember_volume,
+            self.config.prevent_sleep,
+            self.config.edge_dblclick_seek,
+            self.config.dynamic_transparency,
+            self.config.wavy_seekbar,
+        ]);
+        self.ui.anim.settings_scroll_y.snap(self.ui.settings.scroll_y);
+        self.ui.settings.scroll_target = self.ui.settings.scroll_y;
+    }
+
+    fn is_toggle_enabled(&self, id: &HitId) -> bool {
+        match id {
+            HitId::ToggleThumbPreview => self.config.thumbnail_preview,
+            HitId::ToggleAudioVis => self.config.audio_visualizer,
+            HitId::ToggleOsdToast => self.config.osd_toast,
+            HitId::ToggleShowTitlePill => self.config.show_title_pill,
+            HitId::ToggleAlwaysOnTop => self.config.always_on_top,
+            HitId::ToggleHwdec => self.config.hwdec_enabled,
+            HitId::TogglePitchCorrection => self.config.audio_pitch_correction,
+            HitId::ToggleHrSeek => self.config.hr_seek,
+            HitId::ToggleSubAutoLoad => self.config.sub_auto_load,
+            HitId::ToggleRememberVolume => self.config.remember_volume,
+            HitId::TogglePreventSleep => self.config.prevent_sleep,
+            HitId::ToggleEdgeDblClickSeek => self.config.edge_dblclick_seek,
+            HitId::ToggleDynamicTransparency => self.config.dynamic_transparency,
+            HitId::ToggleWavySeekbar => self.config.wavy_seekbar,
+            _ => false,
+        }
+    }
+
+    fn switch_settings_tab(&mut self, tab: SettingsTab, animate_pill: bool) {
+        if self.ui.settings.tab == tab {
+            return;
+        }
+        let old_idx = match self.ui.settings.tab {
+            SettingsTab::Playback => 0.0,
+            SettingsTab::Appearance => 1.0,
+            SettingsTab::Keybinds => 2.0,
+            SettingsTab::AppsAndFiles => 3.0,
+        };
+        let new_idx = match tab {
+            SettingsTab::Playback => 0.0,
+            SettingsTab::Appearance => 1.0,
+            SettingsTab::Keybinds => 2.0,
+            SettingsTab::AppsAndFiles => 3.0,
+        };
+        self.ui.settings.tab = tab;
+        self.ui.settings.capturing_action = None;
+        self.ui.settings.confirm_reset_all = false;
+        self.ui.settings.key_status_msg.clear();
+        self.ui.settings.scroll_y = 0.0;
+        self.ui.settings.scroll_target = 0.0;
+        self.ui.anim.settings_scroll_y.snap(0.0);
+        self.ui.anim.settings_content_dir = if new_idx >= old_idx { 1.0 } else { -1.0 };
+        self.ui.anim.settings_content_t.snap(0.0);
+        self.ui.anim.settings_content_t.set_target(1.0);
+        if animate_pill {
+            self.ui.anim.settings_tab_pos.set_target(new_idx);
+        }
+        if tab == SettingsTab::AppsAndFiles {
+            self.ui.settings.is_registered = file_assoc::is_registered_for_current_exe();
+        }
+    }
+
+    fn reset_settings_drags(&mut self, release_capture: bool) {
+        let was_dragging = self.ui.settings.dragging_scroll
+            || self.ui.settings.dragging_tab
+            || self.ui.settings.dragging_seg.is_some()
+            || self.ui.settings.dragging_toggle.is_some()
+            || self.ui.settings.dragging_cbar.is_some();
+        self.ui.settings.dragging_scroll = false;
+        self.ui.settings.dragging_tab = false;
+        self.ui.settings.tab_drag_moved = false;
+        self.ui.settings.tab_drag_on_active = false;
+        self.ui.settings.tab_drag_vel = 0.0;
+        self.ui.settings.tab_drag_last_t = None;
+        self.ui.settings.dragging_seg = None;
+        self.ui.settings.dragging_toggle = None;
+        self.ui.settings.dragging_cbar = None;
+        self.ui.anim.settings_tab_press.snap(0.0);
+        self.ui.anim.settings_tab_stretch.snap(0.0);
+        for p in &mut self.ui.anim.seg_press {
+            p.snap(0.0);
+        }
+        for p in &mut self.ui.anim.toggle_press {
+            p.snap(0.0);
+        }
+        if release_capture && was_dragging {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.set_cursor_hidden(false);
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SINGLE_CLICK);
+        }
+        self.close_menus();
+        self.close_playlist_panel();
+        self.reset_settings_drags(false);
+        self.ui.settings.open = true;
+        self.ui.settings.cbar_edit_audio = self.in_audio_layout();
+        self.ui.settings.capturing_action = None;
+        self.ui.settings.selected_key_action = None;
+        self.ui.settings.key_status_msg.clear();
+        self.ui.settings.confirm_reset_all = false;
+        self.ui.settings.is_registered = file_assoc::is_registered_for_current_exe();
+        self.ui.settings.portable_mode = self.portable_mode;
+        self.ui.settings.status_msg.clear();
+
+        let tab_idx = match self.ui.settings.tab {
+            SettingsTab::Playback => 0.0,
+            SettingsTab::Appearance => 1.0,
+            SettingsTab::Keybinds => 2.0,
+            SettingsTab::AppsAndFiles => 3.0,
+        };
+        self.ui.anim.settings_tab_pos.snap(tab_idx);
+        self.ui.anim.settings_tab_press.snap(0.0);
+        self.ui.anim.settings_tab_stretch.snap(0.0);
+        self.ui.anim.settings_content_t.snap(1.0);
+        self.seed_settings_controls();
+        if self.ui.anim.settings_alpha.value <= 0.01 {
+            self.ui.anim.settings_alpha.snap(0.0);
+            self.ui.anim.settings_scale.snap(0.95);
+        }
+        self.ui.anim.settings_alpha.set_target(1.0);
+        self.ui.anim.settings_scale.set_target(1.0);
+
+        self.hide_video_floating_bars();
+
+        let s = self.dpi_scale();
+        let sw = (SETTINGS_WIN_W as f32 * s).round() as i32;
+        let sh = (SETTINGS_WIN_H as f32 * s).round() as i32;
+        let mut mrc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.main_hwnd, &mut mrc);
+        }
+        let cx = (mrc.left + mrc.right) / 2 - sw / 2;
+        let cy = (mrc.top + mrc.bottom) / 2 - sh / 2;
+        let work = self.current_monitor_work_area();
+        let (sx, sy) = clamp_rect_to_work(cx, cy, sw, sh, work);
+        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_TOP };
+
+        // Ensure opaque canvas_hwnd VRAM CopyResource backdrop exists before showing settings in Empty/Audio mode
+        if (!self.is_loaded() || self.in_audio_layout()) && !self.res.has_valid_backdrop() {
+            self.draw_main_window();
+        }
+        if self.is_unified_video() && self.is_loaded() && !self.in_audio_layout() {
+            self.draw_video_canvas(false);
+        }
+        unsafe {
+            let _ = SetWindowPos(self.settings_hwnd, z, sx, sy, sw, sh, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(self.settings_hwnd);
+            let _ = SetFocus(self.settings_hwnd);
+        }
+        self.refresh_backdrop_if_needed(true);
+        self.draw_settings();
+        self.ensure_anim_timer();
+    }
+
+    fn close_settings(&mut self) {
+        if !self.ui.settings.open {
+            return;
+        }
+        self.reset_settings_drags(true);
+        self.ui.settings.open = false;
+        self.ui.settings.capturing_action = None;
+        self.ui.settings.confirm_reset_all = false;
+        self.ui.settings.key_status_msg.clear();
+        self.ui.anim.settings_alpha.set_target(0.0);
+        self.ui.anim.settings_scale.set_target(0.96);
+        if self.is_loaded() && !self.in_audio_layout() && self.ui.overlay_visible {
+            self.ui.anim.overlay_alpha.set_target(1.0);
+            self.ui.anim.overlay_slide.set_target(0.0);
+        }
+        unsafe {
+            let _ = SetForegroundWindow(self.main_hwnd);
+            let _ = SetFocus(self.main_hwnd);
+        }
+        self.sync_floating_geometry_and_draw();
+        self.arm_hide_timer(false);
+        self.ensure_anim_timer();
+    }
+
+    fn draw_settings(&mut self) {
+        if !self.ui.settings.open && self.ui.anim.settings_alpha.value <= 0.01 {
+            return;
+        }
+        let s = dpi_scale_for(self.settings_hwnd);
+        let cfg = &self.config;
+        let cfg_str = self.config_path.to_string_lossy().into_owned();
+        let sa = self.ui.anim.settings_alpha.value.clamp(0.0, 1.0);
+        let sc = self.ui.anim.settings_scale.value;
+        let gp = GlassPassParams {
+            corner_radius_dip: 18.0,
+            style: cfg.glass_style,
+            theme: cfg.ui_theme,
+            light_backdrop: 0.0,
+            surface_kind: 3,
+            materialize: sa,
+            opacity: sa,
+            content_scale: sc,
+            cursor_dip: self.ui.anim.cur_settings,
+            cursor_active: self.ui.anim.cur_settings_a.value,
+            press_swell: 0.0,
+            screen_rect: hwnd_client_screen_rect(self.settings_hwnd),
+        };
+        let anim_snap = self.ui.anim.clone();
+        let res = &self.res;
+        let st = &mut self.ui.settings;
+        let ok = self.settings_surf.draw(res, s, &gp, Some(&anim_snap), |ctx, w, h, _| {
+            ctx.draw_settings_window(w, h, cfg, &cfg_str, st);
+        });
+        self.last_settings_draw = Instant::now();
+        if !ok {
+            self.handle_gpu_failure();
+        }
+    }
+
+    fn clear_keybind(&mut self, action: Action, slot: u8) {
+        self.config.set_key_for(action, slot, String::new());
+        self.ui.settings.capturing_action = None;
+        self.ui.settings.selected_key_action = Some((action, slot));
+        let slot_label = if slot == 0 { "メイン" } else { "サブ" };
+        self.ui.settings.key_status_msg = format!("「{}」({})を未設定にしました", action.label_ja(), slot_label);
+        self.schedule_config_save();
+        self.draw_settings();
+    }
+
+    fn sync_accent_color(&mut self) {
+        self.res.album_accent_rgb = self.audio_meta.accent_rgb;
+        self.res.accent_rgb = match self.config.accent_color {
+            AccentColor::Album => self
+                .audio_meta
+                .accent_rgb
+                .unwrap_or_else(|| AccentColor::Blue.base_rgb()),
+            c => c.base_rgb(),
+        };
+    }
+
+    fn redraw_control_bar_surfaces(&mut self) {
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        } else if self.is_loaded() {
+            self.draw_bottom_bar();
+        }
+    }
+
+    fn handle_settings_click(&mut self, hit: HitId, y_dip: f32, right_click: bool) {
+        if right_click {
+            if let HitId::SettingsKeySlot(action, slot) = hit {
+                self.clear_keybind(action, slot);
+            }
+            return;
+        }
+        if hit != HitId::SettingsResetAll {
+            self.ui.settings.confirm_reset_all = false;
+        }
+
+        match hit {
+            HitId::SettingsClose => self.close_settings(),
+            HitId::SettingsTab(tab) => {
+                self.switch_settings_tab(tab, true);
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SettingsScrollTrack => {
+                self.ui.settings.dragging_scroll = true;
+                self.update_settings_scroll_from_y(y_dip);
+                unsafe { SetCapture(self.settings_hwnd); }
+            }
+            HitId::SetSeekStep(sec) => {
+                self.config.seek_step_sec = sec as f64;
+                self.ui.anim.seg_pos[0].set_target(match sec { 3 => 0.0, 5 => 1.0, 10 => 2.0, _ => 3.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSeekFine(sec) => {
+                self.config.seek_fine_sec = sec as f64;
+                self.ui.anim.seg_pos[1].set_target(match sec { 1 => 0.0, 2 => 1.0, _ => 2.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetEdgeSeekSec(sec) => {
+                self.config.edge_seek_sec = sec as f64;
+                self.ui.anim.seg_pos[15].set_target(match sec { 5 => 0.0, 10 => 1.0, 15 => 2.0, 30 => 3.0, _ => 4.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioVisStyle(st) => {
+                self.config.audio_vis_style = st;
+                self.ui.anim.seg_pos[16].set_target(match st {
+                    AudioVisStyle::Bars => 0.0,
+                    AudioVisStyle::Spectrum => 1.0,
+                    AudioVisStyle::Waveform => 2.0,
+                    AudioVisStyle::MirrorBars => 3.0,
+                    AudioVisStyle::MirrorSpectrum => 4.0,
+                });
+                self.schedule_config_save();
+                self.update_vis_timer();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleDynamicTransparency => {
+                self.config.dynamic_transparency = !self.config.dynamic_transparency;
+                self.ui.anim.set_toggle_target(12, self.config.dynamic_transparency);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleWavySeekbar => {
+                self.config.wavy_seekbar = !self.config.wavy_seekbar;
+                self.ui.anim.set_toggle_target(13, self.config.wavy_seekbar);
+                self.schedule_config_save();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() && self.is_loaded() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAccentColor(ac) => {
+                self.config.accent_color = ac;
+                self.sync_accent_color();
+                self.schedule_config_save();
+                self.redraw_control_bar_surfaces();
+                if self.ui.playlist_panel.open {
+                    self.draw_playlist_panel();
+                }
+                if self.ui.info_panel.open {
+                    self.draw_info_panel();
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ControlBarEditMode(is_audio) => {
+                self.ui.settings.cbar_edit_audio = is_audio;
+                self.ui.settings.dragging_cbar = None;
+                self.draw_settings();
+            }
+            HitId::ControlBarReset => {
+                if self.ui.settings.cbar_edit_audio {
+                    self.config.audio_control_bar_items = ControlBarSlot::default_audio_list();
+                } else {
+                    self.config.control_bar_items = ControlBarSlot::default_video_list();
+                }
+                self.schedule_config_save();
+                self.redraw_control_bar_surfaces();
+                self.draw_settings();
+            }
+            HitId::SetVolumeStep(step) => {
+                self.config.volume_step = step as f64;
+                self.ui.anim.seg_pos[2].set_target(match step { 2 => 0.0, 5 => 1.0, _ => 2.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetVolMax(max_v) => {
+                self.config.volume_max = max_v as f64;
+                self.ui.anim.seg_pos[3].set_target(match max_v { 100 => 0.0, 150 => 1.0, _ => 2.0 });
+                if let Some(p) = self.player.as_mut() {
+                    p.set_volume_max(max_v as f64);
+                    if p.state.volume > max_v as f64 {
+                        p.set_volume(max_v as f64, max_v as f64);
+                        self.config.volume = max_v as f64;
+                        self.ui.anim.vol_display.set_target(max_v as f32);
+                    }
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSpeedStep(step_pct) => {
+                self.config.speed_step = (step_pct as f64 / 100.0).clamp(0.05, 0.50);
+                self.ui.anim.seg_pos[12].set_target(match step_pct { 5 => 0.0, 10 => 1.0, _ => 2.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSubScale(scale_pct) => {
+                let sc = (scale_pct as f64 / 100.0).clamp(0.50, 2.00);
+                self.config.sub_scale = sc;
+                self.ui.anim.seg_pos[13].set_target(match scale_pct { 80 => 0.0, 100 => 1.0, 125 => 2.0, _ => 3.0 });
+                if let Some(p) = self.player.as_ref() {
+                    p.set_sub_scale(sc);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetEndAction(act) => {
+                self.config.end_action = act;
+                self.config.loop_mode = match act {
+                    EndAction::LoopAll => LoopMode::All,
+                    EndAction::LoopOne => LoopMode::One,
+                    _ => LoopMode::Off,
+                };
+                self.ui.anim.seg_pos[4].set_target(match act {
+                    EndAction::Stop => 0.0,
+                    EndAction::NextFile => 1.0,
+                    EndAction::LoopAll => 2.0,
+                    EndAction::LoopOne => 3.0,
+                });
+                let want_loop = act == EndAction::LoopOne;
+                self.config.loop_file = want_loop;
+                if let Some(p) = self.player.as_mut() {
+                    p.set_loop(want_loop);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleEdgeDblClickSeek => {
+                self.config.edge_dblclick_seek = !self.config.edge_dblclick_seek;
+                self.ui.anim.set_toggle_target(11, self.config.edge_dblclick_seek);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetControlBarPos(pos) => {
+                self.config.control_bar_pos = pos;
+                self.ui.anim.seg_pos[14].set_target(match pos {
+                    ControlBarPosition::Bottom => 0.0,
+                    ControlBarPosition::Top => 1.0,
+                    ControlBarPosition::Left => 2.0,
+                    ControlBarPosition::Right => 3.0,
+                });
+                self.ui.anim.thumb_x_seeded = false;
+                self.schedule_config_save();
+                if self.is_unified_video() && self.is_loaded() && !self.in_audio_layout() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetStartupSize(m) => {
+                self.config.startup_size = m;
+                self.ui.anim.seg_pos[5].set_target(match m { StartupSizeMode::RememberLast => 0.0, StartupSizeMode::FitVideo => 1.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetQualityProfile(prof) => {
+                self.config.quality_profile = prof;
+                self.ui.anim.seg_pos[6].set_target(match prof { QualityProfile::Lightweight => 0.0, QualityProfile::Balanced => 1.0, QualityProfile::HighSharp => 2.0 });
+                if let Some(p) = self.player.as_ref() {
+                    p.apply_quality_profile(prof);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleHwdec => {
+                self.config.hwdec_enabled = !self.config.hwdec_enabled;
+                self.ui.anim.set_toggle_target(5, self.config.hwdec_enabled);
+                if let Some(p) = self.player.as_mut() {
+                    p.set_hwdec(self.config.hwdec_enabled);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::TogglePitchCorrection => {
+                self.config.audio_pitch_correction = !self.config.audio_pitch_correction;
+                self.ui.anim.set_toggle_target(6, self.config.audio_pitch_correction);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_audio_pitch_correction(self.config.audio_pitch_correction);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleHrSeek => {
+                self.config.hr_seek = !self.config.hr_seek;
+                self.ui.anim.set_toggle_target(7, self.config.hr_seek);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_hr_seek(self.config.hr_seek);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleSubAutoLoad => {
+                self.config.sub_auto_load = !self.config.sub_auto_load;
+                self.ui.anim.set_toggle_target(8, self.config.sub_auto_load);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_sub_auto_load(self.config.sub_auto_load);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetOverlayHide(ms) => {
+                self.config.overlay_hide_ms = ms;
+                self.ui.anim.seg_pos[9].set_target(match ms { 500 => 0.0, 900 => 1.0, 1500 => 2.0, 2500 => 3.0, _ => 4.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetUiTheme(theme) => {
+                self.config.ui_theme = theme;
+                self.canvas_bg_key = None;
+                self.ui.anim.seg_pos[7].set_target(match theme {
+                    UiTheme::LiquidGlass => 0.0,
+                    UiTheme::DarkSmoke => 1.0,
+                    UiTheme::Solid => 2.0,
+                });
+                self.apply_glass_style_all();
+                self.refresh_backdrop_if_needed(true);
+                self.schedule_config_save();
+                if self.in_audio_layout() || !self.is_loaded() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.redraw_toast_if_visible();
+                self.ensure_anim_timer();
+            }
+            HitId::SetGlassStyle(st) => {
+                self.config.glass_style = st;
+                self.ui.anim.seg_pos[8].set_target(match st {
+                    GlassStyle::UltraClear => 0.0,
+                    GlassStyle::Clear => 1.0,
+                    GlassStyle::Standard => 2.0,
+                    GlassStyle::Subtle => 3.0,
+                });
+                self.apply_glass_style_all();
+                self.schedule_config_save();
+                if self.in_audio_layout() || !self.is_loaded() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.redraw_toast_if_visible();
+                self.ensure_anim_timer();
+            }
+            HitId::SetEmptyBg(bg) => {
+                self.config.empty_bg = bg;
+                self.canvas_bg_key = None;
+                self.ui.anim.seg_pos[11].set_target(match bg { EmptyBgStyle::AnimatedGradient => 0.0, EmptyBgStyle::SolidDark => 1.0 });
+                self.schedule_config_save();
+                if !self.is_loaded() {
+                    self.draw_main_window();
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleThumbPreview => {
+                self.config.thumbnail_preview = !self.config.thumbnail_preview;
+                self.ui.anim.set_toggle_target(0, self.config.thumbnail_preview);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleAudioVis => {
+                self.config.audio_visualizer = !self.config.audio_visualizer;
+                self.ui.anim.set_toggle_target(1, self.config.audio_visualizer);
+                self.schedule_config_save();
+                self.update_vis_timer();
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleOsdToast => {
+                self.config.osd_toast = !self.config.osd_toast;
+                self.ui.anim.set_toggle_target(2, self.config.osd_toast);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleShowTitlePill => {
+                self.config.show_title_pill = !self.config.show_title_pill;
+                self.ui.anim.set_toggle_target(3, self.config.show_title_pill);
+                self.schedule_config_save();
+                if self.is_unified_video() && self.is_loaded() && !self.in_audio_layout() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleAlwaysOnTop => {
+                let next = !self.config.always_on_top;
+                self.ui.anim.set_toggle_target(4, next);
+                self.set_always_on_top(next);
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleRememberVolume => {
+                self.config.remember_volume = !self.config.remember_volume;
+                self.ui.anim.set_toggle_target(9, self.config.remember_volume);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::TogglePreventSleep => {
+                self.config.prevent_sleep = !self.config.prevent_sleep;
+                self.ui.anim.set_toggle_target(10, self.config.prevent_sleep);
+                self.update_sleep_inhibition();
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SettingsMouseLeft => {
+                self.config.mouse.left_click = self.config.mouse.left_click.next();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsMouseDouble => {
+                self.config.mouse.double_click = self.config.mouse.double_click.next();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsMouseMiddle => {
+                self.config.mouse.middle_click = self.config.mouse.middle_click.next();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsMouseWheel => {
+                self.config.mouse.wheel = self.config.mouse.wheel.next();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsMouseImageWheel => {
+                self.config.mouse.image_wheel = self.config.mouse.image_wheel.next();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsKeySlot(action, slot) => {
+                if self.ui.settings.capturing_action == Some((action, slot)) {
+                    self.ui.settings.capturing_action = None;
+                } else {
+                    self.ui.settings.capturing_action = Some((action, slot));
+                    self.ui.settings.selected_key_action = Some((action, slot));
+                    self.ui.settings.key_status_msg.clear();
+                }
+                self.draw_settings();
+            }
+            HitId::SettingsKeySlotClear(action, slot) => {
+                self.clear_keybind(action, slot);
+            }
+            HitId::SettingsKeyReset(action) => {
+                let def0 = action.default_key().to_string();
+                let def1 = action.default_alt_key().to_string();
+                let mut cleared = Vec::new();
+                for ch in [KeyChord::parse(&def0), KeyChord::parse(&def1)].into_iter().flatten() {
+                    for (&act, spec) in self.config.keys.iter_mut() {
+                        if act != action && KeyChord::parse(spec) == Some(ch) {
+                            spec.clear();
+                            if !cleared.contains(&act.label_ja()) {
+                                cleared.push(act.label_ja());
+                            }
+                        }
+                    }
+                    for (&act, spec) in self.config.keys_alt.iter_mut() {
+                        if act != action && KeyChord::parse(spec) == Some(ch) {
+                            spec.clear();
+                            if !cleared.contains(&act.label_ja()) {
+                                cleared.push(act.label_ja());
+                            }
+                        }
+                    }
+                }
+                self.config.set_key_for(action, 0, def0.clone());
+                self.config.set_key_for(action, 1, def1.clone());
+                self.ui.settings.capturing_action = None;
+                self.ui.settings.selected_key_action = Some((action, 0));
+                let disp = match (def0.is_empty(), def1.is_empty()) {
+                    (false, false) => format!("{} / {}", def0, def1),
+                    (false, true) => def0,
+                    (true, false) => def1,
+                    (true, true) => "未設定".to_string(),
+                };
+                self.ui.settings.key_status_msg = if cleared.is_empty() {
+                    format!("「{}」を「{}」に戻しました", action.label_ja(), disp)
+                } else {
+                    format!("「{}」を「{}」に戻し、{}を解除しました", action.label_ja(), disp, cleared.join("・"))
+                };
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsResetKeys => {
+                self.config.reset_keybinds();
+                self.ui.settings.capturing_action = None;
+                self.ui.settings.selected_key_action = None;
+                self.ui.settings.key_status_msg = "キーとマウス操作をデフォルトに戻しました".into();
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SettingsAssocRegister => match file_assoc::register_current_user() {
+                Ok(()) => {
+                    self.ui.settings.is_registered = true;
+                    self.ui.settings.status_msg = "登録が完了しました。Windows の既定のアプリから選択できます。".into();
+                    self.draw_settings();
+                }
+                Err(e) => {
+                    self.ui.settings.status_msg = format!("登録エラー: {}", e);
+                    self.draw_settings();
+                }
+            },
+            HitId::SettingsAssocOpenWin => file_assoc::open_windows_default_apps_settings(),
+            HitId::SettingsAssocUnregister => match file_assoc::unregister_current_user() {
+                Ok(()) => {
+                    self.ui.settings.is_registered = false;
+                    self.ui.settings.status_msg = "関連付けの登録を解除しました。".into();
+                    self.draw_settings();
+                }
+                Err(e) => {
+                    self.ui.settings.status_msg = format!("解除エラー: {}", e);
+                    self.draw_settings();
+                }
+            },
+            HitId::SetScreenshotFormat(fmt) => {
+                self.config.screenshot_format = fmt;
+                self.ui.anim.seg_pos[10].set_target(match fmt { ScreenshotFormat::Png => 0.0, ScreenshotFormat::Jpg => 1.0, ScreenshotFormat::Webp => 2.0 });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SettingsPickScreenshotDir => self.request_dialog(PendingDialog::PickScreenshotDir),
+            HitId::SettingsOpenScreenshotDir => {
+                let dir = self.config.resolved_screenshot_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                file_assoc::open_in_shell(&dir);
+            }
+            HitId::SettingsOpenConfigFile => {
+                self.save_config_now();
+                file_assoc::open_in_shell(&self.config_path);
+            }
+            HitId::SettingsResetAll => {
+                if !self.ui.settings.confirm_reset_all {
+                    self.ui.settings.confirm_reset_all = true;
+                    self.draw_settings();
+                    return;
+                }
+                self.ui.settings.confirm_reset_all = false;
+                self.config.reset_all();
+                self.playlist.set_sort(self.config.playlist_sort_by, self.config.playlist_sort_asc);
+                self.playlist.set_shuffle(self.config.shuffle);
+                self.visualizer.set_loopback_needed(false);
+                self.canvas_bg_key = None;
+                WIN_FLAGS.with(|f| f.always_on_top.set(self.config.always_on_top));
+                if let Some(p) = self.player.as_mut() {
+                    p.set_volume_max(self.config.volume_max);
+                    p.set_loop(self.config.loop_file);
+                    p.apply_quality_profile(self.config.quality_profile);
+                    p.set_hwdec(self.config.hwdec_enabled);
+                    p.set_audio_pitch_correction(self.config.audio_pitch_correction);
+                    p.set_hr_seek(self.config.hr_seek);
+                    p.set_sub_scale(self.config.sub_scale);
+                    p.set_sub_auto_load(self.config.sub_auto_load);
+                }
+                self.apply_glass_style_all();
+                self.sync_z_order_all();
+                self.update_vis_timer();
+                self.seed_settings_controls();
+                self.ui.settings.status_msg = "すべての設定を初期値に戻しました。".into();
+                self.save_config_now();
+                if self.in_audio_layout() || !self.is_loaded() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() {
+                    self.draw_video_canvas(false);
+                }
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            _ => {}
+        }
+    }
+
+    fn update_settings_scroll_from_y(&mut self, y_dip: f32) {
+        let tr = self.ui.settings.scroll_track;
+        if tr.h <= 1.0 || self.ui.settings.max_scroll_y <= 0.0 {
+            return;
+        }
+        let frac = ((y_dip - tr.y) / tr.h).clamp(0.0, 1.0);
+        let sy = frac * self.ui.settings.max_scroll_y;
+        self.ui.settings.scroll_y = sy;
+        self.ui.settings.scroll_target = sy;
+        self.ui.anim.settings_scroll_y.snap(sy);
+        self.draw_settings();
+    }
+
+    fn compute_cbar_drop_target(
+        &self,
+        dx: f32,
+        dy: f32,
+        drag_slot: usize,
+    ) -> (bool, ControlBarZone, usize, Option<f32>) {
+        let preview = self.ui.settings.cbar_preview_rect;
+        if dy > preview.bottom() + 18.0 {
+            return (true, ControlBarZone::Right, 0, None);
+        }
+        let mut by_zone: [Vec<RectF>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for &(si, _it, z, r) in &self.ui.settings.cbar_preview_items {
+            if si == drag_slot {
+                continue;
+            }
+            let zi = match z {
+                ControlBarZone::Left => 0,
+                ControlBarZone::Center => 1,
+                ControlBarZone::Right => 2,
+            };
+            by_zone[zi].push(r);
+        }
+        for v in &mut by_zone {
+            v.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        // Choose zone from actual item bounds, falling back to clean 28% / 72% thirds for empty zones
+        let z1 = preview.x + preview.w * 0.28;
+        let z2 = preview.x + preview.w * 0.72;
+        let left_max = by_zone[0].last().map(|r| r.right() + 14.0).unwrap_or(z1);
+        let right_min = by_zone[2].first().map(|r| r.x - 14.0).unwrap_or(z2);
+        let (zone, zi) = if dx < left_max {
+            (ControlBarZone::Left, 0)
+        } else if dx > right_min {
+            (ControlBarZone::Right, 2)
+        } else {
+            (ControlBarZone::Center, 1)
+        };
+
+        let items = &by_zone[zi];
+        let mut insert_idx = 0usize;
+        for r in items {
+            if dx > r.x + r.w * 0.5 {
+                insert_idx += 1;
+            }
+        }
+        let indicator_x = if items.is_empty() {
+            match zone {
+                ControlBarZone::Left => preview.x + 24.0,
+                ControlBarZone::Center => preview.x + preview.w * 0.5,
+                ControlBarZone::Right => preview.right() - 24.0,
+            }
+        } else if insert_idx == 0 {
+            (items[0].x - 2.0).max(preview.x + 8.0)
+        } else if insert_idx >= items.len() {
+            (items[items.len() - 1].right() + 2.0).min(preview.right() - 8.0)
+        } else {
+            (items[insert_idx - 1].right() + items[insert_idx].x) * 0.5
+        };
+        (false, zone, insert_idx, Some(indicator_x))
+    }
+
+    fn apply_cbar_drop(
+        &mut self,
+        slot_idx: usize,
+        over_tray: bool,
+        zone: ControlBarZone,
+        insert_in_zone: usize,
+    ) {
+        let list = if self.ui.settings.cbar_edit_audio {
+            &mut self.config.audio_control_bar_items
+        } else {
+            &mut self.config.control_bar_items
+        };
+        if slot_idx >= list.len() {
+            return;
+        }
+        if over_tray {
+            list[slot_idx].visible = false;
+        } else {
+            let mut moved = list.remove(slot_idx);
+            moved.visible = true;
+            moved.zone = zone;
+            let mut seen = 0usize;
+            let mut last_zone_pos = None;
+            let mut ins_pos = None;
+            for (i, s) in list.iter().enumerate() {
+                if s.visible && s.zone == zone {
+                    if seen == insert_in_zone {
+                        ins_pos = Some(i);
+                        break;
+                    }
+                    seen += 1;
+                    last_zone_pos = Some(i + 1);
+                }
+            }
+            let final_idx = ins_pos
+                .or(last_zone_pos)
+                .unwrap_or_else(|| match zone {
+                    ControlBarZone::Left => 0,
+                    ControlBarZone::Center => list
+                        .iter()
+                        .position(|s| s.visible && s.zone == ControlBarZone::Right)
+                        .unwrap_or(list.len()),
+                    ControlBarZone::Right => list.len(),
+                })
+                .min(list.len());
+            list.insert(final_idx, moved);
+        }
+        self.schedule_config_save();
+        self.redraw_control_bar_surfaces();
+        self.draw_settings();
+    }
+
+    fn handle_bar_click(&mut self, hit: HitId, x_dip: f32, y_dip: f32, capture_hwnd: HWND) {
+        match hit {
+            HitId::BtnPin => self.execute_action(Action::AlwaysOnTop),
+            HitId::BtnSettings => self.toggle_settings(),
+            HitId::BtnMediaInfo => self.toggle_media_info(),
+            HitId::BtnPlaylist => self.toggle_playlist_panel(),
+            HitId::BtnMinimize => unsafe { let _ = ShowWindow(self.main_hwnd, SW_MINIMIZE); },
+            HitId::BtnMaximize => self.toggle_maximize(),
+            HitId::BtnClose => self.execute_action(Action::Quit),
+            HitId::BtnPrev => self.execute_action(Action::PrevFile),
+            HitId::BtnSeekBack => self.execute_action(Action::LongSeekBack),
+            HitId::BtnPlayPause => self.execute_action(Action::PlayPause),
+            HitId::BtnSeekForward => self.execute_action(Action::LongSeekForward),
+            HitId::BtnNext => self.execute_action(Action::NextFile),
+            HitId::BtnShuffle => self.execute_action(Action::ToggleShuffle),
+            HitId::BtnLoop => self.execute_action(Action::ToggleLoop),
+            HitId::AudioVisArea => {
+                let next = self.config.audio_vis_style.next();
+                self.config.audio_vis_style = next;
+                self.schedule_config_save();
+                self.update_vis_timer();
+                self.show_toast(format!("波形表示: {}", next.label_ja()));
+                if self.in_audio_layout() {
+                    self.draw_main_window();
+                }
+            }
+            HitId::BtnSpeed => {
+                let presets = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                let cur = self.playback().speed;
+                let next = presets.iter().copied().find(|&p| p > cur + 0.05).unwrap_or(presets[0]);
+                if let Some(p) = self.player.as_mut() {
+                    p.set_speed(next);
+                }
+                self.show_toast(format!("再生速度: {:.2}x", next));
+                self.sync_floating_geometry_and_draw();
+            }
+            HitId::BtnMute => self.execute_action(Action::Mute),
+            HitId::BtnFullscreen => self.execute_action(Action::Fullscreen),
+            HitId::BtnZoomOut => self.execute_action(Action::ZoomOut),
+            HitId::BtnZoomReset => self.execute_action(Action::FitWindow),
+            HitId::BtnZoomIn => self.execute_action(Action::ZoomIn),
+            HitId::BtnOriginalSize => self.execute_action(Action::OriginalSize),
+            HitId::BtnOpenFile => self.execute_action(Action::OpenFile),
+            HitId::SeekBar => {
+                self.ui.dragging_seek = true;
+                self.seek_to_point(x_dip, y_dip);
+                unsafe { SetCapture(capture_hwnd); }
+            }
+            HitId::VolumeBar => {
+                self.ui.dragging_volume = true;
+                self.volume_to_point(x_dip, y_dip);
+                unsafe { SetCapture(capture_hwnd); }
+            }
+            _ => {}
+        }
+    }
+
+    fn seek_to_point(&mut self, x_dip: f32, y_dip: f32) {
+        let r = self.ui.seek_bar_rect;
+        let dur = self.player.as_ref().map(|p| p.state.duration).unwrap_or(0.0);
+        if dur <= 0.01 {
+            return;
+        }
+        let frac = if r.h > r.w {
+            if r.h <= 1.0 { return; }
+            ((y_dip - r.y) / r.h).clamp(0.0, 1.0) as f64
+        } else {
+            if r.w <= 1.0 { return; }
+            ((x_dip - r.x) / r.w).clamp(0.0, 1.0) as f64
+        };
+        let target = frac * dur;
+        if let Some(p) = self.player.as_mut() {
+            p.state.time_pos = target;
+            p.seek_absolute(target);
+        }
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else {
+            self.draw_bottom_bar();
+        }
+    }
+
+    fn volume_to_point(&mut self, x_dip: f32, y_dip: f32) {
+        let r = self.ui.volume_bar_rect;
+        let frac = if r.h > r.w {
+            if r.h <= 1.0 { return; }
+            (1.0 - (y_dip - r.y) / r.h).clamp(0.0, 1.0) as f64
+        } else {
+            if r.w <= 1.0 { return; }
+            ((x_dip - r.x) / r.w).clamp(0.0, 1.0) as f64
+        };
+        let max_v = self.config.volume_max;
+        let vol = (frac * max_v).round();
+        if let Some(p) = self.player.as_mut() {
+            p.set_volume(vol, max_v);
+            self.config.volume = p.state.volume;
+            self.config.muted = p.state.muted;
+        }
+        self.ui.anim.vol_display.snap(vol as f32);
+        self.schedule_config_save();
+        self.show_toast(format!("音量: {}%", vol as i32));
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else {
+            self.draw_bottom_bar();
+        }
+    }
+
+    fn update_seek_hover(&mut self, x_dip: f32, y_dip: f32, draw_now: bool) {
+        let r = self.ui.seek_bar_rect;
+        let is_vert = r.h > r.w;
+        let (dur, is_video_active, ew, eh) = self
+            .player
+            .as_ref()
+            .map(|p| {
+                let (w, h) = p.state.effective_video_size();
+                (
+                    p.state.duration,
+                    p.state.media_kind == MediaKind::Video && !p.state.is_still_image,
+                    w,
+                    h,
+                )
+            })
+            .unwrap_or((0.0, false, 0, 0));
+        if (is_vert && r.h <= 1.0) || (!is_vert && r.w <= 1.0) || dur <= 0.5 {
+            self.ui.seek_hover.active = false;
+            self.ui.anim.thumb_alpha.set_target(0.0);
+            self.ensure_anim_timer();
+            return;
+        }
+        let frac = if is_vert {
+            ((y_dip - r.y) / r.h).clamp(0.0, 1.0)
+        } else {
+            ((x_dip - r.x) / r.w).clamp(0.0, 1.0)
+        };
+        let sec = frac as f64 * dur;
+        self.ui.seek_hover.active = true;
+        self.ui.seek_hover.frac = frac;
+        let (bx, by) = if self.is_unified_video() {
+            self.ui.video_bottom_rect.map(|b| (b.x, b.y)).unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        self.ui.seek_hover.hover_x = x_dip.clamp(r.x, r.right()) - bx;
+        self.ui.seek_hover.hover_y = y_dip.clamp(r.y, r.bottom()) - by;
+        self.ui.seek_hover.time_sec = sec;
+        self.ui.anim.thumb_alpha.set_target(1.0);
+        self.ui.anim.seek_hover_t.set_target(1.0);
+
+        if self.config.thumbnail_preview && is_video_active {
+            if let (Some(cur), Some(thumbs)) = (self.playlist.current(), self.thumbs.as_ref()) {
+                self.ui.seek_hover.thumb = thumbs.get_or_request(cur, sec, dur, ew, eh);
+            }
+        } else {
+            self.ui.seek_hover.thumb = None;
+        }
+
+        if draw_now {
+            if self.is_unified_video() {
+                self.draw_video_canvas(false);
+            } else {
+                let mut brc = RECT::default();
+                unsafe { let _ = GetWindowRect(self.bottom_hwnd, &mut brc); }
+                let bs = dpi_scale_for(self.bottom_hwnd);
+                self.position_and_draw_thumb(brc.left, brc.top, brc.right - brc.left, bs);
+            }
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: i16) {
+        if self.ui.context_menu.is_some() {
+            return;
+        }
+        let steps = delta as f64 / 120.0;
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+
+        if self.is_still_image() {
+            match self.config.mouse.image_wheel {
+                ImageWheelAction::Zoom => {
+                    let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
+                    self.show_toast(format!("ズーム: {}%", pct));
+                    self.sync_floating_geometry_and_draw();
+                }
+                ImageWheelAction::PrevNext => {
+                    if steps > 0.0 { self.prev_file(); } else { self.next_file(); }
+                }
+            }
+            return;
+        }
+
+        if ctrl {
+            if self.in_audio_layout() || !self.is_loaded() {
+                return;
+            }
+            let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
+            self.show_toast(format!("ズーム: {}%", pct));
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+
+        match self.config.mouse.wheel {
+            WheelAction::Volume => {
+                let st = self.config.volume_step;
+                self.adjust_volume(steps * st);
+            }
+            WheelAction::Seek => {
+                let st = self.config.seek_step_sec;
+                if let Some(p) = self.player.as_mut() {
+                    p.seek_relative(steps * st);
+                }
+                self.show_toast(if steps > 0.0 { format!("+{}秒", st as i32) } else { format!("-{}秒", st as i32) });
+            }
+            WheelAction::Zoom => {
+                if self.in_audio_layout() || !self.is_loaded() {
+                    return;
+                }
+                let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
+                self.show_toast(format!("ズーム: {}%", pct));
+                self.sync_floating_geometry_and_draw();
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, vk: u32, is_repeat: bool) {
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+
+        if let Some((target_action, target_slot)) = self.ui.settings.capturing_action {
+            if vk == VK_ESCAPE.0 as u32 {
+                self.ui.settings.capturing_action = None;
+                self.ui.settings.key_status_msg.clear();
+                self.draw_settings();
+                return;
+            }
+            if vk == VK_DELETE.0 as u32 && !ctrl && !shift && !alt {
+                self.clear_keybind(target_action, target_slot);
+                return;
+            }
+            if is_modifier_vk(vk) {
+                return;
+            }
+            let chord = KeyChord { ctrl, shift, alt, vk };
+            let formatted = chord.format();
+            let mut cleared = Vec::new();
+            for (&act, spec) in self.config.keys.iter_mut() {
+                if !(act == target_action && target_slot == 0) && KeyChord::parse(spec) == Some(chord) {
+                    spec.clear();
+                    cleared.push(act.label_ja());
+                }
+            }
+            for (&act, spec) in self.config.keys_alt.iter_mut() {
+                if !(act == target_action && target_slot == 1) && KeyChord::parse(spec) == Some(chord) {
+                    spec.clear();
+                    cleared.push(act.label_ja());
+                }
+            }
+            self.config.set_key_for(target_action, target_slot, formatted.clone());
+            self.ui.settings.capturing_action = None;
+            self.ui.settings.selected_key_action = Some((target_action, target_slot));
+            self.ui.settings.key_status_msg = if cleared.is_empty() {
+                format!("「{}」に「{}」を割り当てました", target_action.label_ja(), formatted)
+            } else {
+                format!(
+                    "「{}」に「{}」を割り当て、{}を解除しました",
+                    target_action.label_ja(),
+                    formatted,
+                    cleared.join("・")
+                )
+            };
+            self.schedule_config_save();
+            self.draw_settings();
+            return;
+        }
+
+        if self.ui.settings.open
+            && self.ui.settings.tab == SettingsTab::Keybinds
+            && vk == VK_DELETE.0 as u32
+            && !ctrl
+            && !shift
+            && !alt
+        {
+            let target = match self.ui.settings.hovered.as_ref() {
+                Some(HitId::SettingsKeySlot(a, s)) | Some(HitId::SettingsKeySlotClear(a, s)) => Some((*a, *s)),
+                Some(HitId::SettingsKeyReset(a)) => Some((*a, 0)),
+                _ => self.ui.settings.selected_key_action,
+            };
+            if let Some((action, slot)) = target {
+                self.clear_keybind(action, slot);
+                return;
+            }
+        }
+
+        if vk == VK_ESCAPE.0 as u32 {
+            if self.ui.context_menu.is_some() {
+                self.close_menus();
+                return;
+            }
+            if self.ui.settings.open {
+                self.close_settings();
+                return;
+            }
+            if self.ui.info_panel.open {
+                self.close_media_info();
+                return;
+            }
+            if self.is_fullscreen() {
+                self.set_fullscreen(false);
+                return;
+            }
+        }
+
+        if self.ui.settings.open {
+            return;
+        }
+
+        if let Some(action) = self.config.match_key(ctrl, shift, alt, vk) {
+            if is_repeat && !action.is_repeatable() {
+                return;
+            }
+            self.execute_action(action);
+        }
+    }
+
+    fn on_mpv_events(&mut self) {
+        let notes = match self.player.as_mut() {
+            Some(p) => p.drain_events(),
+            None => return,
+        };
+        if notes.is_empty() {
+            return;
+        }
+        let mut need_bar_redraw = false;
+        let mut vol_updated = false;
+        for n in notes {
+            match n {
+                PlayerNotification::FileLoaded => {
+                    self.loading_file = false;
+                    // Apply any subtitles that were dropped simultaneously with this video
+                    let pending_subs = std::mem::take(&mut self.pending_subtitles);
+                    if !pending_subs.is_empty() {
+                        if let Some(p) = self.player.as_ref() {
+                            for s in &pending_subs {
+                                p.add_subtitle(s);
+                            }
+                        }
+                    }
+                    let (kind, eff_w, eff_h) = self
+                        .player
+                        .as_ref()
+                        .map(|p| {
+                            let (w, h) = p.state.effective_video_size();
+                            (p.state.media_kind, w, h)
+                        })
+                        .unwrap_or((MediaKind::Video, 0, 0));
+                    if kind == MediaKind::Audio && self.audio_meta.title.is_empty() {
+                        if let Some(p) = self.playlist.current().cloned() {
+                            self.meta_generation += 1;
+                            if let Some(mw) = self.meta_worker.as_ref() {
+                                mw.request(self.meta_generation, p);
+                            }
+                        }
+                    }
+                    self.apply_layout_for_kind(kind);
+                    if self.pending_fit_video && kind != MediaKind::Audio && eff_w > 0 && eff_h > 0 {
+                        self.pending_fit_video = false;
+                        self.resize_to_original_size(true);
+                    }
+                    if !self.ui.dragging_volume {
+                        if let Some(v) = self.player.as_ref().map(|p| p.state.volume as f32) {
+                            self.ui.anim.vol_display.set_target(v);
+                            vol_updated = true;
+                        }
+                    }
+                    self.update_vis_timer();
+                    self.refresh_media_info_if_open();
+                }
+                PlayerNotification::VideoReconfig => {
+                    let (eff_w, eff_h) = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.state.effective_video_size())
+                        .unwrap_or((0, 0));
+                    if self.pending_fit_video && !self.in_audio_layout() && eff_w > 0 && eff_h > 0 {
+                        self.pending_fit_video = false;
+                        self.resize_to_original_size(true);
+                    }
+                    need_bar_redraw = true;
+                }
+                PlayerNotification::PauseChanged => {
+                    self.update_vis_timer();
+                    if self.player.as_ref().map(|p| p.state.paused && !p.state.is_still_image).unwrap_or(false) {
+                        self.wake_overlay();
+                    } else {
+                        self.arm_hide_timer(false);
+                    }
+                    need_bar_redraw = true;
+                }
+                PlayerNotification::TimeChanged => {
+                    if self.in_audio_layout() || self.ui.overlay_visible {
+                        // Throttle high-frequency time-pos ticks to max ~16Hz unless displayed second changed
+                        let cur_sec = self.player.as_ref().map(|p| p.state.time_pos.floor() as i64).unwrap_or(0);
+                        if cur_sec != self.last_drawn_sec || self.last_time_redraw.elapsed().as_millis() >= 65 {
+                            self.last_drawn_sec = cur_sec;
+                            self.last_time_redraw = Instant::now();
+                            need_bar_redraw = true;
+                        }
+                    }
+                }
+                PlayerNotification::StateChanged => {
+                    if !self.ui.dragging_volume {
+                        if let Some(v) = self.player.as_ref().map(|p| p.state.volume as f32) {
+                            self.ui.anim.vol_display.set_target(v);
+                            vol_updated = true;
+                        }
+                    }
+                    if self.in_audio_layout() || self.ui.overlay_visible {
+                        need_bar_redraw = true;
+                    }
+                }
+                PlayerNotification::EndOfFile => {
+                    self.update_vis_timer();
+                    if self.config.loop_mode == LoopMode::All {
+                        if self.playlist.items.len() > 1 {
+                            self.next_file();
+                        } else if let Some(p) = self.player.as_mut() {
+                            p.restart_from_start();
+                        }
+                    } else if self.config.end_action == EndAction::NextFile && self.playlist.has_next() {
+                        self.next_file();
+                    } else {
+                        self.wake_overlay();
+                        need_bar_redraw = true;
+                    }
+                }
+                PlayerNotification::Error(msg) => {
+                    self.loading_file = false;
+                    self.show_toast(msg);
+                    if !self.is_loaded() {
+                        self.sync_floating_geometry_and_draw();
+                    }
+                }
+            }
+        }
+        if need_bar_redraw {
+            if self.in_audio_layout() {
+                self.dirty_main = true;
+            } else if self.ui.overlay_visible && !self.ui.settings.open {
+                self.draw_bottom_bar();
+            }
+        }
+        if vol_updated || need_bar_redraw {
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn save_window_geometry_to_config(&mut self) {
+        if !self.is_minimized() && !self.is_fullscreen() {
+            if self.in_audio_layout() {
+                let amax = self.is_maximized();
+                self.config.audio_window_maximized = amax;
+                if !amax {
+                    let mut rc = RECT::default();
+                    unsafe { let _ = GetWindowRect(self.main_hwnd, &mut rc); }
+                    let s = self.dpi_scale();
+                    self.config.audio_window_x = Some(rc.left);
+                    self.config.audio_window_y = Some(rc.top);
+                    self.config.audio_window_w = (rc.right - rc.left).max((AUDIO_WIN_W as f32 * s).round() as i32);
+                    self.config.audio_window_h = (rc.bottom - rc.top).max((AUDIO_WIN_H as f32 * s).round() as i32);
+                }
+            } else {
+                let max = self.is_maximized();
+                self.config.window_maximized = max;
+                if !max {
+                    let mut rc = RECT::default();
+                    unsafe { let _ = GetWindowRect(self.main_hwnd, &mut rc); }
+                    self.config.window_x = Some(rc.left);
+                    self.config.window_y = Some(rc.top);
+                    self.config.window_w = (rc.right - rc.left).max(360);
+                    self.config.window_h = (rc.bottom - rc.top).max(220);
+                }
+            }
+        }
+        if let Some(p) = self.player.as_ref() {
+            if self.config.remember_volume {
+                self.config.volume = p.state.volume;
+                self.config.muted = p.state.muted;
+            }
+            self.config.loop_file = p.state.loop_file;
+        }
+        self.save_config_now();
+    }
+
+    /// Explicitly terminates libmpv, timers, GPU/DComp surfaces, and workers BEFORE DestroyWindow!
+    fn shutdown_engines(&mut self) {
+        self.set_cursor_hidden(false);
+        self.visualizer.set_loopback_needed(false);
+        self.close_menus();
+        self.ui.playlist_panel.open = false;
+        self.ui.anim.playlist_alpha.snap(0.0);
+        self.ui.info_panel.open = false;
+        self.ui.anim.info_alpha.snap(0.0);
+        self.ui.settings.open = false;
+        self.ui.settings.capturing_action = None;
+        self.ui.settings.confirm_reset_all = false;
+        self.ui.settings.key_status_msg.clear();
+        self.ui.settings.dragging_scroll = false;
+        self.ui.anim.settings_alpha.snap(0.0);
+        unsafe {
+            let _ = ShowWindow(self.settings_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.playlist_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.info_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.main_hwnd, SW_HIDE);
+        }
+        self.hide_video_floating_bars();
+        if self.sleep_inhibited {
+            self.sleep_inhibited = false;
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+        self.set_high_res_timer(false);
+        self.anim_timer_ms = 0;
+        self.vis_timer_running = false;
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_ANIM);
+            let _ = KillTimer(self.main_hwnd, TIMER_INFO_REFRESH);
+            let _ = KillTimer(self.main_hwnd, TIMER_HIDE_OVERLAY);
+            let _ = KillTimer(self.main_hwnd, TIMER_SINGLE_CLICK);
+            let _ = KillTimer(self.main_hwnd, TIMER_VIS);
+            let _ = KillTimer(self.main_hwnd, TIMER_TOAST_HIDE);
+            let _ = KillTimer(self.main_hwnd, TIMER_VSR_DEBOUNCE);
+            let _ = KillTimer(self.main_hwnd, TIMER_SAVE_CONFIG);
+            let _ = KillTimer(self.main_hwnd, TIMER_SUBMENU_CLOSE);
+        }
+        // Signal all background workers to unwind concurrently before tearing down engines
+        if let Some(mw) = self.meta_worker.as_ref() {
+            mw.begin_shutdown();
+        }
+        if let Some(ic) = self.image_cache.as_ref() {
+            ic.begin_shutdown();
+        }
+        if let Some(th) = self.thumbs.as_ref() {
+            th.begin_shutdown();
+        }
+        // Free libmpv render context strictly before invalidating shared D3D11/DComp surfaces
+        self.player.take();
+        self.invalidate_all_gpu_surfaces();
+        self.res.invalidate_canvas();
+        self.active_still_image = None;
+        if let Some(mut ic) = self.image_cache.take() {
+            ic.shutdown_bounded(120);
+        }
+        if let Some(mut mw) = self.meta_worker.take() {
+            mw.shutdown_bounded(120);
+        }
+        if let Some(mut th) = self.thumbs.take() {
+            th.shutdown_bounded(120);
+        }
+    }
+
+    fn reset_all_drags(&mut self) {
+        self.ui.dragging_seek = false;
+        self.ui.dragging_volume = false;
+        self.reset_settings_drags(false);
+        self.ui.anim.press_swell.set_target(0.0);
+        self.left_down_pt = None;
+        self.left_dragged = false;
+        self.pan_last_pt = None;
+        self.drag_hwnd_origin = None;
+        self.art_swipe_down = None;
+        self.art_swipe_active = false;
+        self.art_swipe_dx = 0.0;
+        self.ui.anim.art_swipe_x.set_target(0.0);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.player.take();
+        if self.sleep_inhibited {
+            self.sleep_inhibited = false;
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+        self.set_high_res_timer(false);
+    }
+}
+
+fn hwnd_client_screen_rect(hwnd: HWND) -> RECT {
+    let mut crc = RECT::default();
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut crc);
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + (crc.right - crc.left).max(1),
+        bottom: pt.y + (crc.bottom - crc.top).max(1),
+    }
+}
+
+fn dpi_scale_for(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+fn dpi_scale_for_point(pt: POINT, fallback: f32) -> f32 {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            return dx as f32 / 96.0;
+        }
+    }
+    fallback
+}
+
+fn monitor_info_for_window(hwnd: HWND) -> MONITORINFO {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+    }
+    mi
+}
+
+fn monitor_work_for_window(hwnd: HWND) -> RECT {
+    monitor_info_for_window(hwnd).rcWork
+}
+
+fn monitor_work_for_point(pt: POINT) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+    }
+    mi.rcWork
+}
+
+fn clamp_rect_to_work(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
+
+fn cursor_lparam() -> LPARAM {
+    let mut cp = POINT::default();
+    unsafe { let _ = GetCursorPos(&mut cp); }
+    let packed = ((cp.y as u16 as usize) << 16) | (cp.x as u16 as usize);
+    LPARAM(packed as isize)
+}
+
+fn is_taskbar_autohide() -> bool {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    (state & ABS_AUTOHIDE as usize) != 0
+}
+
+fn extract_dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    unsafe {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 { continue; }
+            let mut buf = vec![0u16; len as usize + 1];
+            DragQueryFileW(hdrop, i, Some(&mut buf));
+            out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+        }
+        DragFinish(hdrop);
+    }
+    out
+}
+
+fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn track_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe { let _ = TrackMouseEvent(&mut tme); }
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP_STATE.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
+        borrow.as_deref_mut().map(f)
+    })
+}
+
+fn is_interactive_hit(hit: Option<&HitId>) -> bool {
+    hit.is_some()
+}
+
+// =============================================================================
+// WINDOW PROCEDURES
+// =============================================================================
+
+unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE if wparam.0 != 0 => {
+            if IsZoomed(hwnd).as_bool() && !WIN_FLAGS.with(|f| f.fullscreen.get()) {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let mut work = monitor_work_for_window(hwnd);
+                // Preserve 2px edge for auto-hide taskbar accessibility
+                if is_taskbar_autohide() {
+                    work.bottom -= 2;
+                }
+                params.rgrc[0] = work;
+            }
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO => {
+            let s = dpi_scale_for(hwnd);
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            if WIN_FLAGS.with(|f| f.in_audio_layout.get()) {
+                mmi.ptMinTrackSize.x = (AUDIO_WIN_W as f32 * s).round() as i32;
+                mmi.ptMinTrackSize.y = (AUDIO_WIN_H as f32 * s).round() as i32;
+            } else {
+                mmi.ptMinTrackSize.x = (360.0 * s).round() as i32;
+                mmi.ptMinTrackSize.y = (220.0 * s).round() as i32;
+            }
+            if !WIN_FLAGS.with(|f| f.fullscreen.get()) {
+                let mi = monitor_info_for_window(hwnd);
+                if mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+                    let autohide_px = if is_taskbar_autohide() { 2 } else { 0 };
+                    mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                    mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                    mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                    mmi.ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top - autohide_px).max(200);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            let is_theme_change = lparam.0 != 0 && {
+                let p = lparam.0 as *const u16;
+                let mut len = 0usize;
+                while len < 64 && *p.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                s.eq_ignore_ascii_case("ImmersiveColorSet")
+            };
+            if is_theme_change {
+                with_app(|a| {
+                    a.apply_glass_style_all();
+                    a.sync_floating_geometry_and_draw();
+                    if a.ui.context_menu.is_some() {
+                        a.draw_menu();
+                        a.draw_submenu();
+                    }
+                    if a.ui.settings.open {
+                        a.draw_settings();
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = PostMessageW(hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let resizable = !WIN_FLAGS.with(|f| f.fullscreen.get())
+                && !IsZoomed(hwnd).as_bool();
+            if resizable {
+                let (sx, sy) = lparam_xy(lparam);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let scale = dpi_scale_for(hwnd);
+                let border = (RESIZE_BORDER_DIP * scale).round() as i32;
+                // Slightly wider diagonal corner zone (12 DIP, strictly outside Close button at w-14 / y>=12)
+                // for effortless diagonal resize grabs around rounded window corners.
+                let corner = (12.0 * scale).round() as i32;
+                let c_left = sx < rc.left + corner;
+                let c_right = sx >= rc.right - corner;
+                let c_top = sy < rc.top + corner;
+                let c_bottom = sy >= rc.bottom - corner;
+                if c_top && c_left { return LRESULT(HTTOPLEFT as isize); }
+                if c_top && c_right { return LRESULT(HTTOPRIGHT as isize); }
+                if c_bottom && c_left { return LRESULT(HTBOTTOMLEFT as isize); }
+                if c_bottom && c_right { return LRESULT(HTBOTTOMRIGHT as isize); }
+                let left = sx < rc.left + border;
+                let right = sx >= rc.right - border;
+                let top = sy < rc.top + border;
+                let bottom = sy >= rc.bottom - border;
+                if left { return LRESULT(HTLEFT as isize); }
+                if right { return LRESULT(HTRIGHT as isize); }
+                if top { return LRESULT(HTTOP as isize); }
+                if bottom { return LRESULT(HTBOTTOM as isize); }
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| {
+                if !a.is_loaded() || a.in_audio_layout() {
+                    a.draw_main_window();
+                } else if a.is_unified_video() {
+                    a.draw_video_canvas(false);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            if with_app(|a| a.sync_floating_geometry_and_draw()).is_none() {
+                let _ = PostMessageW(hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_MOVE => {
+            // Reposition floating bars atomically without expensive D2D redraws during drag!
+            if with_app(|a| a.reposition_floating_windows_only()).is_none() {
+                let _ = PostMessageW(hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            if !active {
+                with_app(|a| {
+                    a.ui.mouse_inside_main = false;
+                    a.set_cursor_hidden(false);
+                    a.close_menus();
+                });
+            } else if with_app(|a| a.sync_floating_geometry_and_draw()).is_none() {
+                let _ = PostMessageW(hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            }
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| a.reset_all_drags());
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            let start_drag = with_app(|a| {
+                if a.cursor_hidden {
+                    a.set_cursor_hidden(false);
+                }
+                let s = a.dpi_scale();
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+
+                if !a.is_loaded() || a.in_audio_layout() {
+                    a.ui.anim.cur_main = (dx, dy);
+                    a.ui.anim.cur_main_a.set_target(1.0);
+                    if a.in_audio_layout() {
+                        if let Some((x0, _)) = a.art_swipe_down {
+                            let raw_dx = dx - x0;
+                            if !a.art_swipe_active && raw_dx.abs() >= 4.0 {
+                                a.art_swipe_active = true;
+                            }
+                            let (cw, ch) = a.client_size();
+                            let lay = compute_audio_layout(cw as f32 / s, ch as f32 / s);
+                            let has_prev = a.playlist.has_prev()
+                                || (a.config.loop_mode == LoopMode::All && a.playlist.items.len() > 1);
+                            let has_next = a.playlist.has_next()
+                                || (a.config.loop_mode == LoopMode::All && a.playlist.items.len() > 1);
+                            let resisted = if (raw_dx < 0.0 && !has_next) || (raw_dx > 0.0 && !has_prev) {
+                                raw_dx * 0.30
+                            } else {
+                                raw_dx
+                            };
+                            let limit = (lay.art_rect.w * 0.65).max(48.0);
+                            let clamped = resisted.clamp(-limit, limit);
+                            a.art_swipe_dx = clamped;
+                            a.ui.anim.art_swipe_x.snap(clamped);
+                            a.dirty_main = true;
+                            a.ensure_anim_timer();
+                            return false;
+                        }
+                    }
+                    if a.ui.dragging_seek {
+                        a.seek_to_point(dx, dy);
+                        return false;
+                    }
+                    if a.ui.dragging_volume {
+                        a.volume_to_point(dx, dy);
+                        return false;
+                    }
+                    if let Some((_, ox, oy)) = a.drag_hwnd_origin {
+                        if (x - ox).abs() + (y - oy).abs() >= 5 {
+                            a.drag_hwnd_origin = None;
+                            return true;
+                        }
+                    }
+                    let nh = UiState::hit_test_list(&a.ui.hits_main, dx, dy);
+                    let hov_changed = nh != a.ui.hovered_main;
+                    a.ui.anim.seek_hover_t.set_target(if nh == Some(HitId::SeekBar) || a.ui.dragging_seek { 1.0 } else { 0.0 });
+                    a.ui.anim.vol_hover_t.set_target(if nh == Some(HitId::VolumeBar) || a.ui.dragging_volume { 1.0 } else { 0.0 });
+                    a.ui.hovered_main = nh;
+                    if hov_changed && a.last_cursor_draw.elapsed().as_millis() >= 16 {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_main_window();
+                    } else {
+                        a.dirty_main = true;
+                    }
+                    a.ensure_anim_timer();
+                    return false;
+                }
+
+                // Video / Image mode
+                if a.is_unified_video() {
+                    if a.ui.dragging_seek {
+                        a.seek_to_point(dx, dy);
+                        let draw_thumb = a.last_cursor_draw.elapsed().as_millis() >= 16;
+                        if draw_thumb {
+                            a.last_cursor_draw = Instant::now();
+                            a.cursor_dirty = false;
+                        } else {
+                            a.cursor_dirty = true;
+                        }
+                        a.update_seek_hover(dx, dy, draw_thumb);
+                        return false;
+                    }
+                    if a.ui.dragging_volume {
+                        a.volume_to_point(dx, dy);
+                        return false;
+                    }
+                    if let Some((oh, ox, oy)) = a.drag_hwnd_origin {
+                        if oh == hwnd && (x - ox).abs() + (y - oy).abs() >= 5 {
+                            a.drag_hwnd_origin = None;
+                            return true;
+                        }
+                    }
+
+                    let over_title = !a.ui.settings.open
+                        && a.ui.overlay_visible
+                        && a.ui.video_title_rect.map(|r| r.contains(dx, dy)).unwrap_or(false);
+                    let over_chrome = !a.ui.settings.open
+                        && a.ui.overlay_visible
+                        && (a.ui.video_chrome_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                            || a.ui.video_info_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                            || a.ui.video_playlist_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false));
+                    let over_bottom = !a.ui.settings.open
+                        && a.ui.overlay_visible
+                        && a.ui.video_bottom_rect.map(|r| r.contains(dx, dy)).unwrap_or(false);
+                    let over_any_bar = over_title || over_chrome || over_bottom;
+                    a.ui.mouse_inside_bar = over_any_bar;
+
+                    if over_title {
+                        if let Some(r) = a.ui.video_title_rect {
+                            a.ui.anim.cur_title = (dx - r.x, dy - r.y);
+                        }
+                        a.ui.anim.cur_title_a.set_target(1.0);
+                    } else {
+                        a.ui.anim.cur_title_a.set_target(0.0);
+                    }
+
+                    let mut hov_changed = false;
+                    if over_chrome {
+                        if let Some(r) = a.ui.video_chrome_rect {
+                            a.ui.anim.cur_chrome = (dx - r.x, dy - r.y);
+                        }
+                        a.ui.anim.cur_chrome_a.set_target(1.0);
+                        let nh = UiState::hit_test_list(&a.ui.hits_chrome, dx, dy);
+                        hov_changed |= nh != a.ui.hovered_chrome;
+                        a.ui.hovered_chrome = nh;
+                    } else {
+                        a.ui.anim.cur_chrome_a.set_target(0.0);
+                        if a.ui.hovered_chrome.take().is_some() {
+                            hov_changed = true;
+                        }
+                    }
+
+                    if over_bottom {
+                        if let Some(r) = a.ui.video_bottom_rect {
+                            a.ui.anim.cur_bottom = (dx - r.x, dy - r.y);
+                        }
+                        a.ui.anim.cur_bottom_a.set_target(1.0);
+                        let nh = UiState::hit_test_list(&a.ui.hits_bottom, dx, dy);
+                        hov_changed |= nh != a.ui.hovered_bottom;
+                        let is_seek = nh == Some(HitId::SeekBar);
+                        a.ui.anim.seek_hover_t.set_target(if is_seek || a.ui.dragging_seek { 1.0 } else { 0.0 });
+                        a.ui.anim.vol_hover_t.set_target(if nh == Some(HitId::VolumeBar) || a.ui.dragging_volume { 1.0 } else { 0.0 });
+                        a.ui.hovered_bottom = nh;
+                        if is_seek {
+                            let draw_now = hov_changed || a.last_cursor_draw.elapsed().as_millis() >= 16;
+                            a.update_seek_hover(dx, dy, false);
+                            if draw_now {
+                                a.last_cursor_draw = Instant::now();
+                                a.cursor_dirty = false;
+                                a.draw_video_canvas(false);
+                            } else {
+                                a.cursor_dirty = true;
+                            }
+                        } else if a.ui.seek_hover.active {
+                            a.ui.seek_hover.active = false;
+                            a.ui.anim.thumb_alpha.set_target(0.0);
+                            hov_changed = true;
+                        }
+                    } else {
+                        a.ui.anim.cur_bottom_a.set_target(0.0);
+                        a.ui.anim.seek_hover_t.set_target(0.0);
+                        a.ui.anim.vol_hover_t.set_target(0.0);
+                        if a.ui.hovered_bottom.take().is_some() {
+                            hov_changed = true;
+                        }
+                        if a.ui.seek_hover.active {
+                            a.ui.seek_hover.active = false;
+                            a.ui.anim.thumb_alpha.set_target(0.0);
+                            hov_changed = true;
+                        }
+                    }
+
+                    if over_any_bar {
+                        let _ = KillTimer(a.main_hwnd, TIMER_HIDE_OVERLAY);
+                        if hov_changed || a.last_cursor_draw.elapsed().as_millis() >= 16 {
+                            a.last_cursor_draw = Instant::now();
+                            a.cursor_dirty = false;
+                            a.draw_video_canvas(false);
+                        } else {
+                            a.cursor_dirty = true;
+                        }
+                        a.ensure_anim_timer();
+                    } else if hov_changed {
+                        a.draw_video_canvas(false);
+                    }
+
+                    if !a.ui.mouse_inside_main || (a.ui.mouse_x - dx).abs() > 1.5 || (a.ui.mouse_y - dy).abs() > 1.5 {
+                        a.ui.mouse_inside_main = true;
+                        a.ui.mouse_x = dx;
+                        a.ui.mouse_y = dy;
+                        if over_any_bar {
+                            a.ui.last_mouse_move = Instant::now();
+                            if !a.ui.overlay_visible && !a.ui.settings.open {
+                                a.wake_overlay();
+                            }
+                        } else {
+                            a.wake_overlay();
+                        }
+                    }
+                } else if !a.ui.mouse_inside_main || (a.ui.mouse_x - dx).abs() > 1.5 || (a.ui.mouse_y - dy).abs() > 1.5 {
+                    a.ui.mouse_inside_main = true;
+                    a.ui.mouse_x = dx;
+                    a.ui.mouse_y = dy;
+                    a.wake_overlay();
+                }
+
+                if let Some((dx0, dy0)) = a.left_down_pt {
+                    if (x - dx0).abs() + (y - dy0).abs() >= 5 {
+                        a.left_dragged = true;
+                        let _ = KillTimer(a.main_hwnd, TIMER_SINGLE_CLICK);
+                        let zoomed = a.player.as_ref().map(|p| p.state.zoom > 0.01).unwrap_or(false);
+                        if zoomed {
+                            let (cw, ch) = a.client_size();
+                            if let Some((px, py)) = a.pan_last_pt {
+                                let ddx = (x - px) as f64 / cw.max(1) as f64;
+                                let ddy = (y - py) as f64 / ch.max(1) as f64;
+                                if let Some(p) = a.player.as_mut() {
+                                    p.add_pan(ddx, ddy);
+                                }
+                            }
+                            a.pan_last_pt = Some((x, y));
+                        } else if !a.is_fullscreen() {
+                            a.left_down_pt = None;
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+
+            if start_drag {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), cursor_lparam());
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                a.set_cursor_hidden(false);
+                a.ui.mouse_inside_main = false;
+                a.ui.mouse_inside_bar = false;
+                a.ui.anim.cur_main_a.set_target(0.0);
+                a.ui.anim.cur_title_a.set_target(0.0);
+                a.ui.anim.cur_chrome_a.set_target(0.0);
+                a.ui.anim.cur_bottom_a.set_target(0.0);
+                a.ui.anim.seek_hover_t.set_target(0.0);
+                a.ui.anim.vol_hover_t.set_target(0.0);
+                if !a.is_loaded() || a.in_audio_layout() {
+                    a.ui.hovered_main = None;
+                    a.ensure_anim_timer();
+                } else if a.is_unified_video() {
+                    let changed = a.ui.hovered_chrome.take().is_some()
+                        || a.ui.hovered_bottom.take().is_some()
+                        || a.ui.seek_hover.active;
+                    if a.ui.seek_hover.active {
+                        a.ui.seek_hover.active = false;
+                        a.ui.anim.thumb_alpha.set_target(0.0);
+                    }
+                    if changed {
+                        a.draw_video_canvas(false);
+                    }
+                    a.ensure_anim_timer();
+                }
+                // Check if cursor really left entire window rect (not moving into floating bar)
+                let mut cp = POINT::default();
+                let _ = GetCursorPos(&mut cp);
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(a.main_hwnd, &mut wr);
+                if cp.x < wr.left || cp.x > wr.right || cp.y < wr.top || cp.y > wr.bottom {
+                    a.arm_hide_timer(true);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let _ = SetFocus(hwnd);
+            with_app(|a| {
+                a.close_menus();
+                let s = a.dpi_scale();
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+
+                if !a.is_loaded() || a.in_audio_layout() {
+                    if let Some(hit) = UiState::hit_test_list(&a.ui.hits_main, dx, dy) {
+                        if hit == HitId::AudioArt && a.in_audio_layout() {
+                            a.art_swipe_down = Some((dx, Instant::now()));
+                            a.art_swipe_dx = 0.0;
+                            a.art_swipe_active = false;
+                            SetCapture(hwnd);
+                            return;
+                        }
+                        // Sustained press only on SetCapture-backed sliders; tactile spring impulse on buttons (never sticks!)
+                        if matches!(hit, HitId::SeekBar | HitId::VolumeBar) {
+                            a.ui.anim.press_swell.set_target(-0.55);
+                        } else {
+                            a.ui.anim.press_swell.impulse(-4.5);
+                        }
+                        a.ensure_anim_timer();
+                        a.handle_bar_click(hit, dx, dy, hwnd);
+                    } else {
+                        a.drag_hwnd_origin = Some((hwnd, x, y));
+                        SetCapture(hwnd);
+                    }
+                    return;
+                }
+
+                if a.is_unified_video() && a.ui.overlay_visible && !a.ui.settings.open {
+                    if let Some(hit) = UiState::hit_test_list(&a.ui.hits_chrome, dx, dy)
+                        .or_else(|| UiState::hit_test_list(&a.ui.hits_bottom, dx, dy))
+                    {
+                        if matches!(hit, HitId::SeekBar | HitId::VolumeBar) {
+                            a.ui.anim.press_swell.set_target(-0.55);
+                        } else {
+                            a.ui.anim.press_swell.impulse(-4.5);
+                        }
+                        a.ensure_anim_timer();
+                        a.handle_bar_click(hit, dx, dy, hwnd);
+                        return;
+                    }
+                    if a.ui.video_title_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
+                        if !a.is_fullscreen() {
+                            a.drag_hwnd_origin = Some((hwnd, x, y));
+                            SetCapture(hwnd);
+                        }
+                        return;
+                    }
+                    if a.ui.video_chrome_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_bottom_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                    {
+                        return;
+                    }
+                }
+
+                a.left_down_pt = Some((x, y));
+                a.pan_last_pt = Some((x, y));
+                a.left_dragged = false;
+                SetCapture(hwnd);
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let (x, _y) = lparam_xy(lparam);
+            with_app(|a| {
+                a.drag_hwnd_origin = None;
+                a.ui.anim.press_swell.set_target(0.0);
+                a.ensure_anim_timer();
+                if let Some((_, t0)) = a.art_swipe_down.take() {
+                    let _ = ReleaseCapture();
+                    let was_active = a.art_swipe_active;
+                    let swipe_dx = a.art_swipe_dx;
+                    a.art_swipe_active = false;
+                    a.art_swipe_dx = 0.0;
+                    if was_active && a.in_audio_layout() {
+                        let s = a.dpi_scale();
+                        let (cw, ch) = a.client_size();
+                        let lay = compute_audio_layout(cw as f32 / s, ch as f32 / s);
+                        let thresh = (lay.art_rect.w * 0.24).clamp(32.0, 72.0);
+                        let vel = swipe_dx / t0.elapsed().as_secs_f32().max(0.02);
+                        let has_prev = a.playlist.has_prev()
+                            || (a.config.loop_mode == LoopMode::All && a.playlist.items.len() > 1);
+                        let has_next = a.playlist.has_next()
+                            || (a.config.loop_mode == LoopMode::All && a.playlist.items.len() > 1);
+                        if swipe_dx <= -thresh || (vel <= -240.0 && swipe_dx <= -18.0) {
+                            if has_next {
+                                a.next_file();
+                                a.ui.anim.art_swipe_x.snap(lay.art_rect.w * 0.40);
+                            }
+                        } else if swipe_dx >= thresh || (vel >= 240.0 && swipe_dx >= 18.0) {
+                            if has_prev {
+                                a.prev_file();
+                                a.ui.anim.art_swipe_x.snap(-lay.art_rect.w * 0.40);
+                            }
+                        }
+                    }
+                    a.ui.anim.art_swipe_x.set_target(0.0);
+                    a.dirty_main = true;
+                    a.ensure_anim_timer();
+                    return;
+                }
+                if a.ui.dragging_seek || a.ui.dragging_volume {
+                    a.ui.dragging_seek = false;
+                    a.ui.dragging_volume = false;
+                    let _ = ReleaseCapture();
+                    return;
+                }
+                let was_down = a.left_down_pt.take().is_some();
+                let dragged = a.left_dragged;
+                a.left_dragged = false;
+                a.pan_last_pt = None;
+                let _ = ReleaseCapture();
+
+                if was_down && !dragged && a.is_loaded() && !a.is_still_image() && !a.in_audio_layout() {
+                    if a.config.mouse.left_click == LeftClickAction::PlayPause {
+                        let (cw, _) = a.client_size();
+                        let fx = x as f32 / cw.max(1) as f32;
+                        let on_edge = a.config.edge_dblclick_seek && (fx < 0.25 || fx > 0.75);
+                        if a.config.mouse.double_click == DoubleClickAction::None && !on_edge {
+                            a.execute_action(Action::PlayPause);
+                        } else {
+                            let delay = GetDoubleClickTime().clamp(150, 240);
+                            let _ = SetTimer(a.main_hwnd, TIMER_SINGLE_CLICK, delay, None);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                let _ = KillTimer(a.main_hwnd, TIMER_SINGLE_CLICK);
+                a.left_down_pt = None;
+                a.left_dragged = false;
+                a.drag_hwnd_origin = None;
+                if !a.is_loaded() {
+                    return;
+                }
+                let s = a.dpi_scale();
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if a.in_audio_layout() {
+                    let hit = UiState::hit_test_list(&a.ui.hits_main, dx, dy);
+                    if hit.is_some() && !matches!(hit, Some(HitId::AudioVisArea)) {
+                        return;
+                    }
+                    if a.config.edge_dblclick_seek {
+                        let (cw, _) = a.client_size();
+                        let fx = x as f32 / cw.max(1) as f32;
+                        let step = a.config.edge_seek_sec;
+                        if fx < 0.25 {
+                            if let Some(p) = a.player.as_mut() {
+                                p.seek_relative(-step);
+                            }
+                            a.show_toast(format!("-{}秒", step.round() as i32));
+                        } else if fx > 0.75 {
+                            if let Some(p) = a.player.as_mut() {
+                                p.seek_relative(step);
+                            }
+                            a.show_toast(format!("+{}秒", step.round() as i32));
+                        }
+                    }
+                    return;
+                }
+                if a.is_unified_video() && a.ui.overlay_visible && !a.ui.settings.open {
+                    if a.ui.video_title_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
+                        a.toggle_maximize();
+                        return;
+                    }
+                    if a.ui.video_chrome_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_info_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_playlist_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_bottom_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                    {
+                        return;
+                    }
+                }
+                if !a.is_still_image() && a.config.edge_dblclick_seek {
+                    let (cw, _) = a.client_size();
+                    let fx = x as f32 / cw.max(1) as f32;
+                    let step = a.config.edge_seek_sec;
+                    if fx < 0.25 {
+                        if let Some(p) = a.player.as_mut() {
+                            p.seek_relative(-step);
+                        }
+                        a.show_toast(format!("-{}秒", step.round() as i32));
+                        return;
+                    } else if fx > 0.75 {
+                        if let Some(p) = a.player.as_mut() {
+                            p.seek_relative(step);
+                        }
+                        a.show_toast(format!("+{}秒", step.round() as i32));
+                        return;
+                    }
+                }
+                match a.config.mouse.double_click {
+                    DoubleClickAction::Fullscreen => a.execute_action(Action::Fullscreen),
+                    DoubleClickAction::OriginalSize => a.execute_action(Action::OriginalSize),
+                    DoubleClickAction::None => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                if !a.is_loaded() || a.in_audio_layout() || a.ui.settings.open {
+                    return;
+                }
+                if a.is_unified_video() && a.ui.overlay_visible {
+                    let s = a.dpi_scale();
+                    let dx = x as f32 / s;
+                    let dy = y as f32 / s;
+                    if a.ui.video_title_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_info_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_playlist_btn_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_chrome_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                        || a.ui.video_bottom_rect.map(|r| r.contains(dx, dy)).unwrap_or(false)
+                    {
+                        return;
+                    }
+                }
+                match a.config.mouse.middle_click {
+                    MiddleClickAction::Mute => a.execute_action(Action::Mute),
+                    MiddleClickAction::PlayPause => a.execute_action(Action::PlayPause),
+                    MiddleClickAction::Fullscreen => a.execute_action(Action::Fullscreen),
+                    MiddleClickAction::OriginalSize => a.execute_action(Action::OriginalSize),
+                    MiddleClickAction::None => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                let s = a.dpi_scale();
+                if a.is_unified_video()
+                    && a.is_loaded()
+                    && !a.in_audio_layout()
+                    && a.ui.overlay_visible
+                    && !a.ui.settings.open
+                    && UiState::hit_test_list(&a.ui.hits_bottom, x as f32 / s, y as f32 / s)
+                        == Some(HitId::BtnSpeed)
+                {
+                    a.execute_action(Action::SpeedReset);
+                } else {
+                    a.open_context_menu_at_cursor();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|a| a.handle_mouse_wheel(delta));
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            // Allow standard Windows Alt+F4 and Alt+Space system menu
+            if msg == WM_SYSKEYDOWN && (vk == 0x73 || vk == 0x20) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            with_app(|a| a.handle_key_down(vk, is_repeat));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let hand = with_app(|a| {
+                    if !a.is_loaded() || a.in_audio_layout() {
+                        Some(is_interactive_hit(a.ui.hovered_main.as_ref()))
+                    } else if a.is_unified_video() {
+                        Some(
+                            is_interactive_hit(a.ui.hovered_chrome.as_ref())
+                                || is_interactive_hit(a.ui.hovered_bottom.as_ref()),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                if let Some(is_hand) = hand {
+                    if let Ok(c) = LoadCursorW(None, if is_hand { IDC_HAND } else { IDC_ARROW }) {
+                        SetCursor(c);
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+        WM_DROPFILES => {
+            let files = extract_dropped_files(HDROP(wparam.0 as *mut c_void));
+            with_app(|a| a.open_paths(files));
+            return LRESULT(0);
+        }
+        WM_APP_MPV_WAKEUP => {
+            with_app(|a| a.on_mpv_events());
+            return LRESULT(0);
+        }
+        WM_APP_THUMB_READY => {
+            with_app(|a| {
+                if a.ui.seek_hover.active {
+                    let (hx, hy) = if a.is_unified_video() {
+                        let (bx, by) = a.ui.video_bottom_rect.map(|b| (b.x, b.y)).unwrap_or((0.0, 0.0));
+                        (bx + a.ui.seek_hover.hover_x, by + a.ui.seek_hover.hover_y)
+                    } else {
+                        (a.ui.seek_hover.hover_x, a.ui.seek_hover.hover_y)
+                    };
+                    a.update_seek_hover(hx, hy, true);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_IMAGE_READY => {
+            with_app(|a| {
+                let item = a.image_cache.as_ref().and_then(|ic| ic.take_ready());
+                if let Some((gen, path, res)) = item {
+                    if gen == a.image_gen {
+                        match res {
+                            Ok(Some(img)) => a.activate_still_image(img),
+                            Ok(None) | Err(()) => {
+                                a.active_still_image = None;
+                                if let Some(p) = a.player.as_mut() {
+                                    a.video_frame_valid = false;
+                                    a.res.invalidate_canvas();
+                                    p.load_file(&path);
+                                }
+                                a.sync_floating_geometry_and_draw();
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_META_READY => {
+            with_app(|a| {
+                let item = a.meta_worker.as_ref().and_then(|mw| mw.take_result());
+                if let Some((gen, meta)) = item {
+                    if gen == a.meta_generation {
+                        a.audio_meta = meta;
+                        a.sync_accent_color();
+                        if a.in_audio_layout() {
+                            a.draw_main_window();
+                            if a.ui.settings.open {
+                                a.draw_settings();
+                            }
+                            if a.ui.context_menu.is_some() {
+                                a.draw_menu();
+                                a.draw_submenu();
+                            }
+                            if a.ui.toast_render_text().is_some() {
+                                a.redraw_toast_if_visible();
+                            }
+                        }
+                        a.refresh_media_info_if_open();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_MPV_RENDER => {
+            with_app(|a| {
+                if a.is_minimized() || !a.is_loaded() || a.in_audio_layout() || !a.is_unified_video() {
+                    if let Some(p) = a.player.as_ref() {
+                        let _ = p.poll_render_update();
+                    }
+                    return;
+                }
+                a.draw_video_canvas(false);
+            });
+            return LRESULT(0);
+        }
+        WM_APP_SYNC_GEOM => {
+            with_app(|a| a.sync_floating_geometry_and_draw());
+            return LRESULT(0);
+        }
+        WM_APP_OPEN_DIALOG => {
+            let dlg = with_app(|a| {
+                a.hide_video_floating_bars();
+                a.pending_dialog.take()
+            })
+            .flatten();
+            if let Some(d) = dlg {
+                let owner = with_app(|a| if a.ui.settings.open { a.settings_hwnd } else { a.main_hwnd })
+                    .unwrap_or(hwnd);
+                match d {
+                    PendingDialog::OpenMedia => {
+                        let files = dialogs::open_media_files_dialog(owner);
+                        with_app(|a| a.open_paths(files));
+                    }
+                    PendingDialog::OpenSubtitle => {
+                        if let Some(p) = dialogs::open_subtitle_dialog(owner) {
+                            with_app(|a| {
+                                if let Some(pl) = a.player.as_ref() {
+                                    pl.add_subtitle(&p);
+                                }
+                                a.show_toast("外部字幕を読み込みました");
+                            });
+                        }
+                    }
+                    PendingDialog::PickScreenshotDir => {
+                        if let Some(dir) = dialogs::pick_folder_dialog(owner, "スクリーンショット保存先を選択") {
+                            with_app(|a| {
+                                a.config.screenshot_dir = dir.to_string_lossy().into_owned();
+                                a.schedule_config_save();
+                                a.draw_settings();
+                            });
+                        }
+                    }
+                }
+                with_app(|a| a.sync_floating_geometry_and_draw());
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_HIDE_OVERLAY => {
+                    with_app(|a| a.on_hide_overlay_timer());
+                }
+                TIMER_SINGLE_CLICK => {
+                    let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+                    with_app(|a| a.execute_action(Action::PlayPause));
+                }
+                TIMER_VIS => {
+                    with_app(|a| {
+                        if a.is_minimized() {
+                            a.update_vis_timer();
+                            return;
+                        }
+                        let active = a.is_audio_mode()
+                            && a.config.audio_visualizer
+                            && a.player.as_ref().map(|p| !p.state.paused && !p.state.eof_reached && !p.state.muted).unwrap_or(false);
+                        a.visualizer.tick(active, a.config.audio_vis_style);
+                        if a.in_audio_layout() {
+                            a.draw_main_window();
+                            if a.ui.toast_render_text().is_some() {
+                                a.redraw_toast_if_visible();
+                            }
+                        }
+                    });
+                }
+                TIMER_TOAST_HIDE => {
+                    let _ = KillTimer(hwnd, TIMER_TOAST_HIDE);
+                    with_app(|a| {
+                        a.ui.anim.toast_alpha.set_target(0.0);
+                        a.ui.anim.toast_scale.set_target(0.95);
+                        a.ensure_anim_timer();
+                    });
+                }
+                TIMER_INFO_REFRESH => {
+                    with_app(|a| a.refresh_media_info_if_open());
+                }
+                TIMER_VSR_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_VSR_DEBOUNCE);
+                    with_app(|a| {
+                        if let Some(p) = a.player.as_mut() {
+                            p.poll_debounced_vsr();
+                        }
+                    });
+                }
+                TIMER_SAVE_CONFIG => {
+                    with_app(|a| a.save_config_now());
+                }
+                TIMER_SUBMENU_CLOSE => {
+                    let _ = KillTimer(hwnd, TIMER_SUBMENU_CLOSE);
+                    with_app(|a| {
+                        // Only close submenu if cursor is not currently inside submenu_hwnd
+                        let mut cp = POINT::default();
+                        let _ = GetCursorPos(&mut cp);
+                        let mut src = RECT::default();
+                        let _ = GetWindowRect(a.submenu_hwnd, &mut src);
+                        let inside_sub = cp.x >= src.left && cp.x <= src.right && cp.y >= src.top && cp.y <= src.bottom;
+                        if !inside_sub {
+                            if let Some(m) = a.ui.context_menu.as_mut() {
+                                m.open_sub = None;
+                            }
+                            let _ = ShowWindow(a.submenu_hwnd, SW_HIDE);
+                        }
+                    });
+                }
+                TIMER_ANIM => {
+                    with_app(|a| a.on_anim_tick());
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            // CRITICAL lifecycle order: save config, hide immediately, arm watchdog,
+            // terminate libmpv/workers BEFORE DestroyWindow!
+            let mut proceed = false;
+            with_app(|a| {
+                if a.closing {
+                    return;
+                }
+                a.closing = true;
+                proceed = true;
+                a.save_window_geometry_to_config();
+                let _ = ShowWindow(a.main_hwnd, SW_HIDE);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    std::process::exit(0);
+                });
+                a.shutdown_engines();
+            });
+            if proceed {
+                let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn canvas_host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| {
+                if !a.is_loaded() || a.in_audio_layout() {
+                    a.draw_main_window();
+                } else if a.is_unified_video() {
+                    a.draw_video_canvas(false);
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn video_host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn floating_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| {
+                if hwnd == a.top_title_hwnd || hwnd == a.top_chrome_hwnd {
+                    a.draw_top_bars();
+                } else if hwnd == a.bottom_hwnd {
+                    a.draw_bottom_bar();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| a.reset_all_drags());
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            let drag_main = with_app(|a| {
+                a.ui.mouse_inside_bar = true;
+                let _ = KillTimer(a.main_hwnd, TIMER_HIDE_OVERLAY);
+                // Re-materialize immediately if cursor catches a floating bar mid fade-out
+                if !a.ui.overlay_visible {
+                    a.ui.overlay_visible = true;
+                    a.ui.anim.overlay_alpha.set_target(1.0);
+                    a.ui.anim.overlay_slide.set_target(0.0);
+                    a.ensure_anim_timer();
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+
+                if hwnd == a.top_title_hwnd {
+                    a.ui.anim.cur_title = (dx, dy);
+                    a.ui.anim.cur_title_a.set_target(1.0);
+                    if a.last_cursor_draw.elapsed().as_millis() >= 16 {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_top_bars();
+                    } else {
+                        a.cursor_dirty = true;
+                    }
+                    a.ensure_anim_timer();
+                    if let Some((oh, ox, oy)) = a.drag_hwnd_origin {
+                        if oh == hwnd && (x - ox).abs() + (y - oy).abs() >= 5 {
+                            a.drag_hwnd_origin = None;
+                            return Some(a.main_hwnd);
+                        }
+                    }
+                } else if hwnd == a.top_chrome_hwnd {
+                    a.ui.anim.cur_chrome = (dx, dy);
+                    a.ui.anim.cur_chrome_a.set_target(1.0);
+                    let nh = UiState::hit_test_list(&a.ui.hits_chrome, dx, dy);
+                    let hov_changed = nh != a.ui.hovered_chrome;
+                    a.ui.hovered_chrome = nh;
+                    if hov_changed || a.last_cursor_draw.elapsed().as_millis() >= 16 {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_top_bars();
+                    } else {
+                        a.cursor_dirty = true;
+                    }
+                    a.ensure_anim_timer();
+                } else if hwnd == a.bottom_hwnd {
+                    a.ui.anim.cur_bottom = (dx, dy);
+                    a.ui.anim.cur_bottom_a.set_target(1.0);
+                    if a.ui.dragging_seek {
+                        a.seek_to_point(dx, dy);
+                        let draw_thumb = a.last_cursor_draw.elapsed().as_millis() >= 16;
+                        if draw_thumb {
+                            a.last_cursor_draw = Instant::now();
+                            a.cursor_dirty = false;
+                        } else {
+                            a.cursor_dirty = true;
+                        }
+                        a.update_seek_hover(dx, dy, draw_thumb);
+                        return None;
+                    }
+                    if a.ui.dragging_volume {
+                        a.volume_to_point(dx, dy);
+                        return None;
+                    }
+                    let nh = UiState::hit_test_list(&a.ui.hits_bottom, dx, dy);
+                    let hov_changed = nh != a.ui.hovered_bottom;
+                    let is_seek = nh == Some(HitId::SeekBar);
+                    let should_draw = hov_changed || a.last_cursor_draw.elapsed().as_millis() >= 16;
+                    a.ui.anim.seek_hover_t.set_target(if is_seek || a.ui.dragging_seek { 1.0 } else { 0.0 });
+                    a.ui.anim.vol_hover_t.set_target(if nh == Some(HitId::VolumeBar) || a.ui.dragging_volume { 1.0 } else { 0.0 });
+                    if is_seek {
+                        a.update_seek_hover(dx, dy, should_draw);
+                    } else if a.ui.seek_hover.active {
+                        a.ui.seek_hover.active = false;
+                        a.ui.anim.thumb_alpha.set_target(0.0);
+                    }
+                    a.ui.hovered_bottom = nh;
+                    if should_draw {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_bottom_bar();
+                    } else {
+                        a.cursor_dirty = true;
+                    }
+                    a.ensure_anim_timer();
+                }
+                None
+            })
+            .flatten();
+
+            if let Some(mhwnd) = drag_main {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(mhwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), cursor_lparam());
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                a.ui.mouse_inside_bar = false;
+                if hwnd == a.top_title_hwnd {
+                    a.ui.anim.cur_title_a.set_target(0.0);
+                    a.ensure_anim_timer();
+                } else if hwnd == a.top_chrome_hwnd {
+                    a.ui.anim.cur_chrome_a.set_target(0.0);
+                    if a.ui.hovered_chrome.take().is_some() {
+                        a.draw_top_bars();
+                    }
+                    a.ensure_anim_timer();
+                } else if hwnd == a.bottom_hwnd {
+                    a.ui.anim.cur_bottom_a.set_target(0.0);
+                    a.ui.anim.seek_hover_t.set_target(0.0);
+                    a.ui.anim.vol_hover_t.set_target(0.0);
+                    let changed = a.ui.hovered_bottom.take().is_some();
+                    if !a.ui.dragging_seek && a.ui.seek_hover.active {
+                        a.ui.seek_hover.active = false;
+                        a.ui.anim.thumb_alpha.set_target(0.0);
+                        a.draw_bottom_bar();
+                    } else if changed {
+                        a.draw_bottom_bar();
+                    }
+                    a.ensure_anim_timer();
+                }
+                a.arm_hide_timer(false);
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let mhwnd = with_app(|a| {
+                a.close_menus();
+                if !a.ui.overlay_visible {
+                    a.ui.overlay_visible = true;
+                    a.ui.anim.overlay_alpha.set_target(1.0);
+                    a.ui.anim.overlay_slide.set_target(0.0);
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if hwnd == a.top_title_hwnd {
+                    if !a.is_fullscreen() {
+                        a.drag_hwnd_origin = Some((hwnd, x, y));
+                        SetCapture(hwnd);
+                    }
+                } else if hwnd == a.top_chrome_hwnd {
+                    if let Some(hit) = UiState::hit_test_list(&a.ui.hits_chrome, dx, dy) {
+                        a.ui.anim.press_swell.impulse(-4.5);
+                        a.ensure_anim_timer();
+                        a.handle_bar_click(hit, dx, dy, hwnd);
+                    }
+                } else if hwnd == a.bottom_hwnd {
+                    if let Some(hit) = UiState::hit_test_list(&a.ui.hits_bottom, dx, dy) {
+                        if matches!(hit, HitId::SeekBar | HitId::VolumeBar) {
+                            a.ui.anim.press_swell.set_target(-0.55);
+                        } else {
+                            a.ui.anim.press_swell.impulse(-4.5);
+                        }
+                        a.ensure_anim_timer();
+                        a.handle_bar_click(hit, dx, dy, hwnd);
+                    }
+                }
+                if a.ui.settings.open { None } else { Some(a.main_hwnd) }
+            })
+            .flatten();
+            if let Some(mh) = mhwnd {
+                let _ = SetForegroundWindow(mh);
+                let _ = SetFocus(mh);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            with_app(|a| {
+                a.drag_hwnd_origin = None;
+                a.ui.anim.press_swell.set_target(0.0);
+                a.ensure_anim_timer();
+                if a.ui.dragging_seek || a.ui.dragging_volume {
+                    a.ui.dragging_seek = false;
+                    a.ui.dragging_volume = false;
+                    let _ = ReleaseCapture();
+                    a.arm_hide_timer(false);
+                } else {
+                    let _ = ReleaseCapture();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            if with_app(|a| hwnd == a.top_title_hwnd).unwrap_or(false) {
+                with_app(|a| a.toggle_maximize());
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                let s = dpi_scale_for(hwnd);
+                if hwnd == a.bottom_hwnd
+                    && UiState::hit_test_list(&a.ui.hits_bottom, x as f32 / s, y as f32 / s)
+                        == Some(HitId::BtnSpeed)
+                {
+                    a.execute_action(Action::SpeedReset);
+                } else {
+                    a.open_context_menu_at_cursor();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|a| a.handle_mouse_wheel(delta));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let hand = with_app(|a| {
+                if hwnd == a.top_chrome_hwnd {
+                    is_interactive_hit(a.ui.hovered_chrome.as_ref())
+                } else if hwnd == a.bottom_hwnd {
+                    is_interactive_hit(a.ui.hovered_bottom.as_ref())
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                SetCursor(c);
+                return LRESULT(1);
+            }
+        }
+        WM_DROPFILES => {
+            let files = extract_dropped_files(HDROP(wparam.0 as *mut c_void));
+            with_app(|a| a.open_paths(files));
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| {
+                if hwnd == a.menu_hwnd {
+                    a.draw_menu();
+                } else if hwnd == a.submenu_hwnd {
+                    a.draw_submenu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            with_app(|a| {
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+
+                if hwnd == a.menu_hwnd {
+                    a.ui.anim.cur_menu = (dx, dy);
+                    a.ui.anim.cur_menu_a.set_target(1.0);
+                    let hit_idx = a.ui.context_menu.as_ref().and_then(|m| {
+                        m.item_rects.iter().enumerate().find_map(|(i, r)| {
+                            if r.contains(dx, dy) { Some(i) } else { None }
+                        })
+                    });
+                    let prev = a.ui.context_menu.as_ref().and_then(|m| m.hovered_main);
+                    if let Some(m) = a.ui.context_menu.as_mut() {
+                        m.hovered_main = hit_idx;
+                    }
+                    if let Some(idx) = hit_idx {
+                        let row_y = a.ui.context_menu.as_ref().and_then(|m| m.item_rects.get(idx)).map(|r| r.y);
+                        let enabled = a.ui.context_menu.as_ref().and_then(|m| m.items.get(idx)).map(|e| e.enabled).unwrap_or(false);
+                        if let (Some(ry), true) = (row_y, enabled) {
+                            if !a.ui.anim.menu_hover_seeded {
+                                a.ui.anim.menu_hover_y.snap(ry);
+                                a.ui.anim.menu_hover_seeded = true;
+                            } else {
+                                a.ui.anim.menu_hover_y.set_target(ry);
+                            }
+                            a.ui.anim.menu_hover_a.set_target(1.0);
+                        } else {
+                            a.ui.anim.menu_hover_a.set_target(0.0);
+                        }
+                    } else {
+                        a.ui.anim.menu_hover_a.set_target(0.0);
+                    }
+                    if hit_idx != prev || a.last_cursor_draw.elapsed().as_millis() >= 10 {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_menu();
+                    } else {
+                        a.cursor_dirty = true;
+                    }
+                    a.ensure_anim_timer();
+                    if hit_idx != prev {
+                        if let Some(idx) = hit_idx {
+                            let cmd = a.ui.context_menu.as_ref().and_then(|m| m.items.get(idx)).map(|e| e.command.clone());
+                            match cmd {
+                                Some(MenuCommand::SubMenu(kind)) => {
+                                    let _ = KillTimer(a.main_hwnd, TIMER_SUBMENU_CLOSE);
+                                    a.open_submenu_for_row(idx, kind);
+                                }
+                                _ => {
+                                    // Brief 200ms grace delay allows diagonal cursor travel to submenu
+                                    let _ = SetTimer(a.main_hwnd, TIMER_SUBMENU_CLOSE, 200, None);
+                                }
+                            }
+                        }
+                    }
+                } else if hwnd == a.submenu_hwnd {
+                    a.ui.anim.cur_submenu = (dx, dy);
+                    a.ui.anim.cur_submenu_a.set_target(1.0);
+                    let _ = KillTimer(a.main_hwnd, TIMER_SUBMENU_CLOSE);
+                    let hit_idx = a.submenu_item_rects.iter().enumerate().find_map(|(i, r)| {
+                        if r.contains(dx, dy) { Some(i) } else { None }
+                    });
+                    let prev = a.ui.context_menu.as_ref().and_then(|m| m.hovered_sub);
+                    if let Some(m) = a.ui.context_menu.as_mut() {
+                        m.hovered_sub = hit_idx;
+                    }
+                    if let Some(idx) = hit_idx {
+                        let row_y = a.submenu_item_rects.get(idx).map(|r| r.y);
+                        let enabled = a.ui.context_menu.as_ref()
+                            .and_then(|m| m.open_sub.as_ref())
+                            .and_then(|(_, items, _)| items.get(idx))
+                            .map(|e| e.enabled).unwrap_or(false);
+                        if let (Some(ry), true) = (row_y, enabled) {
+                            if !a.ui.anim.submenu_hover_seeded {
+                                a.ui.anim.submenu_hover_y.snap(ry);
+                                a.ui.anim.submenu_hover_seeded = true;
+                            } else {
+                                a.ui.anim.submenu_hover_y.set_target(ry);
+                            }
+                            a.ui.anim.submenu_hover_a.set_target(1.0);
+                        } else {
+                            a.ui.anim.submenu_hover_a.set_target(0.0);
+                        }
+                    } else {
+                        a.ui.anim.submenu_hover_a.set_target(0.0);
+                    }
+                    if hit_idx != prev || a.last_cursor_draw.elapsed().as_millis() >= 10 {
+                        a.last_cursor_draw = Instant::now();
+                        a.cursor_dirty = false;
+                        a.draw_submenu();
+                    } else {
+                        a.cursor_dirty = true;
+                    }
+                    a.ensure_anim_timer();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                if hwnd == a.menu_hwnd {
+                    a.ui.anim.cur_menu_a.set_target(0.0);
+                    a.ui.anim.menu_hover_a.set_target(0.0);
+                    a.ui.anim.menu_hover_seeded = false;
+                    if let Some(m) = a.ui.context_menu.as_mut() {
+                        m.hovered_main = None;
+                    }
+                    a.draw_menu();
+                    a.ensure_anim_timer();
+                } else if hwnd == a.submenu_hwnd {
+                    a.ui.anim.cur_submenu_a.set_target(0.0);
+                    a.ui.anim.submenu_hover_a.set_target(0.0);
+                    a.ui.anim.submenu_hover_seeded = false;
+                    if let Some(m) = a.ui.context_menu.as_mut() {
+                        m.hovered_sub = None;
+                    }
+                    a.draw_submenu();
+                    a.ensure_anim_timer();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if hwnd == a.menu_hwnd {
+                    let target = a.ui.context_menu.as_ref().and_then(|m| {
+                        m.item_rects.iter().enumerate().find_map(|(i, r)| {
+                            if r.contains(dx, dy) {
+                                m.items.get(i).filter(|e| e.enabled).map(|e| (i, e.command.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some((idx, cmd)) = target {
+                        a.execute_menu_command(cmd, idx);
+                    }
+                    // Clicking a disabled row does NOT dismiss the menu!
+                } else if hwnd == a.submenu_hwnd {
+                    let target = a.submenu_item_rects.iter().enumerate().find_map(|(i, r)| {
+                        if r.contains(dx, dy) {
+                            a.ui
+                                .context_menu
+                                .as_ref()
+                                .and_then(|m| m.open_sub.as_ref())
+                                .and_then(|(_, items, _)| items.get(i))
+                                .filter(|e| e.enabled)
+                                .map(|e| (i, e.command.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((idx, cmd)) = target {
+                        a.execute_menu_command(cmd, idx);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(c);
+                return LRESULT(1);
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            if !with_app(|a| a.ui.settings.open).unwrap_or(false) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_MOVE => {
+            with_app(|a| {
+                if !a.ui.settings.open && a.ui.anim.settings_alpha.value <= 0.01 {
+                    return;
+                }
+                // Uses pre-captured full-monitor desktop (Empty/Audio) or live video backdrop — zero self-capture!
+                a.draw_settings();
+            });
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| a.draw_settings());
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| {
+                a.reset_settings_drags(false);
+                a.drag_hwnd_origin = None;
+                if a.ui.settings.open {
+                    a.draw_settings();
+                }
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            let start_drag = with_app(|a| {
+                if !a.ui.settings.open {
+                    return false;
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if a.ui.settings.dragging_scroll {
+                    a.update_settings_scroll_from_y(dy);
+                    return false;
+                }
+                if a.ui.settings.dragging_tab {
+                    let tb = a.ui.settings.tab_bar_rect;
+                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    if !a.ui.settings.tab_drag_moved && (dx - a.ui.settings.tab_drag_down_x).abs() > 3.5 {
+                        a.ui.settings.tab_drag_moved = true;
+                        a.ui.anim.settings_tab_press.set_target(1.0);
+                    }
+                    if a.ui.settings.tab_drag_on_active || a.ui.settings.tab_drag_moved {
+                        let raw_pos = (dx - a.ui.settings.tab_drag_grab_off - (tb.x + 3.0 + seg_w * 0.5)) / seg_w;
+                        let pos = crate::anim::rubber_band(raw_pos, 0.0, 3.0);
+                        let now = Instant::now();
+                        if let Some(pt_t) = a.ui.settings.tab_drag_last_t {
+                            let dt = now.duration_since(pt_t).as_secs_f32().max(0.004);
+                            let inst_v = (dx - a.ui.settings.tab_drag_last_x) / (seg_w * dt);
+                            a.ui.settings.tab_drag_vel = a.ui.settings.tab_drag_vel * 0.45 + inst_v * 0.55;
+                        }
+                        a.ui.settings.tab_drag_last_x = dx;
+                        a.ui.settings.tab_drag_last_t = Some(now);
+                        a.ui.settings.tab_drag_pos = pos;
+                        if a.ui.settings.tab_drag_moved {
+                            a.ui.anim.settings_tab_stretch.set_target((a.ui.settings.tab_drag_vel.abs() * 0.14).clamp(0.0, 1.0));
+                            let nearest = match pos.round().clamp(0.0, 3.0) as usize {
+                                0 => SettingsTab::Playback,
+                                1 => SettingsTab::Appearance,
+                                2 => SettingsTab::Keybinds,
+                                _ => SettingsTab::AppsAndFiles,
+                            };
+                            a.switch_settings_tab(nearest, false);
+                        }
+                        if a.last_settings_draw.elapsed().as_millis() >= 12 {
+                            a.draw_settings();
+                        } else {
+                            a.dirty_settings = true;
+                        }
+                        a.ensure_anim_timer();
+                    }
+                    return false;
+                }
+                if let Some(mut d) = a.ui.settings.dragging_seg.take() {
+                    let n = d.ids.len().max(1);
+                    let iw = ((d.rect.w - 4.0) / n as f32).max(1.0);
+                    if !d.moved && (dx - d.down_x).abs() > 3.5 {
+                        d.moved = true;
+                        if let Some(sp) = a.ui.anim.seg_press.get_mut(d.row_idx) {
+                            sp.set_target(1.0);
+                        }
+                    }
+                    let should_draw = d.on_active || d.moved;
+                    if should_draw {
+                        let raw_pos = (dx - d.grab_off - (d.rect.x + 2.0 + iw * 0.5)) / iw;
+                        d.drag_pos = crate::anim::rubber_band(raw_pos, 0.0, (n - 1) as f32);
+                    }
+                    a.ui.settings.dragging_seg = Some(d);
+                    if should_draw {
+                        if a.last_settings_draw.elapsed().as_millis() >= 12 {
+                            a.draw_settings();
+                        } else {
+                            a.dirty_settings = true;
+                        }
+                        a.ensure_anim_timer();
+                    }
+                    return false;
+                }
+                if let Some(mut d) = a.ui.settings.dragging_toggle.take() {
+                    if !d.moved && (dx - d.down_x).abs() > 3.5 {
+                        d.moved = true;
+                    }
+                    let should_draw = d.moved;
+                    if should_draw {
+                        let span = (d.rect.w - 20.0).max(1.0);
+                        d.drag_t = ((dx - d.rect.x - 10.0) / span).clamp(0.0, 1.0);
+                    }
+                    a.ui.settings.dragging_toggle = Some(d);
+                    if should_draw {
+                        if a.last_settings_draw.elapsed().as_millis() >= 12 {
+                            a.draw_settings();
+                        } else {
+                            a.dirty_settings = true;
+                        }
+                        a.ensure_anim_timer();
+                    }
+                    return false;
+                }
+                if let Some(mut d) = a.ui.settings.dragging_cbar.take() {
+                    d.cursor_x = dx;
+                    d.cursor_y = dy;
+                    if !d.moved && ((dx - d.down_x).abs() + (dy - d.down_y).abs()) > 3.5 {
+                        d.moved = true;
+                    }
+                    if d.moved {
+                        let (ot, z, ins, ind) = a.compute_cbar_drop_target(dx, dy, d.slot_idx);
+                        d.over_tray = ot;
+                        d.drop_zone = z;
+                        d.drop_insert_in_zone = ins;
+                        d.drop_indicator_x = ind;
+                    }
+                    a.ui.settings.dragging_cbar = Some(d);
+                    if a.last_settings_draw.elapsed().as_millis() >= 12 {
+                        a.draw_settings();
+                    } else {
+                        a.dirty_settings = true;
+                    }
+                    a.ensure_anim_timer();
+                    return false;
+                }
+                if let Some((oh, ox, oy)) = a.drag_hwnd_origin {
+                    if oh == hwnd && (x - ox).abs() + (y - oy).abs() >= 5 {
+                        a.drag_hwnd_origin = None;
+                        return true;
+                    }
+                }
+                a.ui.anim.cur_settings = (dx, dy);
+                a.ui.anim.cur_settings_a.set_target(1.0);
+                let nh = a.ui.settings.hit_test(dx, dy);
+                let hov_changed = nh != a.ui.settings.hovered;
+                a.ui.settings.hovered = nh;
+                if hov_changed && a.last_settings_draw.elapsed().as_millis() >= 12 {
+                    a.draw_settings();
+                } else {
+                    a.dirty_settings = true;
+                }
+                a.ensure_anim_timer();
+                false
+            })
+            .unwrap_or(false);
+            if start_drag {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), cursor_lparam());
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                a.ui.anim.cur_settings_a.set_target(0.0);
+                let _ = a.ui.settings.hovered.take();
+                if a.last_settings_draw.elapsed().as_millis() >= 12 {
+                    a.draw_settings();
+                } else {
+                    a.dirty_settings = true;
+                }
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let _ = SetFocus(hwnd);
+            with_app(|a| {
+                if !a.ui.settings.open {
+                    return;
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+
+                // 1. Draggable Settings Tab Bar pill
+                let tb = a.ui.settings.tab_bar_rect;
+                if tb.w > 1.0 && tb.contains(dx, dy) {
+                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    let cur_pos = a.ui.anim.settings_tab_pos.value;
+                    let pill_x = tb.x + 3.0 + cur_pos * seg_w;
+                    let on_active = dx >= pill_x && dx <= pill_x + seg_w;
+                    let grab_off = if on_active {
+                        dx - (pill_x + seg_w * 0.5)
+                    } else {
+                        0.0
+                    };
+                    a.ui.settings.dragging_tab = true;
+                    a.ui.settings.tab_drag_grab_off = grab_off;
+                    a.ui.settings.tab_drag_pos = cur_pos;
+                    a.ui.settings.tab_drag_vel = 0.0;
+                    a.ui.settings.tab_drag_down_x = dx;
+                    a.ui.settings.tab_drag_last_x = dx;
+                    a.ui.settings.tab_drag_last_t = Some(Instant::now());
+                    a.ui.settings.tab_drag_on_active = on_active;
+                    a.ui.settings.tab_drag_moved = false;
+                    if on_active {
+                        a.ui.anim.settings_tab_press.set_target(1.0);
+                    }
+                    SetCapture(hwnd);
+                    a.draw_settings();
+                    a.ensure_anim_timer();
+                    return;
+                }
+
+                // 2. Draggable Segmented Controls
+                if let Some((ri, seg_box, ids)) = a.ui.settings.seg_tracks.iter().find(|(_, r, _)| r.contains(dx, dy)).cloned() {
+                    let n = ids.len().max(1);
+                    let iw = ((seg_box.w - 4.0) / n as f32).max(1.0);
+                    let cur_pos = a.ui.anim.seg_pos.get(ri).map(|sp| sp.value).unwrap_or(0.0);
+                    let pill_x = seg_box.x + 2.0 + cur_pos * iw;
+                    let on_active = dx >= pill_x && dx <= pill_x + iw;
+                    let grab_off = if on_active {
+                        dx - (pill_x + iw * 0.5)
+                    } else {
+                        0.0
+                    };
+                    a.ui.settings.dragging_seg = Some(SegDragState {
+                        row_idx: ri,
+                        rect: seg_box,
+                        ids,
+                        drag_pos: cur_pos,
+                        grab_off,
+                        down_x: dx,
+                        on_active,
+                        moved: false,
+                    });
+                    if on_active {
+                        if let Some(sp) = a.ui.anim.seg_press.get_mut(ri) {
+                            sp.set_target(1.0);
+                        }
+                    }
+                    SetCapture(hwnd);
+                    a.draw_settings();
+                    a.ensure_anim_timer();
+                    return;
+                }
+
+                // 3. Draggable iOS 26 Toggle Switches (expand grab area slightly)
+                if let Some((ai, id, sw)) = a.ui.settings.toggle_tracks.iter().find(|(_, _, r)| {
+                    RectF::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0).contains(dx, dy)
+                }).cloned() {
+                    let cur_t = a.ui.anim.toggle_t.get(ai).map(|v| v.value).unwrap_or(0.0);
+                    a.ui.settings.dragging_toggle = Some(ToggleDragState {
+                        anim_idx: ai,
+                        id,
+                        rect: sw,
+                        drag_t: cur_t,
+                        down_x: dx,
+                        moved: false,
+                    });
+                    if let Some(tp) = a.ui.anim.toggle_press.get_mut(ai) {
+                        tp.set_target(1.0);
+                    }
+                    SetCapture(hwnd);
+                    a.draw_settings();
+                    a.ensure_anim_timer();
+                    return;
+                }
+
+                if let Some(hit) = a.ui.settings.hit_test(dx, dy) {
+                    if let HitId::ControlBarPreviewItem(idx) | HitId::ControlBarTrayItem(idx) = hit {
+                        let from_tray = matches!(hit, HitId::ControlBarTrayItem(_));
+                        let list = if a.ui.settings.cbar_edit_audio {
+                            &a.config.audio_control_bar_items
+                        } else {
+                            &a.config.control_bar_items
+                        };
+                        if let Some(slot) = list.get(idx) {
+                            a.ui.settings.dragging_cbar = Some(ControlBarDragState {
+                                slot_idx: idx,
+                                item: slot.item,
+                                from_tray,
+                                cursor_x: dx,
+                                cursor_y: dy,
+                                down_x: dx,
+                                down_y: dy,
+                                moved: false,
+                                over_tray: false,
+                                drop_zone: slot.zone,
+                                drop_insert_in_zone: 0,
+                                drop_indicator_x: None,
+                            });
+                            SetCapture(hwnd);
+                            a.draw_settings();
+                            a.ensure_anim_timer();
+                            return;
+                        }
+                    }
+                    a.handle_settings_click(hit, dy, false);
+                } else {
+                    a.ui.settings.capturing_action = None;
+                    a.ui.settings.confirm_reset_all = false;
+                    a.draw_settings();
+                    // Allow dragging settings window by header or empty chrome
+                    a.drag_hwnd_origin = Some((hwnd, x, y));
+                    SetCapture(hwnd);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                a.drag_hwnd_origin = None;
+                if a.ui.settings.dragging_scroll {
+                    a.ui.settings.dragging_scroll = false;
+                }
+                if a.ui.settings.dragging_tab {
+                    a.ui.settings.dragging_tab = false;
+                    let moved = a.ui.settings.tab_drag_moved;
+                    let on_active = a.ui.settings.tab_drag_on_active;
+                    let tb = a.ui.settings.tab_bar_rect;
+                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    let target_f = if !moved {
+                        ((dx - (tb.x + 3.0)) / seg_w).floor().clamp(0.0, 3.0)
+                    } else {
+                        (a.ui.settings.tab_drag_pos + a.ui.settings.tab_drag_vel * 0.12).round().clamp(0.0, 3.0)
+                    };
+                    let target_tab = match target_f as usize {
+                        0 => SettingsTab::Playback,
+                        1 => SettingsTab::Appearance,
+                        2 => SettingsTab::Keybinds,
+                        _ => SettingsTab::AppsAndFiles,
+                    };
+                    if moved || on_active {
+                        a.ui.anim.settings_tab_pos.snap(a.ui.settings.tab_drag_pos);
+                        if moved {
+                            a.ui.anim.settings_tab_pos.impulse(a.ui.settings.tab_drag_vel.clamp(-12.0, 12.0));
+                        }
+                    }
+                    a.ui.anim.settings_tab_pos.set_target(target_f);
+                    a.ui.anim.settings_tab_press.set_target(0.0);
+                    a.ui.anim.settings_tab_stretch.set_target(0.0);
+                    a.ui.settings.tab_drag_moved = false;
+                    a.ui.settings.tab_drag_on_active = false;
+                    a.ui.settings.tab_drag_vel = 0.0;
+                    a.ui.settings.tab_drag_last_t = None;
+                    a.switch_settings_tab(target_tab, true);
+                    a.draw_settings();
+                    a.ensure_anim_timer();
+                }
+                if let Some(d) = a.ui.settings.dragging_seg.take() {
+                    if let Some(sp) = a.ui.anim.seg_press.get_mut(d.row_idx) {
+                        sp.set_target(0.0);
+                    }
+                    let n = d.ids.len().max(1);
+                    let iw = ((d.rect.w - 4.0) / n as f32).max(1.0);
+                    let idx = if !d.moved {
+                        ((dx - (d.rect.x + 2.0)) / iw).floor().clamp(0.0, (n - 1) as f32) as usize
+                    } else {
+                        d.drag_pos.round().clamp(0.0, (n - 1) as f32) as usize
+                    };
+                    if let Some(sp) = a.ui.anim.seg_pos.get_mut(d.row_idx) {
+                        if d.moved || d.on_active {
+                            sp.snap(d.drag_pos);
+                        }
+                        sp.set_target(idx as f32);
+                    }
+                    if let Some(hit) = d.ids.get(idx).cloned() {
+                        a.handle_settings_click(hit, dy, false);
+                    } else {
+                        a.draw_settings();
+                    }
+                    a.ensure_anim_timer();
+                }
+                if let Some(d) = a.ui.settings.dragging_toggle.take() {
+                    if let Some(tp) = a.ui.anim.toggle_press.get_mut(d.anim_idx) {
+                        tp.set_target(0.0);
+                    }
+                    if d.moved {
+                        if let Some(tv) = a.ui.anim.toggle_t.get_mut(d.anim_idx) {
+                            tv.snap(d.drag_t);
+                        }
+                    }
+                    let cur_on = a.is_toggle_enabled(&d.id);
+                    let want_on = if !d.moved { !cur_on } else { d.drag_t >= 0.5 };
+                    if want_on != cur_on {
+                        a.handle_settings_click(d.id, dy, false);
+                    } else {
+                        a.ui.anim.set_toggle_target(d.anim_idx, cur_on);
+                        a.draw_settings();
+                    }
+                    a.ensure_anim_timer();
+                }
+                if let Some(d) = a.ui.settings.dragging_cbar.take() {
+                    if d.moved {
+                        a.apply_cbar_drop(d.slot_idx, d.over_tray, d.drop_zone, d.drop_insert_in_zone);
+                    } else if d.from_tray {
+                        let zone = if a.ui.settings.cbar_edit_audio {
+                            a.config.audio_control_bar_items.get(d.slot_idx).map(|s| s.zone)
+                        } else {
+                            a.config.control_bar_items.get(d.slot_idx).map(|s| s.zone)
+                        }
+                        .unwrap_or(ControlBarZone::Right);
+                        a.apply_cbar_drop(d.slot_idx, false, zone, usize::MAX);
+                    } else {
+                        a.draw_settings();
+                    }
+                    a.ensure_anim_timer();
+                }
+                let _ = ReleaseCapture();
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                if !a.ui.settings.open {
+                    return;
+                }
+                let s = dpi_scale_for(hwnd);
+                if let Some(hit) = a.ui.settings.hit_test(x as f32 / s, y as f32 / s) {
+                    if let HitId::ControlBarPreviewItem(idx) = hit {
+                        a.apply_cbar_drop(idx, true, ControlBarZone::Right, 0);
+                    } else {
+                        a.handle_settings_click(hit, y as f32 / s, true);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|a| {
+                if !a.ui.settings.open {
+                    return;
+                }
+                if a.ui.settings.max_scroll_y > 1.0 {
+                    let step = -(delta as f32 / 120.0) * 52.0;
+                    let tgt = (a.ui.settings.scroll_target + step).clamp(0.0, a.ui.settings.max_scroll_y);
+                    a.ui.settings.scroll_target = tgt;
+                    a.ui.anim.settings_scroll_y.set_target(tgt);
+                    a.draw_settings();
+                    a.ensure_anim_timer();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            with_app(|a| a.draw_settings());
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            if msg == WM_SYSKEYDOWN && (vk == 0x73 || vk == 0x20) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            with_app(|a| a.handle_key_down(vk, is_repeat));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let cursor_id = with_app(|a| {
+                if a.ui.settings.dragging_cbar.is_some()
+                    || matches!(
+                        a.ui.settings.hovered,
+                        Some(HitId::ControlBarPreviewItem(_)) | Some(HitId::ControlBarTrayItem(_))
+                    )
+                {
+                    IDC_SIZEALL
+                } else if is_interactive_hit(a.ui.settings.hovered.as_ref()) {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                }
+            })
+            .unwrap_or(IDC_ARROW);
+            if let Ok(c) = LoadCursorW(None, cursor_id) {
+                SetCursor(c);
+                return LRESULT(1);
+            }
+        }
+        WM_CLOSE => {
+            with_app(|a| a.close_settings());
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn playlist_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let mut open = false;
+            with_app(|a| open = a.ui.playlist_panel.open);
+            if !open {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| a.draw_playlist_panel());
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                with_app(|a| a.close_playlist_panel());
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| {
+                a.ui.playlist_panel.dragging_scroll = false;
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            with_app(|a| {
+                if !a.ui.playlist_panel.open {
+                    return;
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if a.ui.playlist_panel.dragging_scroll {
+                    if a.last_playlist_draw.elapsed().as_millis() >= 12 {
+                        a.update_playlist_scroll_from_y(dy);
+                    } else {
+                        let tr = a.ui.playlist_panel.scroll_track;
+                        if tr.h > 1.0 && a.ui.playlist_panel.max_scroll_y > 0.0 {
+                            let frac = ((dy - tr.y) / tr.h).clamp(0.0, 1.0);
+                            let sy = frac * a.ui.playlist_panel.max_scroll_y;
+                            a.ui.playlist_panel.scroll_y = sy;
+                            a.ui.playlist_panel.scroll_target = sy;
+                            a.ui.anim.playlist_scroll_y.snap(sy);
+                            a.dirty_playlist = true;
+                            a.ensure_anim_timer();
+                        }
+                    }
+                    return;
+                }
+                a.ui.anim.cur_playlist = (dx, dy);
+                a.ui.anim.cur_playlist_a.set_target(1.0);
+                let nh = a.ui.playlist_panel.hit_test(dx, dy);
+                let hov_changed = nh != a.ui.playlist_panel.hovered;
+                a.ui.playlist_panel.hovered = nh;
+                if hov_changed && a.last_playlist_draw.elapsed().as_millis() >= 12 {
+                    a.draw_playlist_panel();
+                } else {
+                    a.dirty_playlist = true;
+                }
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                a.ui.anim.cur_playlist_a.set_target(0.0);
+                if a.ui.playlist_panel.hovered.take().is_some() {
+                    if a.last_playlist_draw.elapsed().as_millis() >= 12 {
+                        a.draw_playlist_panel();
+                    } else {
+                        a.dirty_playlist = true;
+                    }
+                }
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            with_app(|a| {
+                if !a.ui.playlist_panel.open {
+                    return;
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if let Some(hit) = a.ui.playlist_panel.hit_test(dx, dy) {
+                    a.handle_playlist_click(hit, dy);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            with_app(|a| {
+                if a.ui.playlist_panel.dragging_scroll {
+                    a.ui.playlist_panel.dragging_scroll = false;
+                    let _ = ReleaseCapture();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|a| {
+                if !a.ui.playlist_panel.open || a.ui.playlist_panel.max_scroll_y <= 1.0 {
+                    return;
+                }
+                let step = -(delta as f32 / 120.0) * 60.0;
+                let tgt = (a.ui.playlist_panel.scroll_target + step)
+                    .clamp(0.0, a.ui.playlist_panel.max_scroll_y);
+                a.ui.playlist_panel.scroll_target = tgt;
+                a.ui.anim.playlist_scroll_y.set_target(tgt);
+                a.draw_playlist_panel();
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == VK_ESCAPE.0 as u32 {
+                with_app(|a| a.close_playlist_panel());
+                return LRESULT(0);
+            }
+        }
+        WM_SETCURSOR => {
+            let hand = with_app(|a| is_interactive_hit(a.ui.playlist_panel.hovered.as_ref())).unwrap_or(false);
+            if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                SetCursor(c);
+                return LRESULT(1);
+            }
+        }
+        WM_CLOSE => {
+            with_app(|a| a.close_playlist_panel());
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn info_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let mut open = false;
+            with_app(|a| open = a.ui.info_panel.open);
+            if !open {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| a.draw_info_panel());
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| {
+                a.ui.info_panel.dragging_scroll = false;
+                a.drag_hwnd_origin = None;
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            track_leave(hwnd);
+            let start_drag = with_app(|a| {
+                if !a.ui.info_panel.open {
+                    return false;
+                }
+                if let Some((oh, ox, oy)) = a.drag_hwnd_origin {
+                    if oh == hwnd && (x - ox).abs() + (y - oy).abs() >= 5 {
+                        a.drag_hwnd_origin = None;
+                        return true;
+                    }
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if a.ui.info_panel.dragging_scroll {
+                    if a.last_info_draw.elapsed().as_millis() >= 12 {
+                        a.update_info_scroll_from_y(dy);
+                    } else {
+                        let tr = a.ui.info_panel.scroll_track;
+                        if tr.h > 1.0 && a.ui.info_panel.max_scroll_y > 0.0 {
+                            let frac = ((dy - tr.y) / tr.h).clamp(0.0, 1.0);
+                            let sy = frac * a.ui.info_panel.max_scroll_y;
+                            a.ui.info_panel.scroll_y = sy;
+                            a.ui.info_panel.scroll_target = sy;
+                            a.ui.anim.info_scroll_y.snap(sy);
+                            a.dirty_info = true;
+                            a.ensure_anim_timer();
+                        }
+                    }
+                    return false;
+                }
+                a.ui.anim.cur_info = (dx, dy);
+                a.ui.anim.cur_info_a.set_target(1.0);
+                let nh = a.ui.info_panel.hit_test(dx, dy);
+                let hov_changed = nh != a.ui.info_panel.hovered;
+                a.ui.info_panel.hovered = nh;
+                if hov_changed && a.last_info_draw.elapsed().as_millis() >= 12 {
+                    a.draw_info_panel();
+                } else {
+                    a.dirty_info = true;
+                }
+                a.ensure_anim_timer();
+                false
+            })
+            .unwrap_or(false);
+            if start_drag {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), cursor_lparam());
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| {
+                a.ui.anim.cur_info_a.set_target(0.0);
+                if a.ui.info_panel.hovered.take().is_some() {
+                    if a.last_info_draw.elapsed().as_millis() >= 12 {
+                        a.draw_info_panel();
+                    } else {
+                        a.dirty_info = true;
+                    }
+                }
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let _ = SetFocus(hwnd);
+            with_app(|a| {
+                if !a.ui.info_panel.open {
+                    return;
+                }
+                let s = dpi_scale_for(hwnd);
+                let dx = x as f32 / s;
+                let dy = y as f32 / s;
+                if let Some(hit) = a.ui.info_panel.hit_test(dx, dy) {
+                    a.handle_info_click(hit, dy);
+                } else {
+                    a.drag_hwnd_origin = Some((hwnd, x, y));
+                    SetCapture(hwnd);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            with_app(|a| {
+                a.drag_hwnd_origin = None;
+                if a.ui.info_panel.dragging_scroll {
+                    a.ui.info_panel.dragging_scroll = false;
+                }
+                let _ = ReleaseCapture();
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|a| {
+                if !a.ui.info_panel.open || a.ui.info_panel.max_scroll_y <= 1.0 {
+                    return;
+                }
+                let step = -(delta as f32 / 120.0) * 56.0;
+                let tgt = (a.ui.info_panel.scroll_target + step)
+                    .clamp(0.0, a.ui.info_panel.max_scroll_y);
+                a.ui.info_panel.scroll_target = tgt;
+                a.ui.anim.info_scroll_y.set_target(tgt);
+                a.draw_info_panel();
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            with_app(|a| a.draw_info_panel());
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            if msg == WM_SYSKEYDOWN && (vk == 0x73 || vk == 0x20) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            if vk == VK_ESCAPE.0 as u32 {
+                with_app(|a| a.close_media_info());
+                return LRESULT(0);
+            }
+            with_app(|a| a.handle_key_down(vk, is_repeat));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let hand = with_app(|a| is_interactive_hit(a.ui.info_panel.hovered.as_ref())).unwrap_or(false);
+            if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                SetCursor(c);
+                return LRESULT(1);
+            }
+        }
+        WM_CLOSE => {
+            with_app(|a| a.close_media_info());
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn passive_glass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            with_app(|a| {
+                if hwnd == a.thumb_hwnd {
+                    a.redraw_thumb_if_visible();
+                } else if hwnd == a.toast_hwnd {
+                    a.redraw_toast_if_visible();
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// =============================================================================
+// APPLICATION BOOTSTRAP
+// =============================================================================
+
+pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
+    let api = MpvApi::load()?;
+    let (config, config_path, portable_mode) = AppConfig::load();
+    let mut res = UiResources::new()?;
+    res.accent_rgb = config.accent_color.base_rgb();
+
+    let hinstance = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())? };
+    let dark_brush: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x00140E0C)) };
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+
+    let icon_big = unsafe {
+        LoadImageW(hinstance, PCWSTR(1 as *const u16), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    };
+    let icon_sm = unsafe {
+        LoadImageW(hinstance, PCWSTR(1 as *const u16), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    };
+
+    let main_cls = w!("SimplePlayerMainWnd");
+    let canvas_cls = w!("SimplePlayerCanvasHost");
+    let video_cls = w!("SimplePlayerVideoHost");
+    let bar_cls = w!("SimplePlayerFloatBar");
+    let menu_cls = w!("SimplePlayerGlassMenu");
+    let settings_cls = w!("SimplePlayerSettingsWnd");
+    let passive_cls = w!("SimplePlayerPassiveGlass");
+
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(main_wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: icon_big,
+            hIconSm: icon_sm,
+            hCursor: arrow,
+            hbrBackground: dark_brush,
+            lpszClassName: main_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(canvas_host_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            hbrBackground: dark_brush,
+            lpszClassName: canvas_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(video_host_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            hbrBackground: dark_brush,
+            lpszClassName: video_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(floating_bar_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            lpszClassName: bar_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(menu_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            lpszClassName: menu_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(playlist_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            lpszClassName: w!("SimplePlayerPlaylistWnd"),
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(info_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            lpszClassName: w!("SimplePlayerInfoWnd"),
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(settings_wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: icon_big,
+            hIconSm: icon_sm,
+            hCursor: arrow,
+            lpszClassName: settings_cls,
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(passive_glass_proc),
+            hInstance: hinstance.into(),
+            hCursor: arrow,
+            lpszClassName: passive_cls,
+            ..Default::default()
+        });
+    }
+
+    let start_as_audio = !initial_files.is_empty()
+        && initial_files
+            .iter()
+            .all(|p| classify_path(p) == Some(MediaKind::Audio));
+
+    let (init_w, init_h) = if start_as_audio {
+        (
+            config.audio_window_w.max(AUDIO_WIN_W),
+            config.audio_window_h.max(AUDIO_WIN_H),
+        )
+    } else {
+        (config.window_w.max(480), config.window_h.max(300))
+    };
+
+    // Clamp saved position onto an actually connected monitor (prevents off-screen launch!)
+    let (init_x, init_y) = {
+        let saved = if start_as_audio {
+            (config.audio_window_x, config.audio_window_y)
+        } else {
+            (config.window_x, config.window_y)
+        };
+        if let (Some(sx), Some(sy)) = saved {
+            let probe = RECT { left: sx, top: sy, right: sx + init_w, bottom: sy + init_h };
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            unsafe {
+                let hm = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+                let _ = GetMonitorInfoW(hm, &mut mi);
+            }
+            clamp_rect_to_work(sx, sy, init_w, init_h, mi.rcWork)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        }
+    };
+
+    WIN_FLAGS.with(|f| {
+        f.fullscreen.set(false);
+        f.in_audio_layout.set(start_as_audio);
+        f.always_on_top.set(config.always_on_top);
+    });
+
+    let ex_main = WS_EX_APPWINDOW | if config.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+    let main_hwnd = unsafe {
+        CreateWindowExW(
+            ex_main,
+            main_cls,
+            w!("SimplePlayer"),
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW main: {:?}", e))?
+    };
+
+    WIN_FLAGS.with(|f| f.main_hwnd.set(main_hwnd.0 as isize));
+
+    // Disable Japanese IME on player windows so shortcuts always work even with IME turned on!
+    unsafe {
+        let _ = ImmAssociateContext(main_hwnd, HIMC::default());
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(main_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(main_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+    }
+
+    let canvas_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            canvas_cls,
+            PCWSTR::null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0, 0, init_w, init_h,
+            main_hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW canvas: {:?}", e))?
+    };
+
+    let video_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            video_cls,
+            PCWSTR::null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0, 0, init_w, init_h,
+            main_hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW video: {:?}", e))?
+    };
+
+    let make_float = |cls: PCWSTR, ex: WINDOW_EX_STYLE| -> Result<HWND, String> {
+        unsafe {
+            CreateWindowExW(ex, cls, PCWSTR::null(), WS_POPUP, 0, 0, 100, 40, main_hwnd, None, hinstance, None)
+                .map_err(|e| format!("CreateWindowExW float: {:?}", e))
+        }
+    };
+
+    let float_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+    let top_title_hwnd = make_float(bar_cls, float_ex)?;
+    let top_chrome_hwnd = make_float(bar_cls, float_ex)?;
+    let bottom_hwnd = make_float(bar_cls, float_ex)?;
+    let thumb_hwnd = make_float(passive_cls, float_ex | WS_EX_TRANSPARENT)?;
+    let toast_hwnd = make_float(passive_cls, float_ex | WS_EX_TRANSPARENT)?;
+    let menu_hwnd = make_float(menu_cls, float_ex)?;
+    let submenu_hwnd = make_float(menu_cls, float_ex)?;
+    let settings_hwnd = make_float(settings_cls, WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
+    let playlist_hwnd = make_float(w!("SimplePlayerPlaylistWnd"), WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
+    let info_hwnd = make_float(w!("SimplePlayerInfoWnd"), WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
+
+    unsafe {
+        let _ = ImmAssociateContext(settings_hwnd, HIMC::default());
+        DragAcceptFiles(main_hwnd, true);
+        DragAcceptFiles(top_title_hwnd, true);
+        DragAcceptFiles(top_chrome_hwnd, true);
+        DragAcceptFiles(bottom_hwnd, true);
+    }
+
+    let player = Player::new(Arc::clone(&api), video_hwnd, main_hwnd, &config, res.d3d.as_ref())?;
+    let thumbs = ThumbnailService::new(Arc::clone(&api), main_hwnd);
+    let image_cache = ImageCacheService::new(main_hwnd);
+    let meta_worker = MetaWorker::new(main_hwnd);
+
+    let saved_video_rect = RECT {
+        left: config.window_x.unwrap_or(160),
+        top: config.window_y.unwrap_or(120),
+        right: config.window_x.unwrap_or(160) + config.window_w.max(480),
+        bottom: config.window_y.unwrap_or(120) + config.window_h.max(300),
+    };
+
+    let mut ui = UiState::default();
+    ui.last_mouse_move = Instant::now();
+    ui.settings.portable_mode = portable_mode;
+    ui.anim.vol_display.snap(config.volume as f32);
+
+    let mut init_playlist = Playlist::default();
+    init_playlist.sort_by = config.playlist_sort_by;
+    init_playlist.sort_asc = config.playlist_sort_asc;
+    init_playlist.shuffle = config.shuffle;
+
+    let app = Box::new(App {
+        main_hwnd,
+        canvas_hwnd,
+        video_hwnd,
+        top_title_hwnd,
+        top_chrome_hwnd,
+        bottom_hwnd,
+        thumb_hwnd,
+        toast_hwnd,
+        menu_hwnd,
+        submenu_hwnd,
+        settings_hwnd,
+        playlist_hwnd,
+        info_hwnd,
+        main_surf: HwndSurface::new_opaque_hwnd(canvas_hwnd),
+        top_title_surf: HwndSurface::new_composition(top_title_hwnd),
+        top_chrome_surf: HwndSurface::new_composition(top_chrome_hwnd),
+        bottom_surf: HwndSurface::new_composition(bottom_hwnd),
+        thumb_surf: HwndSurface::new_composition(thumb_hwnd),
+        toast_surf: HwndSurface::new_composition(toast_hwnd),
+        menu_surf: HwndSurface::new_composition(menu_hwnd),
+        submenu_surf: HwndSurface::new_composition(submenu_hwnd),
+        settings_surf: HwndSurface::new_composition(settings_hwnd),
+        playlist_surf: HwndSurface::new_composition(playlist_hwnd),
+        info_surf: HwndSurface::new_composition(info_hwnd),
+        res,
+        config,
+        config_path,
+        portable_mode,
+        playlist: init_playlist,
+        player: Some(player),
+        thumbs: Some(thumbs),
+        image_cache: Some(image_cache),
+        active_still_image: None,
+        image_gen: 0,
+        visualizer: AudioVisualizer::new(),
+        audio_meta: AudioMeta::default(),
+        meta_worker: Some(meta_worker),
+        meta_generation: 0,
+        ui,
+        pre_fs_rect: saved_video_rect,
+        pre_fs_maximized: false,
+        saved_video_rect,
+        pending_fit_video: false,
+        pending_subtitles: Vec::new(),
+        last_time_redraw: Instant::now(),
+        last_drawn_sec: -1,
+        last_drawn_bar_x: 0,
+        last_drawn_bar_y: 0,
+        last_drawn_bar_w: 0,
+        left_down_pt: None,
+        left_dragged: false,
+        pan_last_pt: None,
+        drag_hwnd_origin: None,
+        vis_timer_running: false,
+        anim_timer_ms: 0,
+        high_res_timer_active: false,
+        video_frame_valid: false,
+        last_luma_sample: Instant::now() - std::time::Duration::from_secs(1),
+        last_backdrop_cap: Instant::now() - std::time::Duration::from_secs(1),
+        last_cursor_draw: Instant::now() - std::time::Duration::from_secs(1),
+        cursor_dirty: false,
+        last_main_origin: POINT { x: 0, y: 0 },
+        canvas_bg_key: None,
+        empty_bg_epoch: Instant::now(),
+        sleep_inhibited: false,
+        last_maximized: false,
+        last_gpu_recovery: None,
+        last_playlist_close: None,
+        closing: false,
+        loading_file: !initial_files.is_empty(),
+        cursor_hidden: false,
+        dirty_main: false,
+        dirty_settings: false,
+        dirty_playlist: false,
+        dirty_info: false,
+        dirty_menu: false,
+        last_settings_draw: Instant::now() - std::time::Duration::from_secs(1),
+        last_playlist_draw: Instant::now() - std::time::Duration::from_secs(1),
+        last_info_draw: Instant::now() - std::time::Duration::from_secs(1),
+        art_swipe_down: None,
+        art_swipe_dx: 0.0,
+        art_swipe_active: false,
+        menu_screen_rect: RECT::default(),
+        submenu_item_rects: Vec::new(),
+        pending_dialog: None,
+    });
+
+    let start_maximized = if start_as_audio {
+        app.config.audio_window_maximized
+    } else {
+        app.config.window_maximized
+            && !(app.config.startup_size == StartupSizeMode::FitVideo && !initial_files.is_empty())
+    };
+    let audio_init_size = if start_as_audio { Some(app.audio_window_size_px()) } else { None };
+    app.apply_glass_style_all();
+    app.sync_z_order_all();
+
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(app);
+    });
+
+    if let Some((aw, ah)) = audio_init_size {
+        unsafe {
+            let _ = SetWindowPos(main_hwnd, HWND::default(), 0, 0, aw, ah, SWP_NOMOVE | SWP_NOZORDER);
+        }
+    }
+
+    if !initial_files.is_empty() {
+        with_app(|a| {
+            a.open_paths(initial_files);
+            if !a.is_loaded() && a.active_still_image.is_none() && a.image_gen > 0 {
+                let item = a.image_cache.as_ref().and_then(|ic| ic.wait_ready_bounded(a.image_gen, 120));
+                if let Some((gen, path, res)) = item {
+                    if gen == a.image_gen {
+                        match res {
+                            Ok(Some(img)) => a.activate_still_image(img),
+                            Ok(None) | Err(()) => {
+                                a.active_still_image = None;
+                                if let Some(p) = a.player.as_mut() {
+                                    a.video_frame_valid = false;
+                                    a.res.invalidate_canvas();
+                                    p.load_file(&path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !a.is_loaded() {
+                let (cw, ch) = a.client_size();
+                unsafe {
+                    let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
+                    let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+                }
+                a.draw_main_window();
+            }
+        });
+    } else {
+        with_app(|a| {
+            let (cw, ch) = a.client_size();
+            unsafe {
+                let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
+                let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+            }
+            a.draw_main_window();
+        });
+    }
+
+    unsafe {
+        let _ = ShowWindow(main_hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW });
+    }
+
+    with_app(|a| {
+        a.sync_floating_geometry_and_draw();
+    });
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    unsafe {
+        let _ = UnregisterClassW(main_cls, hinstance);
+        let _ = UnregisterClassW(canvas_cls, hinstance);
+        let _ = UnregisterClassW(video_cls, hinstance);
+        let _ = UnregisterClassW(bar_cls, hinstance);
+        let _ = UnregisterClassW(menu_cls, hinstance);
+        let _ = UnregisterClassW(settings_cls, hinstance);
+        let _ = UnregisterClassW(passive_cls, hinstance);
+        let _ = DeleteObject(dark_brush);
+    }
+    Ok(())
+}

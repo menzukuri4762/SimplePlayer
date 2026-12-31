@@ -1,0 +1,776 @@
+use crate::config::AudioVisStyle;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::core::{Interface, GUID};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::Win32::Media::Audio::{
+    eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+
+pub const VIS_BAR_COUNT: usize = 36;
+pub const VIS_WAVE_SAMPLES: usize = 128;
+const FFT_SIZE: usize = 2048;
+const RING_CAP: usize = 4096;
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (lk, cv) = &*self.0;
+        if let Ok(mut d) = lk.lock() {
+            *d = true;
+            cv.notify_all();
+        }
+    }
+}
+
+struct LoopbackBuffer {
+    samples: VecDeque<f32>,
+    sample_rate: u32,
+    last_write: Instant,
+}
+
+struct LoopbackCapture {
+    buf: Arc<Mutex<LoopbackBuffer>>,
+    active: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LoopbackCapture {
+    fn new() -> Self {
+        let buf = Arc::new(Mutex::new(LoopbackBuffer {
+            samples: VecDeque::with_capacity(RING_CAP),
+            sample_rate: 48_000,
+            last_write: Instant::now() - Duration::from_secs(5),
+        }));
+        let active = Arc::new((Mutex::new(false), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let buf_w = Arc::clone(&buf);
+        let active_w = Arc::clone(&active);
+        let shut_w = Arc::clone(&shutdown);
+        let done_w = Arc::clone(&done);
+
+        let thread = std::thread::Builder::new()
+            .name("sp-loopback".into())
+            .spawn(move || {
+                let _done = DoneGuard(done_w);
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                loop {
+                    // Sleep cleanly at 0% CPU when visualizer doesn't need real PCM samples
+                    {
+                        let (lk, cv) = &*active_w;
+                        let mut on = match lk.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while !*on && !shut_w.load(Ordering::Acquire) {
+                            on = match cv.wait(on) {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    if com_ok {
+                                        unsafe { CoUninitialize(); }
+                                    }
+                                    return;
+                                }
+                            };
+                        }
+                        if shut_w.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+
+                    // Run WASAPI loopback while active; gracefully exit inner loop on device switch or disable
+                    run_loopback_session(&buf_w, &active_w.0, &shut_w);
+                    if !shut_w.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+                if com_ok {
+                    unsafe { CoUninitialize(); }
+                }
+            })
+            .ok();
+
+        Self {
+            buf,
+            active,
+            shutdown,
+            done,
+            thread,
+        }
+    }
+
+    fn set_active(&self, enable: bool) {
+        let (lk, cv) = &*self.active;
+        if let Ok(mut on) = lk.lock() {
+            if *on != enable {
+                *on = enable;
+                cv.notify_all();
+            }
+        }
+    }
+
+    fn copy_recent(&self, out: &mut [f32; FFT_SIZE]) -> Option<u32> {
+        let g = self.buf.lock().ok()?;
+        if g.samples.len() < FFT_SIZE || g.last_write.elapsed().as_millis() > 250 {
+            return None;
+        }
+        let start = g.samples.len() - FFT_SIZE;
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = g.samples[start + i];
+        }
+        Some(g.sample_rate)
+    }
+
+    fn shutdown_bounded(&mut self, timeout_ms: u64) {
+        self.shutdown.store(true, Ordering::Release);
+        {
+            let (lk, cv) = &*self.active;
+            if let Ok(mut on) = lk.lock() {
+                *on = false;
+                cv.notify_all();
+            } else {
+                cv.notify_all();
+            }
+        }
+        if self.thread.is_none() {
+            return;
+        }
+        let finished = 'wait: {
+            let (lk, cv) = &*self.done;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            match lk.lock() {
+                Ok(mut g) => {
+                    while !*g {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match cv.wait_timeout(g, rem) {
+                            Ok((ng, _)) => g = ng,
+                            Err(_) => break 'wait false,
+                        }
+                    }
+                    *g
+                }
+                Err(_) => false,
+            }
+        };
+        if let Some(t) = self.thread.take() {
+            if finished {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+impl Drop for LoopbackCapture {
+    fn drop(&mut self) {
+        self.shutdown_bounded(120);
+    }
+}
+
+fn run_loopback_session(
+    buf: &Mutex<LoopbackBuffer>,
+    active_flag: &Mutex<bool>,
+    shutdown: &AtomicBool,
+) {
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return;
+        };
+        let Ok(client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(fmt_ptr) = client.GetMixFormat() else {
+            return;
+        };
+        let fmt = *fmt_ptr;
+        let is_float;
+        let bits = fmt.wBitsPerSample;
+        let ch = fmt.nChannels.max(1) as usize;
+        let sample_rate = fmt.nSamplesPerSec.max(8_000);
+        if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+            is_float = true;
+        } else if fmt.wFormatTag == WAVE_FORMAT_PCM {
+            is_float = false;
+        } else if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+            let ext = *(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
+            let sub = ext.SubFormat;
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                is_float = true;
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                is_float = false;
+            } else {
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return;
+            }
+        } else {
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+            return;
+        }
+        let supported_fmt = (is_float && bits == 32)
+            || (!is_float && (bits == 16 || bits == 24 || bits == 32));
+        if !supported_fmt {
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+            return;
+        }
+
+        let init_ok = client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                400_000, // 40ms low-latency buffer
+                0,
+                fmt_ptr as *const WAVEFORMATEX,
+                None,
+            )
+            .is_ok();
+        CoTaskMemFree(Some(fmt_ptr as *const _));
+        if !init_ok {
+            return;
+        }
+        let Ok(cap): Result<IAudioCaptureClient, _> = client.GetService() else {
+            return;
+        };
+        if client.Start().is_err() {
+            return;
+        }
+
+        let mut tmp_mono = Vec::with_capacity(512);
+        while !shutdown.load(Ordering::Acquire) {
+            if !active_flag.lock().map(|g| *g).unwrap_or(false) {
+                break;
+            }
+            tmp_mono.clear();
+            let mut dev_err = false;
+            let mut pkt_frames = match cap.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(_) => {
+                    dev_err = true;
+                    0
+                }
+            };
+            while pkt_frames > 0 {
+                let mut data_ptr = std::ptr::null_mut();
+                let mut frames_read = 0u32;
+                let mut flags = 0u32;
+                if cap
+                    .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
+                    .is_err()
+                {
+                    dev_err = true;
+                    break;
+                }
+                if frames_read > 0 {
+                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
+                        tmp_mono.extend(std::iter::repeat(0.0_f32).take(frames_read as usize));
+                    } else if is_float && bits == 32 {
+                        let total = frames_read as usize * ch;
+                        let slice = std::slice::from_raw_parts(data_ptr as *const f32, total);
+                        for f in slice.chunks_exact(ch) {
+                            let sum: f32 = f.iter().copied().sum();
+                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                        }
+                    } else if !is_float && bits == 16 {
+                        let total = frames_read as usize * ch;
+                        let slice = std::slice::from_raw_parts(data_ptr as *const i16, total);
+                        for f in slice.chunks_exact(ch) {
+                            let sum: f32 = f.iter().map(|&s| s as f32 / 32768.0).sum();
+                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                        }
+                    } else if !is_float && bits == 24 {
+                        let total = frames_read as usize * ch * 3;
+                        let slice = std::slice::from_raw_parts(data_ptr as *const u8, total);
+                        for f in slice.chunks_exact(ch * 3) {
+                            let mut sum = 0.0_f32;
+                            for c in f.chunks_exact(3) {
+                                let v = (c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i8 as i32) << 16);
+                                sum += v as f32 / 8_388_608.0;
+                            }
+                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                        }
+                    } else if !is_float && bits == 32 {
+                        let total = frames_read as usize * ch;
+                        let slice = std::slice::from_raw_parts(data_ptr as *const i32, total);
+                        for f in slice.chunks_exact(ch) {
+                            let sum: f32 = f.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
+                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                        }
+                    }
+                }
+                let _ = cap.ReleaseBuffer(frames_read);
+                pkt_frames = match cap.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        dev_err = true;
+                        0
+                    }
+                };
+            }
+            if !tmp_mono.is_empty() {
+                if let Ok(mut g) = buf.lock() {
+                    g.sample_rate = sample_rate;
+                    g.last_write = Instant::now();
+                    for &s in &tmp_mono {
+                        if g.samples.len() >= RING_CAP {
+                            g.samples.pop_front();
+                        }
+                        g.samples.push_back(s);
+                    }
+                }
+            }
+            if dev_err {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = client.Stop();
+    }
+}
+
+/// Dependency-free 256-point radix-2 Cooley-Tukey FFT magnitude spectrum (`bins 0..128`).
+fn compute_fft_mag(samples: &[f32; FFT_SIZE], out_mag: &mut [f32; FFT_SIZE / 2]) {
+    let mut re = [0.0_f32; FFT_SIZE];
+    let mut im = [0.0_f32; FFT_SIZE];
+    let denom = (FFT_SIZE - 1) as f32;
+    for i in 0..FFT_SIZE {
+        let hann = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
+        re[i] = samples[i] * hann;
+    }
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..FFT_SIZE {
+        let mut bit = FFT_SIZE >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    // Iterative butterflies
+    let mut len = 2usize;
+    while len <= FFT_SIZE {
+        let ang = -std::f32::consts::TAU / len as f32;
+        let wlen_r = ang.cos();
+        let wlen_i = ang.sin();
+        let half = len >> 1;
+        let mut i = 0usize;
+        while i < FFT_SIZE {
+            let mut wr = 1.0_f32;
+            let mut wi = 0.0_f32;
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+
+    let scale = 2.0 / FFT_SIZE as f32;
+    for i in 0..(FFT_SIZE / 2) {
+        out_mag[i] = (re[i] * re[i] + im[i] * im[i]).sqrt() * scale;
+    }
+}
+
+pub struct AudioVisualizer {
+    meter: Option<IAudioMeterInformation>,
+    loopback: LoopbackCapture,
+    last_probe: Instant,
+    silent_since: Option<Instant>,
+    pid: u32,
+    history: [f32; VIS_BAR_COUNT],
+    pub bars: [f32; VIS_BAR_COUNT],
+    pub spectrum: [f32; VIS_BAR_COUNT],
+    pub waveform: [f32; VIS_WAVE_SAMPLES],
+    agc_peak: f32,
+    spec_agc: f32,
+    phase: f32,
+}
+
+impl AudioVisualizer {
+    pub fn new() -> Self {
+        Self {
+            meter: None,
+            loopback: LoopbackCapture::new(),
+            last_probe: Instant::now() - Duration::from_secs(5),
+            silent_since: None,
+            pid: unsafe { GetCurrentProcessId() },
+            history: [0.0; VIS_BAR_COUNT],
+            bars: [0.0; VIS_BAR_COUNT],
+            spectrum: [0.0; VIS_BAR_COUNT],
+            waveform: [0.0; VIS_WAVE_SAMPLES],
+            agc_peak: 0.18,
+            spec_agc: 0.08,
+            phase: 0.0,
+        }
+    }
+
+    fn ensure_meter(&mut self) {
+        if self.meter.is_some() {
+            return;
+        }
+        if self.last_probe.elapsed().as_millis() < 600 {
+            return;
+        }
+        self.last_probe = Instant::now();
+        self.meter = find_self_session_meter(self.pid);
+    }
+
+    pub fn set_loopback_needed(&self, needed: bool) {
+        self.loopback.set_active(needed);
+    }
+
+    pub fn tick(&mut self, active_playing: bool, style: AudioVisStyle) {
+        let need_pcm = active_playing
+            && matches!(
+                style,
+                AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
+            );
+        self.loopback.set_active(need_pcm);
+
+        let mut peak = 0.0_f32;
+        if active_playing {
+            self.ensure_meter();
+            if let Some(m) = &self.meter {
+                match unsafe { m.GetPeakValue() } {
+                    Ok(v) => {
+                        peak = v.clamp(0.0, 1.0);
+                        if peak < 0.0005 {
+                            let start = *self.silent_since.get_or_insert_with(Instant::now);
+                            if start.elapsed().as_secs() >= 2 {
+                                self.meter = None;
+                                self.silent_since = None;
+                            }
+                        } else {
+                            self.silent_since = None;
+                        }
+                    }
+                    Err(_) => {
+                        self.meter = None;
+                        self.silent_since = None;
+                    }
+                }
+            }
+        } else {
+            self.silent_since = None;
+        }
+
+        self.shape_peak(peak, active_playing);
+
+        // Real 2048-pt FFT spectrum & steepest zero-crossing oscilloscope gated by self-process peak meter
+        let self_audible = active_playing && peak >= 0.0008;
+        let mut pcm = [0.0_f32; FFT_SIZE];
+        let pcm_sr = if need_pcm && self_audible {
+            self.loopback.copy_recent(&mut pcm)
+        } else {
+            None
+        };
+        if let Some(sr) = pcm_sr {
+            self.update_from_pcm(&pcm, sr);
+        } else if self_audible
+            && matches!(
+                style,
+                AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
+            )
+        {
+            // Graceful fallback animation from real process peak meter if loopback is unavailable
+            for i in 0..VIS_BAR_COUNT {
+                let target = self.bars[i] * (0.72 + 0.28 * (self.phase * 1.4 + i as f32 * 0.5).sin().abs());
+                self.spectrum[i] += (target - self.spectrum[i]) * 0.35;
+            }
+            for i in 0..VIS_WAVE_SAMPLES {
+                let t = i as f32 / VIS_WAVE_SAMPLES as f32;
+                let env = (std::f32::consts::PI * t).sin().max(0.0);
+                let amp = self.bars[VIS_BAR_COUNT / 2] * 0.65 * env;
+                let target = amp * (self.phase * 2.5 + t * std::f32::consts::TAU * 3.0).sin();
+                self.waveform[i] += (target - self.waveform[i]) * 0.45;
+            }
+        } else {
+            for i in 0..VIS_BAR_COUNT {
+                self.spectrum[i] *= 0.80;
+                if self.spectrum[i] < 0.004 {
+                    self.spectrum[i] = 0.0;
+                }
+            }
+            for v in &mut self.waveform {
+                *v *= 0.76;
+                if v.abs() < 0.004 {
+                    *v = 0.0;
+                }
+            }
+        }
+    }
+
+    pub fn update_from_pcm(&mut self, samples: &[f32; FFT_SIZE], sample_rate: u32) {
+        let mut mag = [0.0_f32; FFT_SIZE / 2];
+        compute_fft_mag(samples, &mut mag);
+
+        let nyq = (sample_rate as f32 * 0.5).max(8_000.0);
+        let max_freq = nyq.min(15_500.0);
+        let min_freq = 45.0_f32;
+        let bin_hz = sample_rate as f32 / FFT_SIZE as f32;
+        let max_bin = (FFT_SIZE / 2 - 1) as f32;
+
+        let mut frame_max = 0.0_f32;
+        let mut raw_bins = [0.0_f32; VIS_BAR_COUNT];
+        for i in 0..VIS_BAR_COUNT {
+            let f0 = min_freq * (max_freq / min_freq).powf(i as f32 / VIS_BAR_COUNT as f32);
+            let f1 = min_freq * (max_freq / min_freq).powf((i + 1) as f32 / VIS_BAR_COUNT as f32);
+            let fc_hz = (f0 * f1).sqrt();
+            let val = if f1 - f0 < bin_hz {
+                // Sub-bin low frequency: interpolate fractional bin center so every low band separates cleanly
+                let fc = (fc_hz / bin_hz).clamp(1.0, max_bin);
+                let idx0 = fc.floor() as usize;
+                let idx1 = (idx0 + 1).min(FFT_SIZE / 2 - 1);
+                let frac = fc - idx0 as f32;
+                mag[idx0] * (1.0 - frac) + mag[idx1] * frac
+            } else {
+                let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+                let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+                let mut sum_sq = 0.0_f32;
+                let mut peak_b = 0.0_f32;
+                let mut cnt = 0usize;
+                for &m in &mag[b0..b1] {
+                    sum_sq += m * m;
+                    if m > peak_b {
+                        peak_b = m;
+                    }
+                    cnt += 1;
+                }
+                let rms = if cnt > 0 { (sum_sq / cnt as f32).sqrt() } else { 0.0 };
+                rms * 0.65 + peak_b * 0.35
+            };
+            // Perceptual high-frequency tilt so mids & treble stay lively alongside bass
+            let tilt = (fc_hz / 250.0).max(0.5).powf(0.32).clamp(0.75, 2.6);
+            let tilted = val * tilt;
+            raw_bins[i] = tilted;
+            if tilted > frame_max {
+                frame_max = tilted;
+            }
+        }
+
+        if frame_max > self.spec_agc {
+            self.spec_agc += (frame_max - self.spec_agc) * 0.25;
+        } else {
+            self.spec_agc = (self.spec_agc * 0.992).max(0.035);
+        }
+        for i in 0..VIS_BAR_COUNT {
+            let norm = (raw_bins[i] / self.spec_agc).clamp(0.0, 1.3);
+            let target = ((1.0 + norm * 4.4).ln() / 5.4_f32.ln()).powf(0.85).clamp(0.0, 1.0);
+            let alpha = if target > self.spectrum[i] { 0.58 } else { 0.20 };
+            self.spectrum[i] += (target - self.spectrum[i]) * alpha;
+            if self.spectrum[i] < 0.004 {
+                self.spectrum[i] = 0.0;
+            }
+        }
+
+        // Stabilize ~14ms oscilloscope window at steepest rising zero-crossing
+        let stride = ((sample_rate as f32 * 0.014) / VIS_WAVE_SAMPLES as f32)
+            .round()
+            .clamp(2.0, 8.0) as usize;
+        let span = VIS_WAVE_SAMPLES * stride;
+        let search_end = FFT_SIZE.saturating_sub(span).max(2);
+        let mut trig = 0usize;
+        let mut best_slope = 0.0_f32;
+        for i in 1..search_end {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                let slope = samples[i] - samples[i - 1];
+                if slope > best_slope {
+                    best_slope = slope;
+                    trig = i;
+                }
+            }
+        }
+        let pcm_peak = samples[trig..(trig + span).min(FFT_SIZE)]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        let wave_norm = pcm_peak.max(self.agc_peak * 0.45).max(0.04);
+        for i in 0..VIS_WAVE_SAMPLES {
+            let idx = (trig + i * stride).min(FFT_SIZE - 1);
+            let norm = (samples[idx] / wave_norm).clamp(-1.0, 1.0);
+            self.waveform[i] += (norm - self.waveform[i]) * 0.48;
+        }
+    }
+
+    /// Adaptive AGC + perceptual log shaping so quiet tracks stay lively and silence settles to 0.
+    pub fn shape_peak(&mut self, mut peak: f32, active_playing: bool) {
+        if !active_playing || peak < 0.0006 {
+            peak = 0.0;
+        }
+        if peak > self.agc_peak {
+            self.agc_peak += (peak - self.agc_peak) * 0.22;
+        } else {
+            self.agc_peak = (self.agc_peak * 0.992).max(0.065);
+        }
+        let norm = (peak / self.agc_peak.max(0.065)).clamp(0.0, 1.3);
+        let energy = if norm > 0.0 {
+            ((1.0 + norm * 5.0).ln() / 6.0_f32.ln()).powf(0.75).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        for i in (1..VIS_BAR_COUNT).rev() {
+            self.history[i] = self.history[i - 1] * 0.94;
+        }
+        self.history[0] = energy;
+        self.phase = (self.phase + 0.14) % std::f32::consts::TAU;
+
+        let mid = (VIS_BAR_COUNT as f32 - 1.0) * 0.5;
+        for i in 0..VIS_BAR_COUNT {
+            let dist = ((i as f32 - mid).abs() / mid).clamp(0.0, 1.0);
+            let hist_idx = ((dist * (VIS_BAR_COUNT as f32 - 1.0)) as usize).min(VIS_BAR_COUNT - 1);
+            let env = (1.0 - dist * 0.34).max(0.36);
+            let ripple = 0.80 + 0.20 * (self.phase + i as f32 * 0.62).sin();
+            let shaped = (self.history[hist_idx] * env * ripple).clamp(0.0, 1.0);
+            let target = if active_playing { shaped } else { 0.0 };
+            let alpha = if target > self.bars[i] { 0.58 } else { 0.18 };
+            self.bars[i] += (target - self.bars[i]) * alpha;
+            if self.bars[i] < 0.004 {
+                self.bars[i] = 0.0;
+            }
+        }
+    }
+}
+
+fn find_self_session_meter(target_pid: u32) -> Option<IAudioMeterInformation> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let session_enum = mgr.GetSessionEnumerator().ok()?;
+        let count = session_enum.GetCount().ok()?;
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+            if pid == target_pid {
+                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                    return Some(meter);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agc_boosts_quiet_signal_and_settles_on_silence() {
+        let mut vis = AudioVisualizer::new();
+        for _ in 0..24 {
+            vis.shape_peak(0.04, true);
+        }
+        let max_bar = vis.bars.iter().copied().fold(0.0_f32, f32::max);
+        assert!(max_bar > 0.35, "quiet signal (0.04) should drive energetic waveform, got {}", max_bar);
+
+        for _ in 0..120 {
+            vis.shape_peak(0.0, false);
+        }
+        let settled = vis.bars.iter().copied().fold(0.0_f32, f32::max);
+        assert!(settled < 0.01, "silence should settle cleanly, got {}", settled);
+    }
+
+    #[test]
+    fn fft_detects_sine_peak() {
+        let mut vis = AudioVisualizer::new();
+        let sr = 48_000_u32;
+        let freq = 1000.0_f32;
+        let mut pcm = [0.0_f32; FFT_SIZE];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * 0.6;
+        }
+        vis.update_from_pcm(&pcm, sr);
+        let peak_idx = vis
+            .spectrum
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(
+            vis.spectrum[peak_idx] > 0.45 && (14..=24).contains(&peak_idx),
+            "expected 1kHz peak in mid spectrum band, got idx={} val={}",
+            peak_idx,
+            vis.spectrum[peak_idx]
+        );
+    }
+
+    #[test]
+    fn low_frequency_bands_separate_cleanly() {
+        let sr = 48_000_u32;
+        let peak_band = |freq: f32| -> usize {
+            let mut vis = AudioVisualizer::new();
+            let mut pcm = [0.0_f32; FFT_SIZE];
+            for (i, s) in pcm.iter_mut().enumerate() {
+                *s = (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * 0.6;
+            }
+            vis.update_from_pcm(&pcm, sr);
+            vis.spectrum
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let b70 = peak_band(70.0);
+        let b160 = peak_band(160.0);
+        let b320 = peak_band(320.0);
+        assert!(
+            b70 < b160 && b160 < b320 && b320 < VIS_BAR_COUNT / 2,
+            "expected distinct low-half bands: b70={} b160={} b320={}",
+            b70,
+            b160,
+            b320
+        );
+    }
+}

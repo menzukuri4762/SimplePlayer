@@ -1,0 +1,32 @@
+SimplePlayer - Third-Party Licenses and Notices
+===============================================
+
+1. libmpv (libmpv-2.dll)
+------------------------
+SimplePlayer dynamically loads libmpv-2.dll from the mpv project
+(built via shinchiro/mpv-winbuild-cmake, release mpv-dev-x86_64-20261210-git-afd386480c).
+
+- mpv source code: https://github.com/mpv-player/mpv
+- Windows build scripts & source instructions: https://github.com/shinchiro/mpv-winbuild-cmake
+- FFmpeg source code: https://ffmpeg.org/
+
+Depending on the bundled libmpv-2.dll build configuration (including GPL components
+such as FFmpeg x264/libass/etc.), libmpv-2.dll is distributed under the GNU General
+Public License v2 or later / v3 (GPL) and/or GNU Lesser General Public License v2.1
+or later (LGPL). Full copies of these licenses are bundled alongside this notice in
+the `licenses/` directory:
+- licenses/GPL-2.0.txt  (https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt)
+- licenses/GPL-3.0.txt  (https://www.gnu.org/licenses/gpl-3.0.txt)
+- licenses/LGPL-2.1.txt (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt)
+
+Because SimplePlayer loads libmpv-2.dll dynamically at runtime, users may replace
+libmpv-2.dll with any ABI-compatible custom build of libmpv-2.dll.
+
+2. Rust Crates
+--------------
+SimplePlayer uses the following open-source Rust crates (MIT / Apache-2.0 / ISC):
+- windows / windows-core (Microsoft Corporation, MIT OR Apache-2.0)
+- serde / serde_json (MIT OR Apache-2.0)
+- libloading (ISC)
+- lofty (MIT OR Apache-2.0)
+- winresource (MIT)

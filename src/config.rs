@@ -1,0 +1,1546 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Action {
+    PlayPause,
+    SeekBack,
+    SeekForward,
+    SeekBackFine,
+    SeekForwardFine,
+    LongSeekBack,
+    LongSeekForward,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Fullscreen,
+    OriginalSize,
+    FitWindow,
+    AlwaysOnTop,
+    NextFile,
+    PrevFile,
+    ToggleLoop,
+    ToggleShuffle,
+    SpeedUp,
+    SpeedDown,
+    SpeedReset,
+    FrameStep,
+    FrameBackStep,
+    Screenshot,
+    CycleSubtitle,
+    CycleAudio,
+    ZoomIn,
+    ZoomOut,
+    OpenFile,
+    ToggleMediaInfo,
+    OpenSettings,
+    Quit,
+}
+
+impl Action {
+    pub const ALL: &'static [Action] = &[
+        Action::PlayPause,
+        Action::SeekBack,
+        Action::SeekForward,
+        Action::SeekBackFine,
+        Action::SeekForwardFine,
+        Action::LongSeekBack,
+        Action::LongSeekForward,
+        Action::VolumeUp,
+        Action::VolumeDown,
+        Action::Mute,
+        Action::Fullscreen,
+        Action::OriginalSize,
+        Action::FitWindow,
+        Action::AlwaysOnTop,
+        Action::NextFile,
+        Action::PrevFile,
+        Action::ToggleLoop,
+        Action::ToggleShuffle,
+        Action::SpeedUp,
+        Action::SpeedDown,
+        Action::SpeedReset,
+        Action::FrameStep,
+        Action::FrameBackStep,
+        Action::Screenshot,
+        Action::CycleSubtitle,
+        Action::CycleAudio,
+        Action::ZoomIn,
+        Action::ZoomOut,
+        Action::OpenFile,
+        Action::ToggleMediaInfo,
+        Action::OpenSettings,
+        Action::Quit,
+    ];
+
+    pub const GROUPS: &'static [(&'static str, &'static [Action])] = &[
+        (
+            "再生・シーク",
+            &[
+                Action::PlayPause,
+                Action::SeekBack,
+                Action::SeekForward,
+                Action::SeekBackFine,
+                Action::SeekForwardFine,
+                Action::LongSeekBack,
+                Action::LongSeekForward,
+                Action::FrameStep,
+                Action::FrameBackStep,
+                Action::SpeedUp,
+                Action::SpeedDown,
+                Action::SpeedReset,
+                Action::ToggleLoop,
+                Action::ToggleShuffle,
+            ],
+        ),
+        (
+            "音量・トラック",
+            &[
+                Action::VolumeUp,
+                Action::VolumeDown,
+                Action::Mute,
+                Action::CycleAudio,
+                Action::CycleSubtitle,
+            ],
+        ),
+        (
+            "表示・ウィンドウ",
+            &[
+                Action::Fullscreen,
+                Action::OriginalSize,
+                Action::FitWindow,
+                Action::ZoomIn,
+                Action::ZoomOut,
+                Action::AlwaysOnTop,
+            ],
+        ),
+        (
+            "ファイル・その他",
+            &[
+                Action::PrevFile,
+                Action::NextFile,
+                Action::OpenFile,
+                Action::Screenshot,
+                Action::ToggleMediaInfo,
+                Action::OpenSettings,
+                Action::Quit,
+            ],
+        ),
+    ];
+
+    pub fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Action::SeekBack
+                | Action::SeekForward
+                | Action::SeekBackFine
+                | Action::SeekForwardFine
+                | Action::LongSeekBack
+                | Action::LongSeekForward
+                | Action::VolumeUp
+                | Action::VolumeDown
+                | Action::FrameStep
+                | Action::FrameBackStep
+                | Action::ZoomIn
+                | Action::ZoomOut
+                | Action::SpeedUp
+                | Action::SpeedDown
+        )
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            Action::PlayPause => "再生 / 一時停止",
+            Action::SeekBack => "シーク (戻る)",
+            Action::SeekForward => "シーク (進む)",
+            Action::SeekBackFine => "精密シーク (戻る)",
+            Action::SeekForwardFine => "精密シーク (進む)",
+            Action::LongSeekBack => "ロングシーク (戻る)",
+            Action::LongSeekForward => "ロングシーク (進む)",
+            Action::VolumeUp => "音量を上げる",
+            Action::VolumeDown => "音量を下げる",
+            Action::Mute => "ミュート切替",
+            Action::Fullscreen => "フルスクリーン切替",
+            Action::OriginalSize => "オリジナルサイズ (1:1)",
+            Action::FitWindow => "ウィンドウにフィット / ズームリセット",
+            Action::AlwaysOnTop => "最前面表示の切替",
+            Action::NextFile => "次のファイル",
+            Action::PrevFile => "前のファイル",
+            Action::ToggleLoop => "ループ再生の切替",
+            Action::ToggleShuffle => "シャッフル切替",
+            Action::SpeedUp => "再生速度を上げる",
+            Action::SpeedDown => "再生速度を下げる",
+            Action::SpeedReset => "再生速度をリセット (1.0x)",
+            Action::FrameStep => "コマ送り",
+            Action::FrameBackStep => "コマ戻し",
+            Action::Screenshot => "スクリーンショット保存",
+            Action::CycleSubtitle => "字幕トラック切替",
+            Action::CycleAudio => "音声トラック切替",
+            Action::ZoomIn => "拡大 (ズームイン)",
+            Action::ZoomOut => "縮小 (ズームアウト)",
+            Action::OpenFile => "ファイルを開く",
+            Action::ToggleMediaInfo => "メディア情報を表示",
+            Action::OpenSettings => "設定を開く",
+            Action::Quit => "終了",
+        }
+    }
+
+    pub fn default_key(self) -> &'static str {
+        match self {
+            Action::PlayPause => "Space",
+            Action::SeekBack => "Left",
+            Action::SeekForward => "Right",
+            Action::SeekBackFine => "Shift+Left",
+            Action::SeekForwardFine => "Shift+Right",
+            Action::LongSeekBack => "Alt+Left",
+            Action::LongSeekForward => "Alt+Right",
+            Action::VolumeUp => "Up",
+            Action::VolumeDown => "Down",
+            Action::Mute => "M",
+            Action::Fullscreen => "F",
+            Action::OriginalSize => "1",
+            Action::FitWindow => "0",
+            Action::AlwaysOnTop => "T",
+            Action::NextFile => "PageDown",
+            Action::PrevFile => "PageUp",
+            Action::ToggleLoop => "",
+            Action::ToggleShuffle => "",
+            Action::SpeedUp => "]",
+            Action::SpeedDown => "[",
+            Action::SpeedReset => "Backspace",
+            Action::FrameStep => ".",
+            Action::FrameBackStep => ",",
+            Action::Screenshot => "",
+            Action::CycleSubtitle => "V",
+            Action::CycleAudio => "A",
+            Action::ZoomIn => "+",
+            Action::ZoomOut => "-",
+            Action::OpenFile => "Ctrl+O",
+            Action::ToggleMediaInfo => "I",
+            Action::OpenSettings => "Ctrl+,",
+            Action::Quit => "Q",
+        }
+    }
+
+    pub fn default_alt_key(self) -> &'static str {
+        match self {
+            Action::PlayPause => "K",
+            Action::LongSeekBack => "J",
+            Action::LongSeekForward => "L",
+            Action::SpeedUp => "D",
+            Action::SpeedDown => "S",
+            Action::SpeedReset => "R",
+            _ => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeftClickAction {
+    PlayPause,
+    None,
+}
+
+impl LeftClickAction {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            LeftClickAction::PlayPause => "再生 / 一時停止",
+            LeftClickAction::None => "なし",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            LeftClickAction::PlayPause => LeftClickAction::None,
+            LeftClickAction::None => LeftClickAction::PlayPause,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DoubleClickAction {
+    Fullscreen,
+    OriginalSize,
+    None,
+}
+
+impl DoubleClickAction {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            DoubleClickAction::Fullscreen => "フルスクリーン",
+            DoubleClickAction::OriginalSize => "オリジナルサイズ",
+            DoubleClickAction::None => "なし",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            DoubleClickAction::Fullscreen => DoubleClickAction::OriginalSize,
+            DoubleClickAction::OriginalSize => DoubleClickAction::None,
+            DoubleClickAction::None => DoubleClickAction::Fullscreen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MiddleClickAction {
+    Mute,
+    PlayPause,
+    Fullscreen,
+    OriginalSize,
+    None,
+}
+
+impl Default for MiddleClickAction {
+    fn default() -> Self {
+        Self::Mute
+    }
+}
+
+impl MiddleClickAction {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            MiddleClickAction::Mute => "ミュート切替",
+            MiddleClickAction::PlayPause => "再生 / 一時停止",
+            MiddleClickAction::Fullscreen => "フルスクリーン",
+            MiddleClickAction::OriginalSize => "オリジナルサイズ",
+            MiddleClickAction::None => "なし",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            MiddleClickAction::Mute => MiddleClickAction::PlayPause,
+            MiddleClickAction::PlayPause => MiddleClickAction::Fullscreen,
+            MiddleClickAction::Fullscreen => MiddleClickAction::OriginalSize,
+            MiddleClickAction::OriginalSize => MiddleClickAction::None,
+            MiddleClickAction::None => MiddleClickAction::Mute,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmptyBgStyle {
+    AnimatedGradient,
+    SolidDark,
+}
+
+impl Default for EmptyBgStyle {
+    fn default() -> Self {
+        Self::AnimatedGradient
+    }
+}
+
+impl EmptyBgStyle {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            EmptyBgStyle::AnimatedGradient => "アニメーション",
+            EmptyBgStyle::SolidDark => "単色ダーク",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WheelAction {
+    Volume,
+    Seek,
+    Zoom,
+}
+
+impl WheelAction {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            WheelAction::Volume => "音量調整",
+            WheelAction::Seek => "シーク",
+            WheelAction::Zoom => "ズーム",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            WheelAction::Volume => WheelAction::Seek,
+            WheelAction::Seek => WheelAction::Zoom,
+            WheelAction::Zoom => WheelAction::Volume,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageWheelAction {
+    Zoom,
+    PrevNext,
+}
+
+impl ImageWheelAction {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ImageWheelAction::Zoom => "ズーム",
+            ImageWheelAction::PrevNext => "前/次の画像",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            ImageWheelAction::Zoom => ImageWheelAction::PrevNext,
+            ImageWheelAction::PrevNext => ImageWheelAction::Zoom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlBarPosition {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl Default for ControlBarPosition {
+    fn default() -> Self {
+        Self::Bottom
+    }
+}
+
+impl ControlBarPosition {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ControlBarPosition::Bottom => "下",
+            ControlBarPosition::Top => "上",
+            ControlBarPosition::Left => "左",
+            ControlBarPosition::Right => "右",
+        }
+    }
+    pub fn is_vertical(self) -> bool {
+        matches!(self, ControlBarPosition::Left | ControlBarPosition::Right)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoopMode {
+    Off,
+    All,
+    One,
+}
+
+impl Default for LoopMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl LoopMode {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            LoopMode::Off => "オフ",
+            LoopMode::All => "全ループ",
+            LoopMode::One => "1曲ループ",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            LoopMode::Off => LoopMode::All,
+            LoopMode::All => LoopMode::One,
+            LoopMode::One => LoopMode::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistSortBy {
+    Name,
+    Modified,
+    Size,
+    Kind,
+}
+
+impl Default for PlaylistSortBy {
+    fn default() -> Self {
+        Self::Name
+    }
+}
+
+impl PlaylistSortBy {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            PlaylistSortBy::Name => "名前",
+            PlaylistSortBy::Modified => "更新日時",
+            PlaylistSortBy::Size => "サイズ",
+            PlaylistSortBy::Kind => "種類",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndAction {
+    Stop,
+    NextFile,
+    LoopAll,
+    #[serde(alias = "Loop")]
+    LoopOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartupSizeMode {
+    RememberLast,
+    FitVideo,
+}
+
+impl StartupSizeMode {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            StartupSizeMode::RememberLast => "前回サイズ",
+            StartupSizeMode::FitVideo => "映像に合わせる",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityProfile {
+    Lightweight,
+    Balanced,
+    HighSharp,
+}
+
+impl QualityProfile {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            QualityProfile::Lightweight => "軽量",
+            QualityProfile::Balanced => "標準",
+            QualityProfile::HighSharp => "高精細",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioVisStyle {
+    Bars,
+    Spectrum,
+    Waveform,
+    MirrorBars,
+    MirrorSpectrum,
+}
+
+impl Default for AudioVisStyle {
+    fn default() -> Self {
+        Self::Spectrum
+    }
+}
+
+impl AudioVisStyle {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            AudioVisStyle::Bars => "バー",
+            AudioVisStyle::Spectrum => "スペクトル",
+            AudioVisStyle::Waveform => "実波形",
+            AudioVisStyle::MirrorBars => "ミラー",
+            AudioVisStyle::MirrorSpectrum => "ミラーFFT",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            AudioVisStyle::Bars => AudioVisStyle::Spectrum,
+            AudioVisStyle::Spectrum => AudioVisStyle::Waveform,
+            AudioVisStyle::Waveform => AudioVisStyle::MirrorBars,
+            AudioVisStyle::MirrorBars => AudioVisStyle::MirrorSpectrum,
+            AudioVisStyle::MirrorSpectrum => AudioVisStyle::Bars,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColor {
+    Blue,
+    Cyan,
+    Green,
+    Purple,
+    Pink,
+    Orange,
+    Album,
+}
+
+impl Default for AccentColor {
+    fn default() -> Self {
+        Self::Album
+    }
+}
+
+impl AccentColor {
+    pub const ALL: &'static [AccentColor] = &[
+        AccentColor::Blue,
+        AccentColor::Cyan,
+        AccentColor::Green,
+        AccentColor::Purple,
+        AccentColor::Pink,
+        AccentColor::Orange,
+        AccentColor::Album,
+    ];
+
+    pub fn base_rgb(self) -> (f32, f32, f32) {
+        match self {
+            AccentColor::Blue | AccentColor::Album => (0.26, 0.62, 1.00),
+            AccentColor::Cyan => (0.18, 0.78, 0.90),
+            AccentColor::Green => (0.20, 0.78, 0.38),
+            AccentColor::Purple => (0.64, 0.44, 0.98),
+            AccentColor::Pink => (0.95, 0.34, 0.58),
+            AccentColor::Orange => (0.98, 0.58, 0.18),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlBarZone {
+    Left,
+    Center,
+    Right,
+}
+
+impl Default for ControlBarZone {
+    fn default() -> Self {
+        Self::Right
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ControlBarItem {
+    Prev,
+    SeekBack,
+    PlayPause,
+    SeekForward,
+    Next,
+    Time,
+    Shuffle,
+    Loop,
+    Speed,
+    Mute,
+    Volume,
+    Fullscreen,
+}
+
+impl ControlBarItem {
+    pub const ALL: &'static [ControlBarItem] = &[
+        ControlBarItem::Time,
+        ControlBarItem::Prev,
+        ControlBarItem::SeekBack,
+        ControlBarItem::PlayPause,
+        ControlBarItem::SeekForward,
+        ControlBarItem::Next,
+        ControlBarItem::Loop,
+        ControlBarItem::Shuffle,
+        ControlBarItem::Speed,
+        ControlBarItem::Mute,
+        ControlBarItem::Volume,
+        ControlBarItem::Fullscreen,
+    ];
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ControlBarItem::Prev => "前へ",
+            ControlBarItem::SeekBack => "戻るスキップ",
+            ControlBarItem::PlayPause => "再生 / 一時停止",
+            ControlBarItem::SeekForward => "進むスキップ",
+            ControlBarItem::Next => "次へ",
+            ControlBarItem::Time => "再生時間",
+            ControlBarItem::Loop => "ループ",
+            ControlBarItem::Shuffle => "シャッフル",
+            ControlBarItem::Speed => "再生速度",
+            ControlBarItem::Mute => "ミュート",
+            ControlBarItem::Volume => "音量スライダー",
+            ControlBarItem::Fullscreen => "フルスクリーン",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlBarSlot {
+    pub item: ControlBarItem,
+    pub visible: bool,
+    #[serde(default)]
+    pub zone: ControlBarZone,
+}
+
+impl ControlBarSlot {
+    pub fn default_video_list() -> Vec<Self> {
+        vec![
+            Self { item: ControlBarItem::Time, visible: true, zone: ControlBarZone::Left },
+            Self { item: ControlBarItem::Speed, visible: true, zone: ControlBarZone::Left },
+            Self { item: ControlBarItem::Loop, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Prev, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::SeekBack, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::PlayPause, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::SeekForward, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Next, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Shuffle, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Mute, visible: true, zone: ControlBarZone::Right },
+            Self { item: ControlBarItem::Volume, visible: true, zone: ControlBarZone::Right },
+            Self { item: ControlBarItem::Fullscreen, visible: true, zone: ControlBarZone::Right },
+        ]
+    }
+
+    pub fn default_audio_list() -> Vec<Self> {
+        vec![
+            Self { item: ControlBarItem::Time, visible: true, zone: ControlBarZone::Left },
+            Self { item: ControlBarItem::Loop, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Prev, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::SeekBack, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::PlayPause, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::SeekForward, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Next, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Shuffle, visible: true, zone: ControlBarZone::Center },
+            Self { item: ControlBarItem::Speed, visible: false, zone: ControlBarZone::Right },
+            Self { item: ControlBarItem::Mute, visible: true, zone: ControlBarZone::Right },
+            Self { item: ControlBarItem::Volume, visible: true, zone: ControlBarZone::Right },
+            Self { item: ControlBarItem::Fullscreen, visible: false, zone: ControlBarZone::Right },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiTheme {
+    LiquidGlass,
+    DarkSmoke,
+    Solid,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self::LiquidGlass
+    }
+}
+
+impl UiTheme {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            UiTheme::LiquidGlass => "Liquid Glass",
+            UiTheme::DarkSmoke => "ダークスモーク",
+            UiTheme::Solid => "透過オフ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassStyle {
+    UltraClear,
+    Clear,
+    Standard,
+    Subtle,
+}
+
+impl GlassStyle {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            GlassStyle::UltraClear => "透明",
+            GlassStyle::Clear => "クリア",
+            GlassStyle::Standard => "標準",
+            GlassStyle::Subtle => "濃いめ",
+        }
+    }
+    /// Direct2D translucent tint alpha over the glass surface (preserves >=4.5:1 contrast on white frames)
+    pub fn d2d_tint_alpha(self) -> f32 {
+        match self {
+            GlassStyle::UltraClear => 0.24,
+            GlassStyle::Clear => 0.48,
+            GlassStyle::Standard => 0.66,
+            GlassStyle::Subtle => 0.80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenshotFormat {
+    Png,
+    Jpg,
+    Webp,
+}
+
+impl ScreenshotFormat {
+    pub fn mpv_name(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "png",
+            ScreenshotFormat::Jpg => "jpg",
+            ScreenshotFormat::Webp => "webp",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "PNG",
+            ScreenshotFormat::Jpg => "JPG",
+            ScreenshotFormat::Webp => "WebP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseBindings {
+    pub left_click: LeftClickAction,
+    pub double_click: DoubleClickAction,
+    pub middle_click: MiddleClickAction,
+    pub wheel: WheelAction,
+    pub image_wheel: ImageWheelAction,
+}
+
+impl Default for MouseBindings {
+    fn default() -> Self {
+        Self {
+            left_click: LeftClickAction::PlayPause,
+            double_click: DoubleClickAction::Fullscreen,
+            middle_click: MiddleClickAction::Mute,
+            wheel: WheelAction::Zoom,
+            image_wheel: ImageWheelAction::Zoom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_w: i32,
+    pub window_h: i32,
+    pub window_maximized: bool,
+    pub audio_window_x: Option<i32>,
+    pub audio_window_y: Option<i32>,
+    pub audio_window_w: i32,
+    pub audio_window_h: i32,
+    pub audio_window_maximized: bool,
+    pub volume: f64,
+    pub volume_max: f64,
+    pub volume_step: f64,
+    pub muted: bool,
+    pub remember_volume: bool,
+    pub always_on_top: bool,
+    pub loop_file: bool,
+    pub loop_mode: LoopMode,
+    pub shuffle: bool,
+    pub seek_step_sec: f64,
+    pub seek_fine_sec: f64,
+    pub edge_seek_sec: f64,
+    pub speed_step: f64,
+    pub hr_seek: bool,
+    pub hwdec_enabled: bool,
+    pub audio_pitch_correction: bool,
+    pub sub_scale: f64,
+    pub sub_auto_load: bool,
+    pub prevent_sleep: bool,
+    pub edge_dblclick_seek: bool,
+    pub end_action: EndAction,
+    pub startup_size: StartupSizeMode,
+    pub quality_profile: QualityProfile,
+    pub overlay_hide_ms: u32,
+    pub control_bar_pos: ControlBarPosition,
+    pub control_bar_items: Vec<ControlBarSlot>,
+    #[serde(default = "ControlBarSlot::default_audio_list")]
+    pub audio_control_bar_items: Vec<ControlBarSlot>,
+    #[serde(default)]
+    pub control_bar_layout_v2: bool,
+    pub wavy_seekbar: bool,
+    pub show_title_pill: bool,
+    pub ui_theme: UiTheme,
+    pub glass_style: GlassStyle,
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    pub dynamic_transparency: bool,
+    pub empty_bg: EmptyBgStyle,
+    pub playlist_sort_by: PlaylistSortBy,
+    pub playlist_sort_asc: bool,
+    pub thumbnail_preview: bool,
+    pub audio_visualizer: bool,
+    pub audio_vis_style: AudioVisStyle,
+    pub osd_toast: bool,
+    pub screenshot_dir: String,
+    pub screenshot_format: ScreenshotFormat,
+    pub vsr_enabled: bool,
+    pub mouse: MouseBindings,
+    pub keys: BTreeMap<Action, String>,
+    pub keys_alt: BTreeMap<Action, String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut keys = BTreeMap::new();
+        let mut keys_alt = BTreeMap::new();
+        for &action in Action::ALL {
+            keys.insert(action, action.default_key().to_string());
+            keys_alt.insert(action, action.default_alt_key().to_string());
+        }
+        Self {
+            window_x: None,
+            window_y: None,
+            window_w: 1120,
+            window_h: 630,
+            window_maximized: false,
+            audio_window_x: None,
+            audio_window_y: None,
+            audio_window_w: 516,
+            audio_window_h: 188,
+            audio_window_maximized: false,
+            volume: 80.0,
+            volume_max: 100.0,
+            volume_step: 5.0,
+            muted: false,
+            remember_volume: true,
+            always_on_top: false,
+            loop_file: false,
+            loop_mode: LoopMode::All,
+            shuffle: false,
+            seek_step_sec: 5.0,
+            seek_fine_sec: 1.0,
+            edge_seek_sec: 10.0,
+            speed_step: 0.25,
+            hr_seek: true,
+            hwdec_enabled: true,
+            audio_pitch_correction: true,
+            sub_scale: 1.0,
+            sub_auto_load: true,
+            prevent_sleep: true,
+            edge_dblclick_seek: true,
+            end_action: EndAction::LoopAll,
+            startup_size: StartupSizeMode::RememberLast,
+            quality_profile: QualityProfile::HighSharp,
+            overlay_hide_ms: 500, // Fast, unobtrusive hide after cursor stops
+            control_bar_pos: ControlBarPosition::Bottom,
+            control_bar_items: ControlBarSlot::default_video_list(),
+            audio_control_bar_items: ControlBarSlot::default_audio_list(),
+            control_bar_layout_v2: true,
+            wavy_seekbar: false,
+            show_title_pill: true,
+            ui_theme: UiTheme::LiquidGlass,
+            glass_style: GlassStyle::Clear,
+            accent_color: AccentColor::Album,
+            dynamic_transparency: true,
+            empty_bg: EmptyBgStyle::AnimatedGradient,
+            playlist_sort_by: PlaylistSortBy::Name,
+            playlist_sort_asc: true,
+            thumbnail_preview: true,
+            audio_visualizer: true,
+            audio_vis_style: AudioVisStyle::Spectrum,
+            osd_toast: true,
+            screenshot_dir: String::new(),
+            screenshot_format: ScreenshotFormat::Png,
+            vsr_enabled: true,
+            mouse: MouseBindings::default(),
+            keys,
+            keys_alt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub vk: u32,
+}
+
+/// Resolves an ASCII punctuation char to the virtual key (and shift flag if any)
+/// on the active Windows keyboard layout (supports both JIS and US layouts).
+fn layout_vk_for_char(ch: char) -> Option<(u32, bool)> {
+    let raw = unsafe { VkKeyScanW(ch as u16) };
+    if raw == -1 {
+        return None;
+    }
+    let vk = (raw & 0xFF) as u32;
+    let shift = ((raw >> 8) & 1) != 0;
+    Some((vk, shift))
+}
+
+impl KeyChord {
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut main_token = None;
+
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        if trimmed == "+" {
+            if let Some((vk, need_shift)) = layout_vk_for_char('+') {
+                return Some(KeyChord {
+                    ctrl: false,
+                    shift: need_shift,
+                    alt: false,
+                    vk,
+                });
+            }
+            return Some(KeyChord {
+                ctrl: false,
+                shift: false,
+                alt: false,
+                vk: 0xBB,
+            });
+        }
+
+        let parts: Vec<&str> = if let Some(prefix) = trimmed.strip_suffix("++") {
+            let mut v: Vec<&str> = prefix.split('+').collect();
+            v.push("+");
+            v
+        } else {
+            trimmed.split('+').collect()
+        };
+
+        for part in parts {
+            let p = part.trim();
+            if p.eq_ignore_ascii_case("ctrl") || p.eq_ignore_ascii_case("control") {
+                ctrl = true;
+            } else if p.eq_ignore_ascii_case("shift") {
+                shift = true;
+            } else if p.eq_ignore_ascii_case("alt") {
+                alt = true;
+            } else {
+                main_token = Some(p);
+            }
+        }
+
+        let tok = main_token?;
+        let (vk, extra_shift) = token_to_vk_with_layout(tok)?;
+        Some(KeyChord {
+            ctrl,
+            shift: shift || extra_shift,
+            alt,
+            vk,
+        })
+    }
+
+    pub fn format(self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        let key_name = vk_to_token(self.vk);
+        if parts.is_empty() {
+            key_name
+        } else {
+            format!("{}+{}", parts.join("+"), key_name)
+        }
+    }
+}
+
+fn token_to_vk_with_layout(tok: &str) -> Option<(u32, bool)> {
+    let up = tok.to_ascii_uppercase();
+    if let Some(hex) = up.strip_prefix("VK_") {
+        if let Ok(v) = u32::from_str_radix(hex, 16) {
+            return Some((v, false));
+        }
+    }
+    if up.len() == 1 {
+        let ch = up.as_bytes()[0];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Some((ch as u32, false));
+        }
+        // Single OEM punctuation: resolve against current keyboard layout (JIS / US)
+        let raw_ch = tok.chars().next()?;
+        if let Some((vk, need_shift)) = layout_vk_for_char(raw_ch) {
+            return Some((vk, need_shift));
+        }
+    }
+    let vk = match up.as_str() {
+        "SPACE" => 0x20,
+        "ENTER" | "RETURN" => 0x0D,
+        "ESC" | "ESCAPE" => 0x1B,
+        "TAB" => 0x09,
+        "BACKSPACE" | "BS" => 0x08,
+        "DELETE" | "DEL" => 0x2E,
+        "INSERT" | "INS" => 0x2D,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "F1" => 0x70,
+        "F2" => 0x71,
+        "F3" => 0x72,
+        "F4" => 0x73,
+        "F5" => 0x74,
+        "F6" => 0x75,
+        "F7" => 0x76,
+        "F8" => 0x77,
+        "F9" => 0x78,
+        "F10" => 0x79,
+        "F11" => 0x7A,
+        "F12" => 0x7B,
+        "NUM0" => 0x60,
+        "NUM1" => 0x61,
+        "NUM2" => 0x62,
+        "NUM3" => 0x63,
+        "NUM4" => 0x64,
+        "NUM5" => 0x65,
+        "NUM6" => 0x66,
+        "NUM7" => 0x67,
+        "NUM8" => 0x68,
+        "NUM9" => 0x69,
+        "NUM+" | "ADD" => 0x6B,
+        "NUM-" | "SUBTRACT" => 0x6D,
+        "NUM*" | "MULTIPLY" => 0x6A,
+        "NUM/" | "DIVIDE" => 0x6F,
+        "[" => 0xDB,
+        "]" => 0xDD,
+        ";" => 0xBA,
+        "'" => 0xDE,
+        "," => 0xBC,
+        "." => 0xBE,
+        "/" => 0xBF,
+        "\\" => 0xDC,
+        "-" => 0xBD,
+        "+" | "=" => 0xBB,
+        "`" => 0xC0,
+        _ => return None,
+    };
+    Some((vk, false))
+}
+
+pub fn vk_to_token(vk: u32) -> String {
+    if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
+        return (vk as u8 as char).to_string();
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return format!("Num{}", vk - 0x60);
+    }
+    match vk {
+        0x20 => "Space".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x09 => "Tab".into(),
+        0x08 => "Backspace".into(),
+        0x2E => "Delete".into(),
+        0x2D => "Insert".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6A => "Num*".into(),
+        0x6F => "Num/".into(),
+        0xBC => ",".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xBD => "-".into(),
+        _ => {
+            // Check current layout unshifted character for OEM keys (works cleanly on JIS & US)
+            for candidate in ['[', ']', ';', ':', '@', '^', '\\', '+', '=', '\'', '`'] {
+                if let Some((cvk, false)) = layout_vk_for_char(candidate) {
+                    if cvk == vk {
+                        return candidate.to_string();
+                    }
+                }
+            }
+            format!("VK_{:02X}", vk)
+        }
+    }
+}
+
+pub fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C | 0xE5
+    )
+}
+
+impl AppConfig {
+    pub fn ensure_all_keys(&mut self) {
+        for &action in Action::ALL {
+            self.keys
+                .entry(action)
+                .or_insert_with(|| action.default_key().to_string());
+            self.keys_alt.entry(action).or_default();
+        }
+        self.volume_max = self.volume_max.clamp(100.0, 200.0);
+        self.volume = self.volume.clamp(0.0, self.volume_max);
+        self.volume_step = self.volume_step.clamp(1.0, 25.0);
+        self.seek_step_sec = self.seek_step_sec.clamp(1.0, 60.0);
+        self.seek_fine_sec = self.seek_fine_sec.clamp(0.25, 15.0);
+        self.edge_seek_sec = self.edge_seek_sec.clamp(1.0, 120.0);
+        self.speed_step = self.speed_step.clamp(0.05, 0.50);
+        self.sub_scale = self.sub_scale.clamp(0.50, 2.00);
+        if self.audio_window_w < 420 {
+            self.audio_window_w = 516;
+        }
+        if self.audio_window_h < 160 {
+            self.audio_window_h = 188;
+        }
+        // Migrate v1 flat control_bar_items once into centered 3-zone v2 layout (preserving explicit hidden items)
+        if !self.control_bar_layout_v2 {
+            let mut hidden_items = std::collections::HashSet::new();
+            for s in &self.control_bar_items {
+                if !s.visible {
+                    hidden_items.insert(s.item);
+                }
+            }
+            let mut v = ControlBarSlot::default_video_list();
+            for s in &mut v {
+                if hidden_items.contains(&s.item) {
+                    s.visible = false;
+                }
+            }
+            self.control_bar_items = v;
+            self.audio_control_bar_items = ControlBarSlot::default_audio_list();
+            self.control_bar_layout_v2 = true;
+        }
+        fn sanitize_bar(list: &mut Vec<ControlBarSlot>, defaults: Vec<ControlBarSlot>) {
+            let mut sanitized: Vec<ControlBarSlot> = Vec::with_capacity(ControlBarItem::ALL.len());
+            for slot in list.drain(..) {
+                if !sanitized.iter().any(|s| s.item == slot.item) {
+                    sanitized.push(slot);
+                }
+            }
+            for def in defaults {
+                if !sanitized.iter().any(|s| s.item == def.item) {
+                    sanitized.push(def);
+                }
+            }
+            *list = sanitized;
+        }
+        sanitize_bar(&mut self.control_bar_items, ControlBarSlot::default_video_list());
+        sanitize_bar(&mut self.audio_control_bar_items, ControlBarSlot::default_audio_list());
+        // Keep loop_mode, end_action, and legacy loop_file strictly synchronized
+        if self.loop_mode == LoopMode::One {
+            self.end_action = EndAction::LoopOne;
+            self.loop_file = true;
+        } else if self.end_action == EndAction::LoopOne || self.loop_file {
+            self.loop_mode = LoopMode::One;
+            self.end_action = EndAction::LoopOne;
+            self.loop_file = true;
+        } else if self.loop_mode == LoopMode::All {
+            self.end_action = EndAction::LoopAll;
+            self.loop_file = false;
+        } else if self.end_action == EndAction::LoopAll && self.loop_mode != LoopMode::Off {
+            self.loop_mode = LoopMode::All;
+            self.loop_file = false;
+        } else {
+            self.loop_mode = LoopMode::Off;
+            if self.end_action == EndAction::LoopAll {
+                self.end_action = EndAction::Stop;
+            }
+            self.loop_file = false;
+        }
+        if self.window_w < 360 {
+            self.window_w = 1120;
+        }
+        if self.window_h < 220 {
+            self.window_h = 630;
+        }
+    }
+
+    pub fn key_for(&self, action: Action, slot: u8) -> &str {
+        if slot == 0 {
+            self.keys.get(&action).map(|s| s.as_str()).unwrap_or("")
+        } else {
+            self.keys_alt.get(&action).map(|s| s.as_str()).unwrap_or("")
+        }
+    }
+
+    pub fn set_key_for(&mut self, action: Action, slot: u8, val: String) {
+        if slot == 0 {
+            self.keys.insert(action, val);
+        } else {
+            self.keys_alt.insert(action, val);
+        }
+    }
+
+    pub fn match_key(&self, ctrl: bool, shift: bool, alt: bool, vk: u32) -> Option<Action> {
+        for map in [&self.keys, &self.keys_alt] {
+            for (&action, spec) in map {
+                if let Some(chord) = KeyChord::parse(spec) {
+                    if chord.ctrl == ctrl
+                        && chord.shift == shift
+                        && chord.alt == alt
+                        && chord.vk == vk
+                    {
+                        return Some(action);
+                    }
+                }
+            }
+        }
+        // Numpad +/- fallback to ZoomIn / ZoomOut if not explicitly bound
+        if !ctrl && !shift && !alt {
+            if vk == 0x6B {
+                return Some(Action::ZoomIn);
+            }
+            if vk == 0x6D {
+                return Some(Action::ZoomOut);
+            }
+        }
+        if alt && !ctrl && !shift && vk == 0x0D {
+            return Some(Action::Fullscreen);
+        }
+        if !ctrl && !shift && !alt && vk == 0x7A {
+            return Some(Action::Fullscreen);
+        }
+        None
+    }
+
+    pub fn reset_keybinds(&mut self) {
+        self.keys.clear();
+        self.keys_alt.clear();
+        for &action in Action::ALL {
+            self.keys.insert(action, action.default_key().to_string());
+            self.keys_alt.insert(action, action.default_alt_key().to_string());
+        }
+        self.mouse = MouseBindings::default();
+    }
+
+    pub fn reset_all(&mut self) {
+        let win = (
+            self.window_x,
+            self.window_y,
+            self.window_w,
+            self.window_h,
+            self.window_maximized,
+            self.audio_window_x,
+            self.audio_window_y,
+            self.audio_window_w,
+            self.audio_window_h,
+            self.audio_window_maximized,
+        );
+        *self = AppConfig::default();
+        self.window_x = win.0;
+        self.window_y = win.1;
+        self.window_w = win.2;
+        self.window_h = win.3;
+        self.window_maximized = win.4;
+        self.audio_window_x = win.5;
+        self.audio_window_y = win.6;
+        self.audio_window_w = win.7;
+        self.audio_window_h = win.8;
+        self.audio_window_maximized = win.9;
+        self.ensure_all_keys();
+    }
+
+    pub fn resolved_screenshot_dir(&self) -> PathBuf {
+        if !self.screenshot_dir.trim().is_empty() {
+            return PathBuf::from(self.screenshot_dir.trim());
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join("Pictures")
+                .join("SimplePlayer");
+        }
+        exe_dir().join("Screenshots")
+    }
+
+    pub fn load() -> (Self, PathBuf, bool) {
+        let (path, portable) = config_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            let clean = text.trim_start_matches('\u{FEFF}');
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(clean) {
+                cfg.ensure_all_keys();
+                return (cfg, path, portable);
+            }
+        }
+        let mut cfg = AppConfig::default();
+        cfg.ensure_all_keys();
+        (cfg, path, portable)
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+pub fn exe_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("simpleplayer.exe"))
+}
+
+pub fn exe_dir() -> PathBuf {
+    exe_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn config_path() -> (PathBuf, bool) {
+    let dir = exe_dir();
+    if dir.join("portable").exists() {
+        return (dir.join("config.json"), true);
+    }
+
+    let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+    let in_install_dir = dir_lower.contains("\\program files\\")
+        || dir_lower.contains("\\program files (x86)\\")
+        || dir_lower.contains("\\appdata\\local\\programs\\");
+
+    if !in_install_dir && is_dir_writable(&dir) {
+        return (dir.join("config.json"), true);
+    }
+
+    let appdata = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dir.clone());
+    (appdata.join("SimplePlayer").join("config.json"), false)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sp_probe_{}", std::process::id()));
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        let existing = dir.join("config.json");
+        existing.exists()
+            && fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(&existing)
+                .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keychord_roundtrip() {
+        for &action in Action::ALL {
+            for def in [action.default_key(), action.default_alt_key()] {
+                if def.is_empty() {
+                    continue;
+                }
+                let parsed = KeyChord::parse(def).expect("default key must parse");
+                let formatted = parsed.format();
+                let reparsed = KeyChord::parse(&formatted).expect("formatted key must parse");
+                assert_eq!(parsed, reparsed, "action {:?} ({})", action, def);
+            }
+        }
+        // Verify VK_XX roundtrip
+        let custom = KeyChord {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            vk: 0xE2, // VK_OEM_102
+        };
+        let s = custom.format();
+        assert_eq!(KeyChord::parse(&s), Some(custom));
+    }
+
+    #[test]
+    fn config_key_matching() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.match_key(false, false, false, 0x20), Some(Action::PlayPause));
+        assert_eq!(cfg.match_key(true, false, false, 0xBC), Some(Action::OpenSettings));
+        assert_eq!(cfg.match_key(false, true, false, 0x27), Some(Action::SeekForwardFine));
+        assert_eq!(cfg.match_key(false, false, true, 0x0D), Some(Action::Fullscreen));
+    }
+
+    #[test]
+    fn action_groups_cover_all_exactly_once() {
+        let mut seen = BTreeMap::new();
+        for &(_cat, actions) in Action::GROUPS {
+            for &a in actions {
+                *seen.entry(a).or_insert(0usize) += 1;
+            }
+        }
+        for &a in Action::ALL {
+            assert_eq!(seen.get(&a).copied(), Some(1), "Action {:?} must appear exactly once in GROUPS", a);
+        }
+        assert_eq!(seen.len(), Action::ALL.len());
+    }
+
+    #[test]
+    fn config_serde_backwards_compat_and_defaults() {
+        let legacy = r#"{"volume":65.0,"ui_theme":"LiquidGlass"}"#;
+        let mut cfg: AppConfig = serde_json::from_str(legacy).expect("legacy json must parse");
+        cfg.ensure_all_keys();
+        assert_eq!(cfg.volume, 65.0);
+        assert_eq!(cfg.empty_bg, EmptyBgStyle::AnimatedGradient);
+        assert_eq!(cfg.mouse.middle_click, MiddleClickAction::Mute);
+        assert_eq!(cfg.speed_step, 0.25);
+        assert!(cfg.hwdec_enabled);
+        assert!(cfg.audio_pitch_correction);
+        assert!(cfg.hr_seek);
+        assert_eq!(cfg.sub_scale, 1.0);
+        assert!(cfg.sub_auto_load);
+        assert!(cfg.show_title_pill);
+        assert!(cfg.remember_volume);
+        assert!(cfg.prevent_sleep);
+
+        let with_bom = "\u{FEFF}{\"empty_bg\":\"SolidDark\",\"volume\":42.0}";
+        let parsed_bom: AppConfig =
+            serde_json::from_str(with_bom.trim_start_matches('\u{FEFF}')).expect("BOM-stripped json");
+        assert_eq!(parsed_bom.empty_bg, EmptyBgStyle::SolidDark);
+        assert_eq!(parsed_bom.volume, 42.0);
+
+        let legacy_loop = r#"{"end_action":"Loop"}"#;
+        let mut loop_cfg: AppConfig = serde_json::from_str(legacy_loop).expect("legacy Loop alias");
+        loop_cfg.ensure_all_keys();
+        assert_eq!(loop_cfg.end_action, EndAction::LoopOne);
+        assert_eq!(loop_cfg.loop_mode, LoopMode::One);
+        assert!(loop_cfg.loop_file);
+
+        assert_eq!(LoopMode::Off.next(), LoopMode::All);
+        assert_eq!(LoopMode::All.next(), LoopMode::One);
+        assert_eq!(LoopMode::One.next(), LoopMode::Off);
+        assert_eq!(loop_cfg.control_bar_pos, ControlBarPosition::Bottom);
+        assert!(loop_cfg.edge_dblclick_seek);
+        assert_eq!(loop_cfg.playlist_sort_by, PlaylistSortBy::Name);
+        assert!(loop_cfg.playlist_sort_asc);
+        assert_eq!(loop_cfg.edge_seek_sec, 10.0);
+        assert_eq!(loop_cfg.audio_vis_style, AudioVisStyle::Spectrum);
+        assert_eq!(loop_cfg.glass_style, GlassStyle::Clear);
+        assert_eq!(loop_cfg.accent_color, AccentColor::Album);
+        assert_eq!(loop_cfg.quality_profile, QualityProfile::HighSharp);
+        assert_eq!(loop_cfg.overlay_hide_ms, 500);
+        assert_eq!(loop_cfg.volume_max, 100.0);
+        assert_eq!(loop_cfg.mouse.wheel, WheelAction::Zoom);
+        assert!(loop_cfg.dynamic_transparency);
+        assert!(!loop_cfg.wavy_seekbar);
+        assert_eq!(loop_cfg.control_bar_items.len(), ControlBarItem::ALL.len());
+        assert_eq!(loop_cfg.key_for(Action::PlayPause, 1), "K");
+        assert_eq!(loop_cfg.key_for(Action::LongSeekBack, 1), "J");
+        assert_eq!(loop_cfg.key_for(Action::LongSeekForward, 1), "L");
+        assert_eq!(loop_cfg.key_for(Action::SpeedDown, 1), "S");
+        assert_eq!(loop_cfg.key_for(Action::SpeedUp, 1), "D");
+        assert_eq!(loop_cfg.key_for(Action::SpeedReset, 1), "R");
+    }
+
+    #[test]
+    fn dual_keybinds_and_control_bar_sanitization() {
+        let mut cfg = AppConfig::default();
+        cfg.set_key_for(Action::PlayPause, 1, "K".to_string());
+        assert_eq!(cfg.key_for(Action::PlayPause, 0), "Space");
+        assert_eq!(cfg.key_for(Action::PlayPause, 1), "K");
+        assert_eq!(cfg.match_key(false, false, false, 0x20), Some(Action::PlayPause));
+        assert_eq!(cfg.match_key(false, false, false, b'K' as u32), Some(Action::PlayPause));
+        assert_eq!(cfg.match_key(false, false, true, 0x27), Some(Action::LongSeekForward));
+
+        // Dedupe & append missing slots
+        cfg.control_bar_items = vec![
+            ControlBarSlot { item: ControlBarItem::Fullscreen, visible: false, zone: ControlBarZone::Left },
+            ControlBarSlot { item: ControlBarItem::Fullscreen, visible: true, zone: ControlBarZone::Right },
+        ];
+        cfg.ensure_all_keys();
+        assert_eq!(cfg.control_bar_items.len(), ControlBarItem::ALL.len());
+        assert_eq!(cfg.control_bar_items[0].item, ControlBarItem::Fullscreen);
+        assert!(!cfg.control_bar_items[0].visible);
+        assert_eq!(cfg.control_bar_items[0].zone, ControlBarZone::Left);
+        assert_eq!(cfg.audio_control_bar_items.len(), ControlBarItem::ALL.len());
+    }
+}

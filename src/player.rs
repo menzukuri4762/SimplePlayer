@@ -1,0 +1,1976 @@
+use crate::config::{AppConfig, QualityProfile, ScreenshotFormat};
+use crate::mpv_ffi::*;
+use crate::playlist::{classify_path, is_animated_image_ext, MediaKind};
+use std::ffi::{c_int, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const WM_APP_MPV_WAKEUP: u32 = 0x8000 + 101;
+pub const WM_APP_MPV_RENDER: u32 = 0x8000 + 106;
+
+const OBS_TIME_POS: u64 = 1;
+const OBS_DURATION: u64 = 2;
+const OBS_PAUSE: u64 = 3;
+const OBS_VOLUME: u64 = 4;
+const OBS_MUTE: u64 = 5;
+const OBS_SPEED: u64 = 6;
+const OBS_EOF_REACHED: u64 = 7;
+const OBS_HWDEC_CURRENT: u64 = 8;
+const OBS_VIDEO_W: u64 = 9;
+const OBS_VIDEO_H: u64 = 10;
+const OBS_MEDIA_TITLE: u64 = 11;
+const OBS_ROTATE: u64 = 12;
+const OBS_GAMMA: u64 = 13;
+const OBS_PRIMARIES: u64 = 14;
+const OBS_PIXELFORMAT: u64 = 15;
+const OBS_HW_PIXELFORMAT: u64 = 16;
+
+#[derive(Debug, Clone)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub lang: String,
+    pub selected: bool,
+    pub albumart: bool,
+}
+
+impl TrackInfo {
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.title.is_empty() {
+            parts.push(self.title.clone());
+        }
+        if !self.lang.is_empty() {
+            parts.push(format!("[{}]", self.lang));
+        }
+        if parts.is_empty() {
+            format!("トラック {}", self.id)
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackState {
+    pub loaded: bool,
+    pub file_path: String,
+    pub media_kind: MediaKind,
+    pub is_still_image: bool,
+    pub is_animated_image: bool,
+    pub time_pos: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub eof_reached: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub loop_file: bool, // User's preferred loop setting (not polluted by GIFs)
+    pub video_w: i32,
+    pub video_h: i32,
+    pub rotate: i32,
+    pub video_gamma: String,
+    pub video_primaries: String,
+    pub video_pixfmt: String,
+    pub video_hw_pixfmt: String,
+    pub hwdec_current: String,
+    pub media_title: String,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub tracks: Vec<TrackInfo>,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            file_path: String::new(),
+            media_kind: MediaKind::Video,
+            is_still_image: false,
+            is_animated_image: false,
+            time_pos: 0.0,
+            duration: 0.0,
+            paused: false,
+            eof_reached: false,
+            volume: 80.0,
+            muted: false,
+            speed: 1.0,
+            loop_file: false,
+            video_w: 0,
+            video_h: 0,
+            rotate: 0,
+            video_gamma: String::new(),
+            video_primaries: String::new(),
+            video_pixfmt: String::new(),
+            video_hw_pixfmt: String::new(),
+            hwdec_current: String::new(),
+            media_title: String::new(),
+            zoom: 0.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+impl PlaybackState {
+    pub fn zoom_percent(&self) -> i32 {
+        (2.0_f64.powf(self.zoom) * 100.0).round() as i32
+    }
+
+    /// Returns effective (width, height) after applying stream rotation metadata (90/270 deg).
+    pub fn effective_video_size(&self) -> (i32, i32) {
+        let r = ((self.rotate % 360) + 360) % 360;
+        if r == 90 || r == 270 {
+            (self.video_h, self.video_w)
+        } else {
+            (self.video_w, self.video_h)
+        }
+    }
+
+    pub fn is_hdr_or_high_bitdepth(&self) -> bool {
+        fn is_high_bit_fmt(fmt: &str) -> bool {
+            if fmt.is_empty() || fmt == "d3d11" || fmt == "nv12" || fmt == "nv21" {
+                return false;
+            }
+            fmt.contains("p010")
+                || fmt.contains("p016")
+                || fmt.contains("p210")
+                || fmt.contains("p410")
+                || fmt.contains("p10")
+                || fmt.contains("p12")
+                || fmt.contains("p14")
+                || fmt.contains("p16")
+                || fmt.contains("y210")
+                || fmt.contains("y410")
+                || fmt.contains("y216")
+                || fmt.contains("y416")
+                || fmt.contains("rgb10")
+                || fmt.contains("rgb48")
+                || fmt.contains("rgba64")
+                || fmt.contains("gray10")
+                || fmt.contains("gray12")
+                || fmt.contains("gray16")
+        }
+        let hdr_gamma = matches!(
+            self.video_gamma.as_str(),
+            "pq" | "hlg" | "v-log" | "s-log1" | "s-log2"
+        );
+        let wide_gamut = self.video_primaries == "bt.2020";
+        let high_bit = is_high_bit_fmt(&self.video_pixfmt) || is_high_bit_fmt(&self.video_hw_pixfmt);
+        hdr_gamma || wide_gamut || high_bit
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlayerNotification {
+    FileLoaded,
+    VideoReconfig,
+    TimeChanged,
+    StateChanged,
+    PauseChanged,
+    EndOfFile,
+    Error(String),
+}
+
+extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
+    let raw_hwnd = ctx as isize;
+    if raw_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw_hwnd as *mut c_void),
+                WM_APP_MPV_WAKEUP,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn has_nvidia_dxgi_adapter() -> bool {
+    unsafe {
+        let Ok(factory): Result<IDXGIFactory1, _> = CreateDXGIFactory1() else {
+            return true; // Assume capable if DXGI query unavailable
+        };
+        // mpv's default d3d11 backend creates its device on DXGI adapter 0 (the OS/user-selected GPU for this process).
+        // Checking adapter 0 avoids false positives on Optimus laptops running on an Intel iGPU.
+        if let Ok(adapter) = factory.EnumAdapters1(0) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                return desc.VendorId == 0x10DE;
+            }
+        }
+    }
+    false
+}
+
+struct RenderNotifyCtx {
+    notify_hwnd: isize,
+    pending: AtomicBool,
+}
+
+extern "C" fn render_update_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let st = unsafe { &*(ctx as *const RenderNotifyCtx) };
+    if st.notify_hwnd != 0 && !st.pending.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(st.notify_hwnd as *mut c_void),
+                WM_APP_MPV_RENDER,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub struct Player {
+    api: Arc<MpvApi>,
+    handle: *mut MpvHandle,
+    render_ctx: *mut MpvRenderContext,
+    render_notify: Option<Box<RenderNotifyCtx>>,
+    pub state: PlaybackState,
+    vsr_enabled: bool,
+    has_nvidia_gpu: bool,
+    vsr_failed_for_file: bool,
+    vsr_consecutive_failures: u32,
+    vsr_active: bool,
+    vsr_pending_sync_at: Option<Instant>,
+    viewport_w: i32,
+    viewport_h: i32,
+}
+
+impl Player {
+    fn create_instance(
+        api: &Arc<MpvApi>,
+        video_hwnd: HWND,
+        notify_hwnd: HWND,
+        cfg: &AppConfig,
+        d3d: Option<&ID3D11Device>,
+    ) -> Result<(*mut MpvHandle, *mut MpvRenderContext, Option<Box<RenderNotifyCtx>>), String> {
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return Err("mpv_create failed".into());
+        }
+
+        unsafe {
+            api.set_opt_str(handle, "config", "no");
+            api.set_opt_str(handle, "load-scripts", "no");
+            api.set_opt_str(handle, "ytdl", "no");
+            if d3d.is_some() {
+                api.set_opt_str(handle, "vo", "libmpv");
+                api.set_opt_str(handle, "video-timing-offset", "0");
+            } else {
+                api.set_opt_i64(handle, "wid", video_hwnd.0 as isize as i64);
+                api.set_opt_str(handle, "vo", "gpu-next,gpu");
+                api.set_opt_str(handle, "gpu-api", "d3d11");
+                api.set_opt_str(handle, "gpu-context", "d3d11");
+            }
+            api.set_opt_str(handle, "hwdec", if cfg.hwdec_enabled { "d3d11va,auto-safe" } else { "no" });
+            api.set_opt_str(handle, "hwdec-codecs", "all");
+
+            apply_quality_profile_opts(api, handle, cfg.quality_profile);
+            api.set_opt_str(handle, "dither-depth", "auto");
+            let scache_dir = std::env::temp_dir().join("SimplePlayer_scache");
+            let _ = std::fs::create_dir_all(&scache_dir);
+            api.set_opt_str(handle, "gpu-shader-cache", "yes");
+            api.set_opt_str(handle, "gpu-shader-cache-dir", &scache_dir.to_string_lossy());
+            api.set_opt_str(handle, "demuxer-readahead-secs", "2");
+            api.set_opt_str(handle, "cache-pause", "no");
+            api.set_opt_str(handle, "keepaspect", "yes");
+            api.set_opt_str(handle, "background-color", "#0C0E14");
+
+            api.set_opt_str(handle, "keep-open", "yes");
+            api.set_opt_str(handle, "idle", "yes");
+            api.set_opt_str(handle, "image-display-duration", "inf");
+            api.set_opt_str(handle, "osc", "no");
+            api.set_opt_str(handle, "osd-level", "0");
+            api.set_opt_str(handle, "input-default-bindings", "no");
+            api.set_opt_str(handle, "input-vo-keyboard", "no");
+            api.set_opt_str(handle, "input-cursor", "no");
+            api.set_opt_str(handle, "cursor-autohide", "no");
+            api.set_opt_str(handle, "sub-auto", if cfg.sub_auto_load { "fuzzy" } else { "no" });
+            api.set_opt_str(handle, "sub-font", "Yu Gothic UI");
+            api.set_opt_str(handle, "sub-scale", &format!("{:.2}", cfg.sub_scale));
+            api.set_opt_str(handle, "audio-file-auto", "no");
+            api.set_opt_str(handle, "audio-pitch-correction", if cfg.audio_pitch_correction { "yes" } else { "no" });
+            api.set_opt_str(handle, "video-sync", "audio");
+            api.set_opt_str(handle, "hr-seek", if cfg.hr_seek { "yes" } else { "no" });
+            let init_vol = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
+            let init_mute = if cfg.remember_volume { cfg.muted } else { false };
+            api.set_opt_str(handle, "volume-max", &format!("{}", cfg.volume_max as i32));
+            api.set_opt_str(handle, "volume", &format!("{:.1}", init_vol));
+            api.set_opt_str(handle, "mute", if init_mute { "yes" } else { "no" });
+            api.set_opt_str(handle, "loop-file", if cfg.loop_file { "inf" } else { "no" });
+
+            let ss_dir = cfg.resolved_screenshot_dir();
+            let _ = std::fs::create_dir_all(&ss_dir);
+            api.set_opt_str(handle, "screenshot-format", cfg.screenshot_format.mpv_name());
+            api.set_opt_str(handle, "screenshot-directory", &ss_dir.to_string_lossy());
+            api.set_opt_str(handle, "screenshot-template", "SimplePlayer_%F_%P");
+
+            let rc = (api.initialize)(handle);
+            if rc < 0 {
+                (api.terminate_destroy)(handle);
+                return Err(format!("mpv_initialize failed (code {})", rc));
+            }
+
+            if let Ok(lvl) = CString::new("warn") {
+                (api.request_log_messages)(handle, lvl.as_ptr());
+            }
+
+            api.observe(handle, OBS_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE);
+            api.observe(handle, OBS_DURATION, "duration", MPV_FORMAT_DOUBLE);
+            api.observe(handle, OBS_PAUSE, "pause", MPV_FORMAT_FLAG);
+            api.observe(handle, OBS_VOLUME, "volume", MPV_FORMAT_DOUBLE);
+            api.observe(handle, OBS_MUTE, "mute", MPV_FORMAT_FLAG);
+            api.observe(handle, OBS_SPEED, "speed", MPV_FORMAT_DOUBLE);
+            api.observe(handle, OBS_EOF_REACHED, "eof-reached", MPV_FORMAT_FLAG);
+            api.observe(handle, OBS_HWDEC_CURRENT, "hwdec-current", MPV_FORMAT_STRING);
+            api.observe(handle, OBS_VIDEO_W, "video-params/dw", MPV_FORMAT_INT64);
+            api.observe(handle, OBS_VIDEO_H, "video-params/dh", MPV_FORMAT_INT64);
+            api.observe(handle, OBS_MEDIA_TITLE, "media-title", MPV_FORMAT_STRING);
+            api.observe(handle, OBS_ROTATE, "video-params/rotate", MPV_FORMAT_INT64);
+            api.observe(handle, OBS_GAMMA, "video-params/gamma", MPV_FORMAT_STRING);
+            api.observe(handle, OBS_PRIMARIES, "video-params/primaries", MPV_FORMAT_STRING);
+            api.observe(handle, OBS_PIXELFORMAT, "video-params/pixelformat", MPV_FORMAT_STRING);
+            api.observe(handle, OBS_HW_PIXELFORMAT, "video-params/hw-pixelformat", MPV_FORMAT_STRING);
+
+            (api.set_wakeup_callback)(
+                handle,
+                wakeup_trampoline,
+                notify_hwnd.0 as isize as *mut c_void,
+            );
+        }
+
+        if let Some(dev) = d3d {
+            match Self::create_d3d11_render_ctx(api, handle, dev, notify_hwnd) {
+                Ok((rctx, notify)) => return Ok((handle, rctx, Some(notify))),
+                Err(_err) => {
+                    unsafe {
+                        (api.set_wakeup_callback)(handle, wakeup_trampoline, std::ptr::null_mut());
+                        (api.terminate_destroy)(handle);
+                    }
+                    return Err(_err);
+                }
+            }
+        }
+        Ok((handle, std::ptr::null_mut(), None))
+    }
+
+    fn create_d3d11_render_ctx(
+        api: &MpvApi,
+        handle: *mut MpvHandle,
+        dev: &ID3D11Device,
+        notify_hwnd: HWND,
+    ) -> Result<(*mut MpvRenderContext, Box<RenderNotifyCtx>), String> {
+        let mut init_params = MpvD3d11InitParams {
+            device: dev.as_raw(),
+        };
+        let api_type = b"d3d11\0";
+        let renderer = b"gpu-next\0";
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_API_TYPE,
+                data: api_type.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
+                data: &mut init_params as *mut _ as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_RENDERER,
+                data: renderer.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let mut rctx: *mut MpvRenderContext = std::ptr::null_mut();
+        let rc = unsafe { (api.render_context_create)(&mut rctx, handle, params.as_mut_ptr()) };
+        if rc < 0 || rctx.is_null() {
+            return Err(format!("mpv_render_context_create(d3d11) failed (code {})", rc));
+        }
+        let mut notify = Box::new(RenderNotifyCtx {
+            notify_hwnd: notify_hwnd.0 as isize,
+            pending: AtomicBool::new(false),
+        });
+        unsafe {
+            let notify_ptr = notify.as_mut() as *mut RenderNotifyCtx as *mut c_void;
+            (api.render_context_set_update_callback)(
+                rctx,
+                Some(render_update_trampoline),
+                notify_ptr,
+            );
+        }
+        Ok((rctx, notify))
+    }
+
+    pub fn new(
+        api: Arc<MpvApi>,
+        video_hwnd: HWND,
+        notify_hwnd: HWND,
+        cfg: &AppConfig,
+        d3d: Option<&ID3D11Device>,
+    ) -> Result<Self, String> {
+        let has_nvidia_gpu = has_nvidia_dxgi_adapter();
+
+        let (handle, render_ctx, render_notify) = if let Some(dev) = d3d {
+            match Self::create_instance(&api, video_hwnd, notify_hwnd, cfg, Some(dev)) {
+                Ok(v) => v,
+                Err(_) => Self::create_instance(&api, video_hwnd, notify_hwnd, cfg, None)?,
+            }
+        } else {
+            Self::create_instance(&api, video_hwnd, notify_hwnd, cfg, None)?
+        };
+
+        let mut state = PlaybackState::default();
+        state.volume = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
+        state.muted = if cfg.remember_volume { cfg.muted } else { false };
+        state.loop_file = cfg.loop_file;
+
+        Ok(Self {
+            api,
+            handle,
+            render_ctx,
+            render_notify,
+            state,
+            vsr_enabled: cfg.vsr_enabled,
+            has_nvidia_gpu,
+            vsr_failed_for_file: false,
+            vsr_consecutive_failures: 0,
+            vsr_active: false,
+            vsr_pending_sync_at: None,
+            viewport_w: cfg.window_w,
+            viewport_h: cfg.window_h,
+        })
+    }
+
+    pub fn is_d3d11_render(&self) -> bool {
+        !self.render_ctx.is_null()
+    }
+
+    /// Clears coalesced wake flag BEFORE calling `mpv_render_context_update` so updates
+    /// queued concurrently never get dropped.
+    pub fn poll_render_update(&self) -> bool {
+        if self.render_ctx.is_null() {
+            return false;
+        }
+        if let Some(n) = self.render_notify.as_ref() {
+            n.pending.store(false, Ordering::Release);
+        }
+        let flags = unsafe { (self.api.render_context_update)(self.render_ctx) };
+        (flags & MPV_RENDER_UPDATE_FRAME) != 0
+    }
+
+    /// Renders the current mpv frame directly into `target_tex` (non-blocking) with full
+    /// `ClearState()` isolation before and after per `render_d3d11.h`.
+    pub fn render_d3d11_frame(
+        &self,
+        target_tex: &ID3D11Texture2D,
+        d3d_ctx: &ID3D11DeviceContext,
+    ) -> bool {
+        if self.render_ctx.is_null() {
+            return false;
+        }
+        let mut fbo = MpvD3d11Fbo {
+            tex: target_tex.as_raw(),
+        };
+        let mut block: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_D3D11_FBO,
+                data: &mut fbo as *mut _ as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: &mut block as *mut _ as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        unsafe {
+            d3d_ctx.ClearState();
+            let rc = (self.api.render_context_render)(self.render_ctx, params.as_mut_ptr());
+            d3d_ctx.ClearState();
+            rc >= 0
+        }
+    }
+
+    pub fn report_d3d11_swap(&self) {
+        if !self.render_ctx.is_null() {
+            unsafe {
+                (self.api.render_context_report_swap)(self.render_ctx);
+            }
+        }
+    }
+
+    pub fn detach_d3d11_render_context(&mut self) {
+        if !self.render_ctx.is_null() {
+            unsafe {
+                (self.api.render_context_set_update_callback)(
+                    self.render_ctx,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                (self.api.render_context_free)(self.render_ctx);
+            }
+            self.render_ctx = std::ptr::null_mut();
+        }
+        self.render_notify = None;
+    }
+
+    pub fn reattach_d3d11_render_context(&mut self, dev: &ID3D11Device, notify_hwnd: HWND) -> bool {
+        self.detach_d3d11_render_context();
+        if self.handle.is_null() {
+            return false;
+        }
+        match Self::create_d3d11_render_ctx(&self.api, self.handle, dev, notify_hwnd) {
+            Ok((rctx, notify)) => {
+                self.render_ctx = rctx;
+                self.render_notify = Some(notify);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn apply_quality_profile(&self, profile: QualityProfile) {
+        unsafe {
+            match profile {
+                QualityProfile::Lightweight => {
+                    self.api.set_prop_str(self.handle, "scale", "bilinear");
+                    self.api.set_prop_str(self.handle, "dscale", "bilinear");
+                    self.api.set_prop_str(self.handle, "cscale", "bilinear");
+                    self.api.set_prop_str(self.handle, "correct-downscaling", "no");
+                }
+                QualityProfile::Balanced => {
+                    self.api.set_prop_str(self.handle, "scale", "spline36");
+                    self.api.set_prop_str(self.handle, "dscale", "hermite");
+                    self.api.set_prop_str(self.handle, "cscale", "spline36");
+                    self.api.set_prop_str(self.handle, "correct-downscaling", "yes");
+                }
+                QualityProfile::HighSharp => {
+                    self.api.set_prop_str(self.handle, "scale", "ewa_lanczossharp");
+                    self.api.set_prop_str(self.handle, "dscale", "catmull_rom");
+                    self.api.set_prop_str(self.handle, "cscale", "spline36");
+                    self.api.set_prop_str(self.handle, "correct-downscaling", "yes");
+                }
+            }
+        }
+    }
+
+    pub fn set_hwdec(&mut self, enabled: bool) {
+        unsafe {
+            self.api.set_prop_str(
+                self.handle,
+                "hwdec",
+                if enabled { "d3d11va,auto-safe" } else { "no" },
+            );
+        }
+        if !enabled {
+            self.clear_vsr();
+        } else {
+            self.sync_vsr();
+        }
+    }
+
+    pub fn set_audio_pitch_correction(&self, enabled: bool) {
+        unsafe {
+            self.api.set_prop_str(
+                self.handle,
+                "audio-pitch-correction",
+                if enabled { "yes" } else { "no" },
+            );
+        }
+    }
+
+    pub fn set_hr_seek(&self, enabled: bool) {
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "hr-seek", if enabled { "yes" } else { "no" });
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale: f64) {
+        let clamped = scale.clamp(0.5, 2.0);
+        unsafe {
+            self.api.set_prop_f64(self.handle, "sub-scale", clamped);
+        }
+    }
+
+    pub fn set_sub_auto_load(&self, enabled: bool) {
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "sub-auto", if enabled { "fuzzy" } else { "no" });
+        }
+    }
+
+    pub fn load_file(&mut self, path: &Path) {
+        self.clear_vsr();
+        self.vsr_failed_for_file = false;
+        self.vsr_pending_sync_at = None;
+        self.reset_zoom_pan();
+
+        self.state.loaded = true;
+        self.state.file_path = path.to_string_lossy().into_owned();
+        self.state.media_kind = classify_path(path).unwrap_or(MediaKind::Video);
+        self.state.is_animated_image =
+            self.state.media_kind == MediaKind::Image && is_animated_image_ext(path);
+        self.state.is_still_image =
+            self.state.media_kind == MediaKind::Image && !self.state.is_animated_image;
+        self.state.time_pos = 0.0;
+        self.state.duration = 0.0;
+        self.state.eof_reached = false;
+        self.state.video_w = 0;
+        self.state.video_h = 0;
+        self.state.rotate = 0;
+        self.state.video_gamma.clear();
+        self.state.video_primaries.clear();
+        self.state.video_pixfmt.clear();
+        self.state.video_hw_pixfmt.clear();
+        self.state.tracks.clear();
+
+        unsafe {
+            if self.state.media_kind == MediaKind::Audio {
+                self.api.set_prop_str(self.handle, "vid", "no");
+            } else {
+                self.api.set_prop_str(self.handle, "vid", "auto");
+            }
+
+            // Do not overwrite user's saved `state.loop_file` when auto-looping animated GIFs
+            let mpv_loop = if self.state.is_animated_image || self.state.loop_file {
+                "inf"
+            } else {
+                "no"
+            };
+            self.api.set_prop_str(self.handle, "loop-file", mpv_loop);
+            self.api.set_prop_flag(self.handle, "pause", false);
+            let p_str = path.to_string_lossy();
+            self.api.cmd_async(self.handle, &["loadfile", &p_str, "replace"]);
+        }
+    }
+
+    pub fn add_subtitle(&self, path: &Path) {
+        let p_str = path.to_string_lossy();
+        unsafe {
+            self.api.cmd_async(self.handle, &["sub-add", &p_str, "select"]);
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if !self.state.loaded || self.state.is_still_image {
+            return;
+        }
+        unsafe {
+            if self.state.eof_reached {
+                self.seek_absolute(0.0);
+                self.api.set_prop_flag(self.handle, "pause", false);
+            } else {
+                let next = !self.state.paused;
+                self.api.set_prop_flag(self.handle, "pause", next);
+            }
+        }
+    }
+
+    pub fn restart_from_start(&mut self) {
+        if !self.state.loaded || self.state.is_still_image {
+            return;
+        }
+        self.seek_absolute(0.0);
+        unsafe {
+            self.api.set_prop_flag(self.handle, "pause", false);
+        }
+    }
+
+    pub fn seek_relative(&mut self, seconds: f64) {
+        if !self.state.loaded || self.state.is_still_image {
+            return;
+        }
+        let s = format!("{:.3}", seconds);
+        unsafe {
+            self.api.cmd_async(self.handle, &["seek", &s, "relative"]);
+        }
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) {
+        if !self.state.loaded || self.state.is_still_image {
+            return;
+        }
+        let clamped = seconds.clamp(0.0, self.state.duration.max(0.0));
+        let s = format!("{:.3}", clamped);
+        unsafe {
+            self.api
+                .cmd_async(self.handle, &["seek", &s, "absolute", "exact"]);
+        }
+    }
+
+    pub fn set_volume(&mut self, vol: f64, max_vol: f64) {
+        let clamped = vol.clamp(0.0, max_vol);
+        self.state.volume = clamped;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "volume", clamped);
+        }
+        if clamped > 0.0 && self.state.muted {
+            self.set_mute(false);
+        }
+    }
+
+    pub fn set_volume_max(&self, max_vol: f64) {
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "volume-max", &format!("{}", max_vol as i32));
+        }
+    }
+
+    pub fn set_mute(&mut self, muted: bool) {
+        self.state.muted = muted;
+        unsafe {
+            self.api.set_prop_flag(self.handle, "mute", muted);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_mute(!self.state.muted);
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.clear_vsr();
+        self.vsr_failed_for_file = false;
+        self.vsr_pending_sync_at = None;
+        unsafe {
+            self.api.cmd_async(self.handle, &["stop"]);
+        }
+    }
+
+    pub fn set_loop(&mut self, enabled: bool) {
+        self.state.loop_file = enabled;
+        let mpv_loop = if self.state.is_animated_image || enabled {
+            "inf"
+        } else {
+            "no"
+        };
+        unsafe {
+            self.api.set_prop_str(self.handle, "loop-file", mpv_loop);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        let clamped = ((speed * 100.0).round() / 100.0).clamp(0.25, 4.0);
+        self.state.speed = clamped;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "speed", clamped);
+        }
+    }
+
+    pub fn adjust_speed(&mut self, delta: f64) -> f64 {
+        let next = (self.state.speed + delta).clamp(0.25, 4.0);
+        self.set_speed(next);
+        self.state.speed
+    }
+
+    pub fn frame_step(&self) {
+        if self.state.loaded && !self.state.is_still_image {
+            unsafe {
+                self.api.cmd_async(self.handle, &["frame-step"]);
+            }
+        }
+    }
+
+    pub fn frame_back_step(&self) {
+        if self.state.loaded && !self.state.is_still_image {
+            unsafe {
+                self.api.cmd_async(self.handle, &["frame-back-step"]);
+            }
+        }
+    }
+
+    pub fn take_screenshot(&self, dir: &Path, fmt: ScreenshotFormat) -> Result<String, String> {
+        if !self.state.loaded || self.state.media_kind == MediaKind::Audio {
+            return Err("映像がありません".into());
+        }
+        let _ = std::fs::create_dir_all(dir);
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "screenshot-format", fmt.mpv_name());
+            self.api
+                .set_prop_str(self.handle, "screenshot-directory", &dir.to_string_lossy());
+            let rc = self.api.cmd_async(self.handle, &["screenshot", "video"]);
+            if rc >= 0 {
+                Ok(dir.to_string_lossy().into_owned())
+            } else {
+                Err("スクリーンショットの保存に失敗しました".into())
+            }
+        }
+    }
+
+    pub fn cycle_subtitle(&self) -> String {
+        unsafe {
+            self.api.cmd(self.handle, &["cycle", "sub"]);
+        }
+        self.current_track_description("sub")
+    }
+
+    pub fn cycle_audio(&self) -> String {
+        unsafe {
+            self.api.cmd(self.handle, &["cycle", "audio"]);
+        }
+        self.current_track_description("audio")
+    }
+
+    pub fn select_subtitle(&self, id: Option<i64>) {
+        unsafe {
+            match id {
+                Some(tid) => {
+                    self.api.set_prop_str(self.handle, "sid", &tid.to_string());
+                }
+                None => {
+                    self.api.set_prop_str(self.handle, "sid", "no");
+                }
+            }
+        }
+    }
+
+    pub fn select_audio(&self, id: i64) {
+        unsafe {
+            self.api.set_prop_str(self.handle, "aid", &id.to_string());
+        }
+    }
+
+    pub fn current_track_description(&self, kind: &str) -> String {
+        let prop = if kind == "sub" { "sid" } else { "aid" };
+        let val = unsafe { self.api.get_prop_str(self.handle, prop) }.unwrap_or_default();
+        if val == "no" || val.is_empty() {
+            return if kind == "sub" {
+                "字幕: オフ".into()
+            } else {
+                "音声: なし".into()
+            };
+        }
+        if let Ok(id) = val.parse::<i64>() {
+            if let Some(t) = self.state.tracks.iter().find(|t| t.kind == kind && t.id == id) {
+                let prefix = if kind == "sub" { "字幕" } else { "音声" };
+                return format!("{}: {}", prefix, t.display_label());
+            }
+        }
+        format!("{}: {}", if kind == "sub" { "字幕" } else { "音声" }, val)
+    }
+
+    pub fn set_zoom(&mut self, zoom: f64) {
+        let z = zoom.clamp(-2.0, 4.0);
+        self.state.zoom = z;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "video-zoom", z);
+        }
+        if z <= 0.001 {
+            self.set_pan(0.0, 0.0);
+        }
+        self.schedule_vsr_sync();
+    }
+
+    pub fn adjust_zoom(&mut self, delta: f64) -> i32 {
+        self.set_zoom(self.state.zoom + delta);
+        self.state.zoom_percent()
+    }
+
+    pub fn set_pan(&mut self, x: f64, y: f64) {
+        let cx = x.clamp(-2.0, 2.0);
+        let cy = y.clamp(-2.0, 2.0);
+        self.state.pan_x = cx;
+        self.state.pan_y = cy;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "video-pan-x", cx);
+            self.api.set_prop_f64(self.handle, "video-pan-y", cy);
+        }
+    }
+
+    pub fn add_pan(&mut self, dx: f64, dy: f64) {
+        // Scale pan delta by zoom factor so panning feels 1:1 with cursor movement
+        let factor = 1.0 / 2.0_f64.powf(self.state.zoom).max(1.0);
+        self.set_pan(self.state.pan_x + dx * factor, self.state.pan_y + dy * factor);
+    }
+
+    pub fn reset_zoom_pan(&mut self) {
+        self.state.zoom = 0.0;
+        self.state.pan_x = 0.0;
+        self.state.pan_y = 0.0;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "video-zoom", 0.0);
+            self.api.set_prop_f64(self.handle, "video-pan-x", 0.0);
+            self.api.set_prop_f64(self.handle, "video-pan-y", 0.0);
+        }
+        self.schedule_vsr_sync();
+    }
+
+    pub fn set_viewport_size(&mut self, w: i32, h: i32) {
+        if self.viewport_w == w && self.viewport_h == h {
+            return;
+        }
+        self.viewport_w = w;
+        self.viewport_h = h;
+        self.schedule_vsr_sync();
+    }
+
+    pub fn schedule_vsr_sync(&mut self) {
+        self.vsr_pending_sync_at = Some(Instant::now() + std::time::Duration::from_millis(160));
+    }
+
+    pub fn poll_debounced_vsr(&mut self) {
+        if let Some(at) = self.vsr_pending_sync_at {
+            if Instant::now() >= at {
+                self.vsr_pending_sync_at = None;
+                self.sync_vsr();
+            }
+        }
+    }
+
+    /// Automatically engages NVIDIA RTX Video Super Resolution (`d3d11vpp`) when upscaling
+    /// hardware-decoded SDR video on an NVIDIA GPU, using effective rotated dimensions,
+    /// true aspect-preserving display scale, and hysteresis to prevent filter churn.
+    pub fn sync_vsr(&mut self) {
+        let (eff_w, eff_h) = self.state.effective_video_size();
+        let eligible = self.vsr_enabled
+            && self.has_nvidia_gpu
+            && !self.vsr_failed_for_file
+            && self.vsr_consecutive_failures < 3
+            && self.state.loaded
+            && self.state.media_kind == MediaKind::Video
+            && !self.state.is_still_image
+            && !self.state.is_hdr_or_high_bitdepth()
+            && self.state.hwdec_current == "d3d11va"
+            && eff_w > 0
+            && eff_h > 0
+            && eff_w.max(eff_h) <= 2560
+            && eff_w.min(eff_h) <= 1440
+            && self.viewport_w > 0
+            && self.viewport_h > 0;
+
+        let should_enable = if eligible {
+            let fit_scale = (self.viewport_w as f64 / eff_w as f64)
+                .min(self.viewport_h as f64 / eff_h as f64);
+            let display_scale = fit_scale * 2.0_f64.powf(self.state.zoom);
+            if self.vsr_active {
+                display_scale >= 1.02
+            } else {
+                display_scale > 1.06
+            }
+        } else {
+            false
+        };
+
+        if should_enable && !self.vsr_active {
+            let rc = unsafe {
+                self.api
+                    .cmd_str(self.handle, "vf add @vsr:d3d11vpp=scaling-mode=nvidia:scale=2")
+            };
+            if rc >= 0 {
+                self.vsr_active = true;
+                self.vsr_consecutive_failures = 0;
+            } else {
+                self.vsr_failed_for_file = true;
+                self.vsr_consecutive_failures += 1;
+            }
+        } else if !should_enable && self.vsr_active {
+            self.clear_vsr();
+        }
+    }
+
+    fn clear_vsr(&mut self) {
+        if self.vsr_active {
+            unsafe {
+                self.api.cmd_str(self.handle, "vf remove @vsr");
+            }
+            self.vsr_active = false;
+        }
+    }
+
+    pub fn refresh_tracks(&mut self) {
+        let Ok(cn) = CString::new("track-list") else { return };
+        let mut node = MpvNode {
+            u: MpvNodeUnion { int64: 0 },
+            format: MPV_FORMAT_NONE,
+        };
+        let rc = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                cn.as_ptr(),
+                MPV_FORMAT_NODE,
+                &mut node as *mut MpvNode as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return;
+        }
+
+        let mut tracks = Vec::new();
+        if node.format == MPV_FORMAT_NODE_ARRAY {
+            let list = unsafe { node.u.list };
+            if !list.is_null() {
+                let count = unsafe { (*list).num.max(0) as usize };
+                let values = unsafe { (*list).values };
+                if !values.is_null() {
+                    for i in 0..count {
+                        let item = unsafe { *values.add(i) };
+                        if item.format == MPV_FORMAT_NODE_MAP {
+                            if let Some(t) = parse_track_map(unsafe { item.u.list }) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            (self.api.free_node_contents)(&mut node);
+        }
+        self.state.tracks = tracks;
+    }
+
+    pub fn drain_events(&mut self) -> Vec<PlayerNotification> {
+        let mut out = Vec::new();
+        let mut need_vsr_sync = false;
+
+        loop {
+            let ev_ptr = unsafe { (self.api.wait_event)(self.handle, 0.0) };
+            if ev_ptr.is_null() {
+                break;
+            }
+            let ev = unsafe { &*ev_ptr };
+            if ev.event_id == MPV_EVENT_NONE {
+                break;
+            }
+
+            match ev.event_id {
+                MPV_EVENT_LOG_MESSAGE => {
+                    if !ev.data.is_null() {
+                        let log = unsafe { &*(ev.data as *const MpvEventLogMessage) };
+                        let prefix = if log.prefix.is_null() {
+                            ""
+                        } else {
+                            unsafe { CStr::from_ptr(log.prefix).to_str().unwrap_or("") }
+                        };
+                        let text = if log.text.is_null() {
+                            ""
+                        } else {
+                            unsafe { CStr::from_ptr(log.text).to_str().unwrap_or("") }
+                        };
+                        // Scoped strictly to d3d11vpp errors; falls back per-file first
+                        if self.vsr_active
+                            && log.log_level <= 30
+                            && (prefix.contains("d3d11vpp")
+                                || (text.contains("d3d11vpp")
+                                    && (text.contains("fail")
+                                        || text.contains("error")
+                                        || text.contains("unsupported"))))
+                        {
+                            self.clear_vsr();
+                            self.vsr_failed_for_file = true;
+                            self.vsr_consecutive_failures += 1;
+                        }
+                    }
+                }
+                MPV_EVENT_FILE_LOADED => {
+                    self.refresh_tracks();
+                    let has_real_video = self
+                        .state
+                        .tracks
+                        .iter()
+                        .any(|t| t.kind == "video" && !t.albumart);
+                    let has_audio = self.state.tracks.iter().any(|t| t.kind == "audio");
+                    if !has_real_video && has_audio {
+                        self.state.media_kind = MediaKind::Audio;
+                        self.state.is_still_image = false;
+                        self.state.is_animated_image = false;
+                    } else if self.state.media_kind == MediaKind::Image {
+                        let dur = unsafe { self.api.get_prop_f64(self.handle, "duration") }.unwrap_or(0.0);
+                        let frames = unsafe { self.api.get_prop_i64(self.handle, "estimated-frame-count") };
+                        let is_anim = match frames {
+                            Some(f) => f > 1 && dur > 0.05,
+                            None => dur > 0.1,
+                        };
+                        self.state.is_animated_image = is_anim;
+                        self.state.is_still_image = !is_anim;
+                    }
+                    unsafe {
+                        if let Some(w) = self.api.get_prop_i64(self.handle, "video-params/dw") {
+                            self.state.video_w = w as i32;
+                        }
+                        if let Some(h) = self.api.get_prop_i64(self.handle, "video-params/dh") {
+                            self.state.video_h = h as i32;
+                        }
+                        if let Some(rot) = self.api.get_prop_i64(self.handle, "video-params/rotate") {
+                            self.state.rotate = rot as i32;
+                        }
+                        if let Some(g) = self.api.get_prop_str(self.handle, "video-params/gamma") {
+                            self.state.video_gamma = g;
+                        }
+                        if let Some(pr) = self.api.get_prop_str(self.handle, "video-params/primaries") {
+                            self.state.video_primaries = pr;
+                        }
+                        if let Some(pf) = self.api.get_prop_str(self.handle, "video-params/pixelformat") {
+                            self.state.video_pixfmt = pf;
+                        }
+                        if let Some(hpf) = self.api.get_prop_str(self.handle, "video-params/hw-pixelformat") {
+                            self.state.video_hw_pixfmt = hpf;
+                        }
+                        if let Some(hw) = self.api.get_prop_str(self.handle, "hwdec-current") {
+                            self.state.hwdec_current = hw;
+                        }
+                    }
+                    need_vsr_sync = true;
+                    out.push(PlayerNotification::FileLoaded);
+                }
+                MPV_EVENT_VIDEO_RECONFIG => {
+                    unsafe {
+                        if let Some(w) = self.api.get_prop_i64(self.handle, "video-params/dw") {
+                            self.state.video_w = w as i32;
+                        }
+                        if let Some(h) = self.api.get_prop_i64(self.handle, "video-params/dh") {
+                            self.state.video_h = h as i32;
+                        }
+                        if let Some(rot) = self.api.get_prop_i64(self.handle, "video-params/rotate") {
+                            self.state.rotate = rot as i32;
+                        }
+                        if let Some(g) = self.api.get_prop_str(self.handle, "video-params/gamma") {
+                            self.state.video_gamma = g;
+                        }
+                        if let Some(pr) = self.api.get_prop_str(self.handle, "video-params/primaries") {
+                            self.state.video_primaries = pr;
+                        }
+                        if let Some(pf) = self.api.get_prop_str(self.handle, "video-params/pixelformat") {
+                            self.state.video_pixfmt = pf;
+                        }
+                        if let Some(hpf) = self.api.get_prop_str(self.handle, "video-params/hw-pixelformat") {
+                            self.state.video_hw_pixfmt = hpf;
+                        }
+                        if let Some(hw) = self.api.get_prop_str(self.handle, "hwdec-current") {
+                            self.state.hwdec_current = hw;
+                        }
+                    }
+                    need_vsr_sync = true;
+                    out.push(PlayerNotification::VideoReconfig);
+                }
+                MPV_EVENT_END_FILE => {
+                    if !ev.data.is_null() {
+                        let ef = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                        if ef.reason == MPV_END_FILE_REASON_ERROR {
+                            out.push(PlayerNotification::Error(
+                                "このファイルを再生できませんでした".into(),
+                            ));
+                        } else if ef.reason == MPV_END_FILE_REASON_EOF {
+                            out.push(PlayerNotification::EndOfFile);
+                        }
+                    }
+                }
+                MPV_EVENT_PROPERTY_CHANGE => {
+                    if !ev.data.is_null() {
+                        let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                        match ev.reply_userdata {
+                            OBS_TIME_POS if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.state.time_pos = unsafe { *(prop.data as *const f64) }.max(0.0);
+                                out.push(PlayerNotification::TimeChanged);
+                            }
+                            OBS_DURATION if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.state.duration = unsafe { *(prop.data as *const f64) }.max(0.0);
+                                out.push(PlayerNotification::StateChanged);
+                            }
+                            OBS_PAUSE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                                self.state.paused = unsafe { *(prop.data as *const i32) } != 0;
+                                out.push(PlayerNotification::PauseChanged);
+                            }
+                            OBS_VOLUME if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.state.volume = unsafe { *(prop.data as *const f64) };
+                                out.push(PlayerNotification::StateChanged);
+                            }
+                            OBS_MUTE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                                self.state.muted = unsafe { *(prop.data as *const i32) } != 0;
+                                out.push(PlayerNotification::StateChanged);
+                            }
+                            OBS_SPEED if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.state.speed = unsafe { *(prop.data as *const f64) };
+                                out.push(PlayerNotification::StateChanged);
+                            }
+                            OBS_EOF_REACHED if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                                let was_eof = self.state.eof_reached;
+                                self.state.eof_reached = unsafe { *(prop.data as *const i32) } != 0;
+                                if self.state.eof_reached && !was_eof {
+                                    out.push(PlayerNotification::EndOfFile);
+                                } else {
+                                    out.push(PlayerNotification::StateChanged);
+                                }
+                            }
+                            OBS_HWDEC_CURRENT => {
+                                if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() {
+                                    let p = unsafe { *(prop.data as *const *const i8) };
+                                    if !p.is_null() {
+                                        self.state.hwdec_current =
+                                            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    }
+                                } else {
+                                    self.state.hwdec_current.clear();
+                                }
+                                need_vsr_sync = true;
+                            }
+                            OBS_VIDEO_W if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() => {
+                                self.state.video_w = unsafe { *(prop.data as *const i64) } as i32;
+                                need_vsr_sync = true;
+                            }
+                            OBS_VIDEO_H if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() => {
+                                self.state.video_h = unsafe { *(prop.data as *const i64) } as i32;
+                                need_vsr_sync = true;
+                            }
+                            OBS_ROTATE if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() => {
+                                self.state.rotate = unsafe { *(prop.data as *const i64) } as i32;
+                                need_vsr_sync = true;
+                            }
+                            OBS_GAMMA => {
+                                if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() {
+                                    let p = unsafe { *(prop.data as *const *const i8) };
+                                    if !p.is_null() {
+                                        self.state.video_gamma =
+                                            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    }
+                                }
+                                need_vsr_sync = true;
+                            }
+                            OBS_PRIMARIES => {
+                                if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() {
+                                    let p = unsafe { *(prop.data as *const *const i8) };
+                                    if !p.is_null() {
+                                        self.state.video_primaries =
+                                            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    }
+                                }
+                                need_vsr_sync = true;
+                            }
+                            OBS_PIXELFORMAT => {
+                                if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() {
+                                    let p = unsafe { *(prop.data as *const *const i8) };
+                                    if !p.is_null() {
+                                        self.state.video_pixfmt =
+                                            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    }
+                                }
+                                need_vsr_sync = true;
+                            }
+                            OBS_HW_PIXELFORMAT => {
+                                if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() {
+                                    let p = unsafe { *(prop.data as *const *const i8) };
+                                    if !p.is_null() {
+                                        self.state.video_hw_pixfmt =
+                                            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    }
+                                }
+                                need_vsr_sync = true;
+                            }
+                            OBS_MEDIA_TITLE if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() => {
+                                let p = unsafe { *(prop.data as *const *const i8) };
+                                if !p.is_null() {
+                                    self.state.media_title =
+                                        unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                                    out.push(PlayerNotification::StateChanged);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if need_vsr_sync {
+            self.sync_vsr();
+        }
+        out
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.detach_d3d11_render_context();
+        if !self.handle.is_null() {
+            unsafe {
+                (self.api.set_wakeup_callback)(self.handle, wakeup_trampoline, std::ptr::null_mut());
+                (self.api.terminate_destroy)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn apply_quality_profile_opts(api: &MpvApi, h: *mut MpvHandle, p: QualityProfile) {
+    match p {
+        QualityProfile::Lightweight => {
+            api.set_opt_str(h, "scale", "bilinear");
+            api.set_opt_str(h, "dscale", "bilinear");
+            api.set_opt_str(h, "cscale", "bilinear");
+            api.set_opt_str(h, "correct-downscaling", "no");
+        }
+        QualityProfile::Balanced => {
+            api.set_opt_str(h, "scale", "spline36");
+            api.set_opt_str(h, "dscale", "hermite");
+            api.set_opt_str(h, "cscale", "spline36");
+            api.set_opt_str(h, "correct-downscaling", "yes");
+            api.set_opt_str(h, "linear-downscaling", "yes");
+        }
+        QualityProfile::HighSharp => {
+            api.set_opt_str(h, "scale", "ewa_lanczossharp");
+            api.set_opt_str(h, "dscale", "catmull_rom");
+            api.set_opt_str(h, "cscale", "spline36");
+            api.set_opt_str(h, "correct-downscaling", "yes");
+            api.set_opt_str(h, "linear-downscaling", "yes");
+        }
+    }
+}
+
+fn parse_track_map(map: *mut MpvNodeList) -> Option<TrackInfo> {
+    if map.is_null() {
+        return None;
+    }
+    let count = unsafe { (*map).num.max(0) as usize };
+    let keys = unsafe { (*map).keys };
+    let values = unsafe { (*map).values };
+    if keys.is_null() || values.is_null() {
+        return None;
+    }
+
+    let mut id: Option<i64> = None;
+    let mut kind = String::new();
+    let mut title = String::new();
+    let mut lang = String::new();
+    let mut selected = false;
+    let mut albumart = false;
+
+    for i in 0..count {
+        let kp = unsafe { *keys.add(i) };
+        if kp.is_null() {
+            continue;
+        }
+        let k = unsafe { CStr::from_ptr(kp).to_str().unwrap_or("") };
+        let v = unsafe { *values.add(i) };
+        match k {
+            "id" if v.format == MPV_FORMAT_INT64 => id = Some(unsafe { v.u.int64 }),
+            "type" if v.format == MPV_FORMAT_STRING => {
+                let sp = unsafe { v.u.string };
+                if !sp.is_null() {
+                    kind = unsafe { CStr::from_ptr(sp).to_string_lossy().into_owned() };
+                }
+            }
+            "title" if v.format == MPV_FORMAT_STRING => {
+                let sp = unsafe { v.u.string };
+                if !sp.is_null() {
+                    title = unsafe { CStr::from_ptr(sp).to_string_lossy().into_owned() };
+                }
+            }
+            "lang" if v.format == MPV_FORMAT_STRING => {
+                let sp = unsafe { v.u.string };
+                if !sp.is_null() {
+                    lang = unsafe { CStr::from_ptr(sp).to_string_lossy().into_owned() };
+                }
+            }
+            "selected" if v.format == MPV_FORMAT_FLAG => {
+                selected = unsafe { v.u.flag } != 0;
+            }
+            "albumart" if v.format == MPV_FORMAT_FLAG => {
+                albumart = unsafe { v.u.flag } != 0;
+            }
+            _ => {}
+        }
+    }
+
+    Some(TrackInfo {
+        id: id?,
+        kind,
+        title,
+        lang,
+        selected,
+        albumart,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MpvMediaDetails {
+    pub file_format: String,
+    pub file_size: Option<u64>,
+    pub duration: Option<f64>,
+    pub media_title: String,
+    pub video_codec: String,
+    pub video_format: String,
+    pub video_w: Option<i64>,
+    pub video_h: Option<i64>,
+    pub video_dw: Option<i64>,
+    pub video_dh: Option<i64>,
+    pub video_aspect: Option<f64>,
+    pub pixelformat: String,
+    pub hw_pixelformat: String,
+    pub colormatrix: String,
+    pub primaries: String,
+    pub gamma: String,
+    pub colorlevels: String,
+    pub rotate: i64,
+    pub container_fps: Option<f64>,
+    pub estimated_vf_fps: Option<f64>,
+    pub video_bitrate: Option<f64>,
+    pub hwdec_current: String,
+    pub estimated_frame_count: Option<i64>,
+    pub audio_codec: String,
+    pub audio_codec_name: String,
+    pub audio_samplerate: Option<i64>,
+    pub audio_channels: Option<i64>,
+    pub audio_hr_channels: String,
+    pub audio_format: String,
+    pub audio_bitrate: Option<f64>,
+    pub tag_title: String,
+    pub tag_artist: String,
+    pub tag_album: String,
+    pub tag_date: String,
+    pub tag_genre: String,
+    pub tag_track: String,
+}
+
+impl Player {
+    pub fn query_media_details(&self) -> MpvMediaDetails {
+        let mut d = MpvMediaDetails::default();
+        if !self.state.loaded {
+            return d;
+        }
+        unsafe {
+            let gs = |p: &str| self.api.get_prop_str(self.handle, p).unwrap_or_default();
+            let gi = |p: &str| self.api.get_prop_i64(self.handle, p);
+            let gf = |p: &str| self.api.get_prop_f64(self.handle, p);
+
+            d.file_format = gs("file-format");
+            d.file_size = gi("file-size").filter(|&v| v > 0).map(|v| v as u64);
+            d.duration = gf("duration").filter(|&v| v.is_finite() && v > 0.0);
+            d.media_title = gs("media-title");
+
+            d.video_codec = gs("video-codec");
+            d.video_format = gs("video-format");
+            d.video_w = gi("video-params/w").filter(|&v| v > 0);
+            d.video_h = gi("video-params/h").filter(|&v| v > 0);
+            d.video_dw = gi("video-params/dw").filter(|&v| v > 0);
+            d.video_dh = gi("video-params/dh").filter(|&v| v > 0);
+            d.video_aspect = gf("video-params/aspect").filter(|&v| v.is_finite() && v > 0.0);
+            d.pixelformat = gs("video-params/pixelformat");
+            d.hw_pixelformat = gs("video-params/hw-pixelformat");
+            d.colormatrix = gs("video-params/colormatrix");
+            d.primaries = gs("video-params/primaries");
+            d.gamma = gs("video-params/gamma");
+            d.colorlevels = gs("video-params/colorlevels");
+            d.rotate = gi("video-params/rotate").unwrap_or(0);
+            d.container_fps = gf("container-fps").filter(|&v| v.is_finite() && v > 0.0);
+            d.estimated_vf_fps = gf("estimated-vf-fps").filter(|&v| v.is_finite() && v > 0.0);
+            d.video_bitrate = gf("video-bitrate").filter(|&v| v.is_finite() && v > 0.0);
+            d.hwdec_current = gs("hwdec-current");
+            d.estimated_frame_count = gi("estimated-frame-count").filter(|&v| v > 0);
+
+            d.audio_codec = gs("audio-codec");
+            d.audio_codec_name = gs("audio-codec-name");
+            d.audio_samplerate = gi("audio-params/samplerate").filter(|&v| v > 0);
+            d.audio_channels = gi("audio-params/channel-count").filter(|&v| v > 0);
+            d.audio_hr_channels = gs("audio-params/hr-channels");
+            d.audio_format = gs("audio-params/format");
+            d.audio_bitrate = gf("audio-bitrate").filter(|&v| v.is_finite() && v > 0.0);
+
+            d.tag_title = gs("metadata/by-key/title");
+            d.tag_artist = gs("metadata/by-key/artist");
+            d.tag_album = gs("metadata/by-key/album");
+            d.tag_date = gs("metadata/by-key/date");
+            d.tag_genre = gs("metadata/by-key/genre");
+            d.tag_track = gs("metadata/by-key/track");
+        }
+        d
+    }
+}
+
+pub fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB ({} B)", bytes as f64 / GB, format_with_commas(bytes))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MB ({} B)", bytes as f64 / MB, format_with_commas(bytes))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB ({} B)", bytes as f64 / KB, format_with_commas(bytes))
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_bitrate_bps(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return String::new();
+    }
+    if bps >= 1_000_000.0 {
+        format!("{:.2} Mbps", bps / 1_000_000.0)
+    } else if bps >= 1_000.0 {
+        format!("{} kbps", (bps / 1_000.0).round() as u64)
+    } else {
+        format!("{} bps", bps.round() as u64)
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+pub fn format_aspect_ratio(w: i32, h: i32) -> String {
+    if w <= 0 || h <= 0 {
+        return String::new();
+    }
+    let uw = w as u32;
+    let uh = h as u32;
+    let g = gcd_u32(uw, uh);
+    let rw = uw / g;
+    let rh = uh / g;
+    let ratio = w as f64 / h as f64;
+    if rw <= 32 && rh <= 32 {
+        format!("{}:{} ({:.2}:1)", rw, rh, ratio)
+    } else {
+        format!("{:.2}:1", ratio)
+    }
+}
+
+pub fn format_duration_detail(sec: f64) -> String {
+    if !sec.is_finite() || sec <= 0.0 {
+        return String::new();
+    }
+    let total_tenths = (sec * 10.0).round() as u64;
+    let tenths = total_tenths % 10;
+    let total_sec = total_tenths / 10;
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}.{}", h, m, s, tenths)
+    } else {
+        format!("{:02}:{:02}.{}", m, s, tenths)
+    }
+}
+
+pub fn describe_pixel_format_bits(pixfmt: &str) -> Option<&'static str> {
+    let p = pixfmt.to_ascii_lowercase();
+    match p.as_str() {
+        "yuv420p" | "nv12" | "nv21" | "yuvj420p" => Some("8-bit 4:2:0"),
+        "p010" | "p010le" | "yuv420p10" | "yuv420p10le" | "yuv420p10be" => Some("10-bit 4:2:0"),
+        "p016" | "p016le" | "yuv420p12le" | "yuv420p12be" => Some("12-bit 4:2:0"),
+        "yuv422p" | "yuvj422p" => Some("8-bit 4:2:2"),
+        "yuv422p10" | "yuv422p10le" | "yuv422p10be" => Some("10-bit 4:2:2"),
+        "yuv444p" | "yuvj444p" => Some("8-bit 4:4:4"),
+        "yuv444p10" | "yuv444p10le" | "yuv444p10be" => Some("10-bit 4:4:4"),
+        "rgb24" | "bgr24" | "rgb0" | "bgr0" | "rgba" | "bgra" | "argb" | "abgr" => Some("8-bit RGB"),
+        _ => None,
+    }
+}
+
+pub fn describe_hdr_transfer(gamma: &str, primaries: &str) -> String {
+    let g = gamma.to_ascii_lowercase();
+    let pr = primaries.to_ascii_lowercase();
+    if g == "pq" || g == "smpte2084" {
+        "HDR10 (PQ)".into()
+    } else if g == "hlg" || g == "arib-std-b67" {
+        "HLG HDR".into()
+    } else if pr == "bt.2020" {
+        "SDR (BT.2020)".into()
+    } else {
+        "SDR".into()
+    }
+}
+
+pub fn describe_audio_sample_fmt(fmt: &str) -> String {
+    match fmt.to_ascii_lowercase().as_str() {
+        "u8" | "u8p" => "8-bit 整数".into(),
+        "s16" | "s16p" => "16-bit 整数".into(),
+        "s24" | "s24p" => "24-bit 整数".into(),
+        "s32" | "s32p" => "32-bit 整数".into(),
+        "float" | "floatp" => "32-bit 浮動小数点".into(),
+        "double" | "doublep" => "64-bit 浮動小数点".into(),
+        other if !other.is_empty() => other.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn describe_channels(ch: u32, hr: &str) -> String {
+    let base = match ch {
+        1 => "1ch (モノラル)",
+        2 => "2ch (ステレオ)",
+        3 => "3ch (2.1)",
+        6 => "6ch (5.1)",
+        8 => "8ch (7.1)",
+        0 => "",
+        _ => "",
+    };
+    if !base.is_empty() {
+        base.to_string()
+    } else if ch > 0 {
+        let hr_t = hr.trim();
+        if !hr_t.is_empty() {
+            format!("{}ch ({})", ch, hr_t)
+        } else {
+            format!("{}ch", ch)
+        }
+    } else {
+        hr.trim().to_string()
+    }
+}
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use crate::metadata::read_audio_metadata;
+    use crate::thumbnail::ThumbnailService;
+    use std::path::PathBuf;
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WINDOW_EX_STYLE,
+        WNDCLASSEXW, WS_POPUP,
+    };
+
+    #[test]
+    fn real_media_engine_and_vsr_check() {
+        let Ok(media_dir) = std::env::var("SIMPLEPLAYER_TEST_MEDIA") else {
+            return;
+        };
+        let dir = PathBuf::from(media_dir);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        // 1. Audio metadata + WIC aspect-preserving square cover crop test
+        let mp3 = dir.join("sample_audio.mp3");
+        let meta = read_audio_metadata(&mp3);
+        assert_eq!(meta.title, "Test Track");
+        assert_eq!(meta.artist, "SimplePlayer Test");
+        assert_eq!(meta.album, "Verification");
+        let cover = meta.cover.expect("embedded cover art should decode via WIC");
+        assert_eq!(cover.width, 480);
+        assert_eq!(cover.height, 480);
+        assert!(cover.pbgra.iter().any(|&b| b != 0));
+        println!("Audio meta OK: {}x{} square center-cropped cover", cover.width, cover.height);
+
+        // 2. Load libmpv-2.dll
+        let api = MpvApi::load().expect("libmpv-2.dll should load");
+
+        // 3. ThumbnailService SW render test + fast drop
+        let mp4 = dir.join("sample_360p.mp4");
+        let thumbs = ThumbnailService::new(Arc::clone(&api), HWND::default());
+        let mut got_thumb = None;
+        for _ in 0..80 {
+            if let Some(img) = thumbs.get_or_request(&mp4, 2.0, 4.0, 640, 360) {
+                got_thumb = Some(img);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let thumb = got_thumb.expect("thumbnail should render from mp4");
+        assert!(thumb.width >= 100 && thumb.height >= 50);
+        let t_drop = Instant::now();
+        drop(thumbs);
+        assert!(t_drop.elapsed().as_millis() < 600, "thumb shutdown must be fast");
+        println!("Thumbnail SW render OK: {}x{} (drop {}ms)", thumb.width, thumb.height, t_drop.elapsed().as_millis());
+
+        // 4. Create D3D11 device (BGRA | VIDEO + MultithreadProtected) & test native vo=libmpv D3D11 + VSR
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Multithread, D3D11_BIND_RENDER_TARGET,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+            D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Foundation::HMODULE;
+
+        let mut d3d_dev: Option<ID3D11Device> = None;
+        let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            let _ = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_dev),
+                None,
+                Some(&mut d3d_ctx),
+            );
+        }
+        let d3d_dev = d3d_dev.expect("D3D11 hardware device with VIDEO_SUPPORT");
+        let d3d_ctx = d3d_ctx.expect("D3D11 context");
+        if let Ok(mt) = d3d_dev.cast::<ID3D11Multithread>() {
+            unsafe { let _ = mt.SetMultithreadProtected(true); }
+        }
+
+        let make_rt_tex = |w: u32, h: u32| -> ID3D11Texture2D {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                ..Default::default()
+            };
+            let mut tex = None;
+            unsafe { d3d_dev.CreateTexture2D(&desc, None, Some(&mut tex)).expect("CreateTexture2D") };
+            tex.unwrap()
+        };
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("SimplePlayerTestHost2");
+        unsafe {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls,
+                w!("Test"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                720,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("test window")
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.window_w = 1280;
+        cfg.window_h = 720;
+        let mut player = Player::new(Arc::clone(&api), hwnd, hwnd, &cfg, Some(&d3d_dev)).expect("Player::new");
+        assert!(player.is_d3d11_render(), "Player must attach native MPV_RENDER_API_TYPE_D3D11 context");
+        player.load_file(&mp4);
+
+        let tex_720 = make_rt_tex(1280, 720);
+        let mut rendered_mp4 = 0u32;
+        for _ in 0..80 {
+            let _ = player.drain_events();
+            if player.poll_render_update() {
+                assert!(player.render_d3d11_frame(&tex_720, &d3d_ctx));
+                player.report_d3d11_swap();
+                rendered_mp4 += 1;
+            }
+            if player.state.video_w > 0 && !player.state.hwdec_current.is_empty() && rendered_mp4 >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for _ in 0..20 {
+            let _ = player.drain_events();
+            if player.poll_render_update() {
+                assert!(player.render_d3d11_frame(&tex_720, &d3d_ctx));
+                player.report_d3d11_swap();
+                rendered_mp4 += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let vf_upscale = unsafe { api.get_prop_str(player.handle, "vf") }.unwrap_or_default();
+        println!(
+            "D3D11 render MP4 360p@720p: {}x{}, hwdec='{}', nvidia={}, vsr_active={}, vf='{}', frames={}",
+            player.state.video_w,
+            player.state.video_h,
+            player.state.hwdec_current,
+            player.has_nvidia_gpu,
+            player.vsr_active,
+            vf_upscale,
+            rendered_mp4
+        );
+        assert!(player.vsr_active, "NVIDIA VSR must activate under native vo=libmpv D3D11");
+        assert!(rendered_mp4 >= 1, "Must render at least one D3D11 MP4 frame");
+
+        // Verify non-black rendered BGRA pixels directly from GPU texture
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Width: 1280,
+            Height: 720,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        unsafe { d3d_dev.CreateTexture2D(&st_desc, None, Some(&mut staging)).expect("staging") };
+        let staging = staging.unwrap();
+        let non_black = unsafe {
+            d3d_ctx.CopyResource(&staging, &tex_720);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).expect("map");
+            let ptr = mapped.pData as *const u8;
+            let off = 360 * mapped.RowPitch as usize + 640 * 4;
+            let b = *ptr.add(off);
+            let g = *ptr.add(off + 1);
+            let r = *ptr.add(off + 2);
+            let a = *ptr.add(off + 3);
+            d3d_ctx.Unmap(&staging, 0);
+            (b, g, r, a)
+        };
+        println!("Rendered center pixel BGRA={:?}", non_black);
+        assert!(non_black.0 > 5 || non_black.1 > 5 || non_black.2 > 5, "Rendered video pixel must be non-black");
+
+        // Mid-playback texture resize (500x900) actually DOWNSCALES 640x360 -> VSR must stay OFF!
+        let tex_tall = make_rt_tex(500, 900);
+        player.set_viewport_size(500, 900);
+        player.sync_vsr();
+        assert!(!player.vsr_active, "downscaled tall viewport must not trigger VSR");
+        assert!(player.render_d3d11_frame(&tex_tall, &d3d_ctx));
+        player.report_d3d11_swap();
+
+        // Still image test
+        let png = dir.join("sample_image.png");
+        player.load_file(&png);
+        for _ in 0..60 {
+            let _ = player.drain_events();
+            if player.poll_render_update() {
+                assert!(player.render_d3d11_frame(&tex_tall, &d3d_ctx));
+                player.report_d3d11_swap();
+            }
+            if player.state.video_w == 1280 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(player.state.is_still_image);
+        assert!(!player.vsr_active);
+
+        // Animated GIF must NOT pollute user loop_file setting!
+        assert!(!player.state.loop_file);
+        let gif = dir.join("sample_anim.gif");
+        player.load_file(&gif);
+        for _ in 0..60 {
+            let _ = player.drain_events();
+            if player.poll_render_update() {
+                assert!(player.render_d3d11_frame(&tex_tall, &d3d_ctx));
+                player.report_d3d11_swap();
+            }
+            if player.state.video_w == 320 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(!player.state.is_still_image);
+        assert!(!player.state.loop_file, "GIF auto-loop must not pollute user loop_file");
+
+        // Drop player BEFORE destroying D3D11 textures/device and HWND (critical lifecycle order!)
+        drop(player);
+        drop(staging);
+        drop(tex_tall);
+        drop(tex_720);
+        drop(d3d_ctx);
+        drop(d3d_dev);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn hdr_and_high_bitdepth_detection() {
+        let mut s = PlaybackState::default();
+        s.video_gamma = "bt.1886".into();
+        s.video_primaries = "bt.709".into();
+        s.video_pixfmt = "d3d11".into();
+        s.video_hw_pixfmt = "nv12".into();
+        assert!(!s.is_hdr_or_high_bitdepth(), "8-bit d3d11/nv12 SDR must allow VSR");
+
+        s.video_hw_pixfmt = "p010".into();
+        assert!(s.is_hdr_or_high_bitdepth(), "10-bit d3d11/p010 must bypass VSR");
+
+        s.video_hw_pixfmt = "nv12".into();
+        s.video_pixfmt = "yuv420p".into();
+        assert!(!s.is_hdr_or_high_bitdepth());
+
+        s.video_pixfmt = "yuv420p10le".into();
+        assert!(s.is_hdr_or_high_bitdepth());
+
+        s.video_pixfmt = "yuv420p".into();
+        s.video_primaries = "bt.2020".into();
+        assert!(s.is_hdr_or_high_bitdepth());
+
+        s.video_primaries = "bt.709".into();
+        s.video_gamma = "pq".into();
+        assert!(s.is_hdr_or_high_bitdepth());
+    }
+
+    #[test]
+    fn metadata_format_helpers() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB (2,048 B)");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.00 MB (5,242,880 B)");
+        assert_eq!(format_bitrate_bps(320_000.0), "320 kbps");
+        assert_eq!(format_bitrate_bps(14_250_000.0), "14.25 Mbps");
+        assert_eq!(format_bitrate_bps(0.0), "");
+        assert_eq!(format_aspect_ratio(1920, 1080), "16:9 (1.78:1)");
+        assert_eq!(format_aspect_ratio(1280, 960), "4:3 (1.33:1)");
+        assert_eq!(format_aspect_ratio(1920, 804), "2.39:1");
+        assert_eq!(format_duration_detail(3661.4), "1:01:01.4");
+        assert_eq!(format_duration_detail(95.2), "01:35.2");
+        assert_eq!(describe_pixel_format_bits("p010"), Some("10-bit 4:2:0"));
+        assert_eq!(describe_pixel_format_bits("nv12"), Some("8-bit 4:2:0"));
+        assert_eq!(describe_hdr_transfer("pq", "bt.2020"), "HDR10 (PQ)");
+        assert_eq!(describe_hdr_transfer("hlg", "bt.2020"), "HLG HDR");
+        assert_eq!(describe_hdr_transfer("bt.1886", "bt.709"), "SDR");
+        assert_eq!(describe_audio_sample_fmt("floatp"), "32-bit 浮動小数点");
+        assert_eq!(describe_audio_sample_fmt("s24"), "24-bit 整数");
+        assert_eq!(describe_channels(2, "stereo"), "2ch (ステレオ)");
+        assert_eq!(describe_channels(6, "5.1"), "6ch (5.1)");
+    }
+}
