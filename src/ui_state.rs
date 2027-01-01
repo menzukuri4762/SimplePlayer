@@ -5,6 +5,7 @@ use crate::config::{
     StartupSizeMode, UiLanguage, UiTheme,
 };
 use crate::metadata::DecodedImage;
+use crate::updater::UpdateStatus;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -141,10 +142,19 @@ pub enum HitId {
     TogglePreventSleep,
     ToggleSmtc,
     ToggleSingleInstance,
+    ToggleAutoCheckUpdates,
+    SettingsCheckUpdates,
+    SettingsApplyUpdate,
+    SettingsSkipUpdate,
+    SettingsOpenReleaseNotes,
     SettingsOpenConfigFile,
     SettingsExportConfig,
     SettingsImportConfig,
     SettingsResetAll,
+    // Subtle in-window update banner
+    UpdateBannerApply,
+    UpdateBannerSkip,
+    UpdateBannerDismiss,
     // Folder playlist panel
     PlaylistClose,
     PlaylistReload,
@@ -312,6 +322,7 @@ pub struct SettingsState {
     pub status_msg: String,
     pub is_registered: bool,
     pub portable_mode: bool,
+    pub update_status: UpdateStatus,
     pub hovered: Option<HitId>,
     pub hits: Vec<HitBox>,
 }
@@ -353,6 +364,7 @@ impl Default for SettingsState {
             status_msg: String::new(),
             is_registered: false,
             portable_mode: true,
+            update_status: UpdateStatus::Idle,
             hovered: None,
             hits: Vec::new(),
         }
@@ -523,9 +535,14 @@ pub struct UiState {
     pub video_bottom_rect: Option<RectF>,
     pub video_thumb_rect: Option<RectF>,
     pub video_toast_rect: Option<RectF>,
+    pub update_banner_rect: Option<RectF>,
     pub hits_chrome: Vec<HitBox>,
     pub hits_bottom: Vec<HitBox>,
     pub hits_main: Vec<HitBox>,
+    pub hits_update_banner: Vec<HitBox>,
+    pub hovered_update_banner: Option<HitId>,
+    pub update_status: UpdateStatus,
+    pub update_banner_dismissed: bool,
     pub context_menu: Option<ContextMenuState>,
     pub settings: SettingsState,
     pub playlist_panel: PlaylistPanelState,
@@ -558,9 +575,14 @@ impl Default for UiState {
             video_bottom_rect: None,
             video_thumb_rect: None,
             video_toast_rect: None,
+            update_banner_rect: None,
             hits_chrome: Vec::new(),
             hits_bottom: Vec::new(),
             hits_main: Vec::new(),
+            hits_update_banner: Vec::new(),
+            hovered_update_banner: None,
+            update_status: UpdateStatus::Idle,
+            update_banner_dismissed: false,
             context_menu: None,
             settings: SettingsState::default(),
             playlist_panel: PlaylistPanelState::default(),
@@ -572,6 +594,23 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// Returns true when the subtle floating update notification banner should be visible.
+    pub fn should_show_update_banner(&self, skipped_version: &str) -> bool {
+        match &self.update_status {
+            UpdateStatus::Available { info, manual } => {
+                if self.update_banner_dismissed {
+                    return false;
+                }
+                if !*manual && !skipped_version.is_empty() && info.version == skipped_version {
+                    return false;
+                }
+                true
+            }
+            UpdateStatus::Downloading { .. } => !self.update_banner_dismissed,
+            UpdateStatus::Applying { .. } => true,
+            _ => false,
+        }
+    }
     pub fn show_toast(&mut self, text: impl Into<String>, enabled: bool) {
         if !enabled {
             return;

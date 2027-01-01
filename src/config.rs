@@ -1116,6 +1116,10 @@ pub struct AppConfig {
     pub slideshow_interval_sec: f64,
     #[serde(default)]
     pub ui_language: UiLanguage,
+    #[serde(default)]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
     pub edge_dblclick_seek: bool,
     pub end_action: EndAction,
     pub startup_size: StartupSizeMode,
@@ -1193,6 +1197,8 @@ impl Default for AppConfig {
             process_loopback: true,
             slideshow_interval_sec: 4.0,
             ui_language: UiLanguage::Japanese,
+            auto_check_updates: false,
+            skipped_update_version: String::new(),
             edge_dblclick_seek: true,
             end_action: EndAction::LoopAll,
             startup_size: StartupSizeMode::RememberLast,

@@ -27,9 +27,10 @@ use crate::smtc::{
 use crate::thumbnail::{ThumbnailService, WM_APP_THUMB_READY};
 use crate::ui_renderer::{
     compute_audio_layout, compute_audio_top_buttons, compute_empty_layout,
-    generate_audio_canvas_bgra, HwndSurface, InWindowGlassCard, UiResources,
+    generate_audio_canvas_bgra, DrawCtx, HwndSurface, InWindowGlassCard, UiResources,
 };
 use crate::ui_state::*;
+use crate::updater::{UpdateController, UpdateStatus, WM_APP_UPDATE_EVENT};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,7 @@ const TIMER_SUBMENU_CLOSE: usize = 7;
 const TIMER_ANIM: usize = 9;
 const TIMER_INFO_REFRESH: usize = 10;
 const TIMER_SLIDESHOW: usize = 11;
+const TIMER_AUTO_UPDATE: usize = 12;
 
 const WM_APP_SYNC_GEOM: u32 = 0x8000 + 103;
 const WM_APP_OPEN_DIALOG: u32 = 0x8000 + 104;
@@ -292,6 +294,7 @@ struct App {
     // Declare `player` strictly before `res` so `mpv_render_context_free` runs before `d3d` drops on unwind!
     player: Option<Player>,
     smtc: Option<SmtcController>,
+    updater: UpdateController,
     res: UiResources,
     config: AppConfig,
     config_path: PathBuf,
@@ -1263,14 +1266,39 @@ impl App {
             None
         };
 
+        let show_upd_banner = !self.ui.settings.open
+            && self.ui.should_show_update_banner(&self.config.skipped_update_version)
+            && (!self.is_fullscreen()
+                || bars_visible
+                || matches!(
+                    self.ui.update_status,
+                    UpdateStatus::Downloading { .. } | UpdateStatus::Applying { .. }
+                ));
+        let update_banner_rect = if show_upd_banner {
+            Some(DrawCtx::compute_update_banner_rect(
+                lw,
+                lh,
+                false,
+                bar_pos,
+                !is_still && bars_visible,
+            ))
+        } else {
+            None
+        };
+
         let toast_txt = self.ui.toast_render_text().map(str::to_string);
         let ta_toast = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
         let ts_toast = self.ui.anim.toast_scale.value;
-        let toast_base_y = if !is_still && bars_visible && bar_pos == ControlBarPosition::Top {
+        let mut toast_base_y = if !is_still && bars_visible && bar_pos == ControlBarPosition::Top {
             142.0
         } else {
             58.0
         };
+        if let Some(br) = update_banner_rect {
+            if (br.y - toast_base_y).abs() < 42.0 {
+                toast_base_y = br.bottom() + 8.0;
+            }
+        }
         let toast_rect = toast_txt.as_ref().map(|txt| {
             let max_tw = (lw - 28.0).clamp(96.0, 360.0);
             let tw_dip = (self.res.measure_text_width(txt, &self.res.fmt_small) + 34.0).clamp(96.0, max_tw);
@@ -1287,10 +1315,14 @@ impl App {
         self.ui.video_bottom_rect = bottom_rect;
         self.ui.video_thumb_rect = thumb_rect;
         self.ui.video_toast_rect = toast_rect;
+        self.ui.update_banner_rect = update_banner_rect;
 
         if !bars_visible {
             self.ui.hits_chrome.clear();
             self.ui.hits_bottom.clear();
+        }
+        if update_banner_rect.is_none() {
+            self.ui.hits_update_banner.clear();
         }
 
         let need_blur = self.config.ui_theme != UiTheme::Solid
@@ -1300,7 +1332,8 @@ impl App {
                 || chrome_rect.is_some()
                 || bottom_rect.is_some()
                 || thumb_rect.is_some()
-                || toast_rect.is_some());
+                || toast_rect.is_some()
+                || update_banner_rect.is_some());
         let dyn_opt = self.config.dynamic_transparency;
         let video_paused = self
             .player
@@ -1516,6 +1549,25 @@ impl App {
                 },
             });
         }
+        if let Some(r) = update_banner_rect {
+            cards.push(InWindowGlassCard {
+                rect_dip: (r.x, r.y, r.w, r.h),
+                params: GlassPassParams {
+                    corner_radius_dip: r.h * 0.5,
+                    style,
+                    theme,
+                    light_backdrop: self.ui.anim.luma_toast.value,
+                    surface_kind: 4,
+                    materialize: 1.0,
+                    opacity: 1.0,
+                    content_scale: 1.0,
+                    cursor_dip: (0.0, 0.0),
+                    cursor_active: 0.0,
+                    press_swell: 0.0,
+                    screen_rect: main_rc,
+                },
+            });
+        }
 
         let Some(player) = self.player.as_ref() else { return };
         let pb = &player.state;
@@ -1618,6 +1670,21 @@ impl App {
                 ctx.with_pill_transform(r, anim_snap.luma_toast.value, ta_toast, ts_toast, |pctx| {
                     pctx.draw_toast_window(r.w, r.h, txt, style);
                 });
+            }
+            if let Some(r) = update_banner_rect {
+                let mut bh = Vec::new();
+                let upd_snap = ui.update_status.clone();
+                let hov_b = ui.hovered_update_banner.clone();
+                ctx.with_pill_transform(r, anim_snap.luma_toast.value, 1.0, 1.0, |pctx| {
+                    pctx.draw_update_banner_pill(r.w, r.h, &upd_snap, cfg.ui_language, style, hov_b.as_ref(), &mut bh);
+                });
+                for hb in &mut bh {
+                    hb.rect.x += r.x;
+                    hb.rect.y += r.y;
+                }
+                ui.hits_update_banner = bh;
+            } else {
+                ui.hits_update_banner.clear();
             }
         });
 
@@ -2134,6 +2201,25 @@ impl App {
             });
         }
 
+        let show_upd_banner = !loading
+            && !self.ui.settings.open
+            && self.ui.should_show_update_banner(&cfg.skipped_update_version);
+        let update_banner_rect = if show_upd_banner {
+            Some(DrawCtx::compute_update_banner_rect(
+                lw,
+                lh,
+                loaded && lh < 320.0,
+                ControlBarPosition::Bottom,
+                true,
+            ))
+        } else {
+            None
+        };
+        self.ui.update_banner_rect = update_banner_rect;
+        if let Some(br) = update_banner_rect {
+            cards.push(make_card(br, br.h * 0.5));
+        }
+
         let capture_rc = if self.ui.settings.open
             || self.ui.playlist_panel.open
             || self.ui.context_menu.is_some()
@@ -2151,6 +2237,7 @@ impl App {
         let ui = &mut self.ui;
         let anim_snap = ui.anim.clone();
         let ok = if loading {
+            ui.hits_update_banner.clear();
             let lay = compute_empty_layout(lw, lh);
             let aot = cfg.always_on_top;
             let settings_open = ui.settings.open;
@@ -2179,6 +2266,21 @@ impl App {
         } else if !loaded {
             self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, _| {
                 ctx.draw_empty_window(w, h, maximized, cfg, ui.hovered_main.as_ref(), &mut ui.hits_main);
+                if let Some(br) = update_banner_rect {
+                    let mut bh = Vec::new();
+                    let upd_snap = ui.update_status.clone();
+                    let hov_b = ui.hovered_update_banner.clone();
+                    ctx.with_pill_transform(br, 0.0, 1.0, 1.0, |pctx| {
+                        pctx.draw_update_banner_pill(br.w, br.h, &upd_snap, cfg.ui_language, cfg.glass_style, hov_b.as_ref(), &mut bh);
+                    });
+                    for hb in &mut bh {
+                        hb.rect.x += br.x;
+                        hb.rect.y += br.y;
+                    }
+                    ui.hits_update_banner = bh;
+                } else {
+                    ui.hits_update_banner.clear();
+                }
             })
         } else if let Some(player) = self.player.as_ref() {
             let pb = &player.state;
@@ -2191,6 +2293,21 @@ impl App {
                     ctx.with_pill_transform(tr, 0.0, ta_toast, ts_toast, |pctx| {
                         pctx.draw_audio_toast_pill(tr.w, tr.h, txt, cfg.glass_style);
                     });
+                }
+                if let Some(br) = update_banner_rect {
+                    let mut bh = Vec::new();
+                    let upd_snap = ui.update_status.clone();
+                    let hov_b = ui.hovered_update_banner.clone();
+                    ctx.with_pill_transform(br, 0.0, 1.0, 1.0, |pctx| {
+                        pctx.draw_update_banner_pill(br.w, br.h, &upd_snap, cfg.ui_language, cfg.glass_style, hov_b.as_ref(), &mut bh);
+                    });
+                    for hb in &mut bh {
+                        hb.rect.x += br.x;
+                        hb.rect.y += br.y;
+                    }
+                    ui.hits_update_banner = bh;
+                } else {
+                    ui.hits_update_banner.clear();
                 }
             })
         } else {
@@ -5062,6 +5179,7 @@ impl App {
             self.config.process_loopback,
             self.config.smtc_enabled,
             self.config.single_instance,
+            self.config.auto_check_updates,
         ]);
         self.ui.anim.settings_scroll_y.snap(self.ui.settings.scroll_y);
         self.ui.settings.scroll_target = self.ui.settings.scroll_y;
@@ -5087,6 +5205,7 @@ impl App {
             HitId::ToggleProcessLoopback => self.config.process_loopback,
             HitId::ToggleSmtc => self.config.smtc_enabled,
             HitId::ToggleSingleInstance => self.config.single_instance,
+            HitId::ToggleAutoCheckUpdates => self.config.auto_check_updates,
             _ => false,
         }
     }
@@ -5171,6 +5290,7 @@ impl App {
         self.ui.settings.confirm_reset_all = false;
         self.ui.settings.is_registered = file_assoc::is_registered_for_current_exe();
         self.ui.settings.portable_mode = self.portable_mode;
+        self.ui.settings.update_status = self.ui.update_status.clone();
         self.ui.settings.status_msg.clear();
 
         let tab_idx = match self.ui.settings.tab {
@@ -5450,6 +5570,24 @@ impl App {
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
+            }
+            HitId::ToggleAutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.ui.anim.set_toggle_target(18, self.config.auto_check_updates);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SettingsCheckUpdates => {
+                self.ui.update_banner_dismissed = false;
+                self.updater.check_now(true, self.portable_mode, exe_dir());
+            }
+            HitId::SettingsApplyUpdate => self.apply_available_update(),
+            HitId::SettingsSkipUpdate => self.skip_available_update(),
+            HitId::SettingsOpenReleaseNotes => {
+                if let UpdateStatus::Available { info, .. } = &self.ui.update_status {
+                    let _ = file_assoc::open_github_release_url(&info.release_url);
+                }
             }
             HitId::SettingsExportConfig => self.request_dialog(PendingDialog::ExportConfig),
             HitId::SettingsImportConfig => self.request_dialog(PendingDialog::ImportConfig),
@@ -6569,8 +6707,86 @@ impl App {
         self.save_config_now();
     }
 
+    fn on_update_event(&mut self) {
+        let status = self.updater.snapshot();
+        if matches!(status, UpdateStatus::Available { manual: true, .. }) {
+            self.ui.update_banner_dismissed = false;
+        }
+        let restart_now = matches!(status, UpdateStatus::ReadyToRestart { .. });
+        self.ui.update_status = status.clone();
+        self.ui.settings.update_status = status;
+        if self.ui.settings.open {
+            self.draw_settings();
+        }
+        if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        } else {
+            self.draw_main_window();
+        }
+        if restart_now && !self.closing {
+            self.save_config_now();
+            unsafe {
+                let _ = PostMessageW(self.main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn apply_available_update(&mut self) {
+        let info = match &self.ui.update_status {
+            UpdateStatus::Available { info, .. } => info.clone(),
+            _ => return,
+        };
+        if !self.config.skipped_update_version.is_empty()
+            && self.config.skipped_update_version == info.version
+        {
+            self.config.skipped_update_version.clear();
+            self.schedule_config_save();
+        }
+        self.ui.update_banner_dismissed = false;
+        self.updater.start_apply(info, exe_dir());
+    }
+
+    fn skip_available_update(&mut self) {
+        let ver = match &self.ui.update_status {
+            UpdateStatus::Available { info, .. } => info.version.clone(),
+            _ => return,
+        };
+        self.config.skipped_update_version = ver.clone();
+        self.ui.update_banner_dismissed = true;
+        self.ui.hovered_update_banner = None;
+        self.ui.hits_update_banner.clear();
+        self.schedule_config_save();
+        let lang = self.config.ui_language;
+        let msg = if is_en(lang) {
+            format!("Skipped v{}", ver)
+        } else {
+            format!("v{} をスキップしました", ver)
+        };
+        self.show_toast(msg);
+        if self.ui.settings.open {
+            self.draw_settings();
+        }
+        if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        } else {
+            self.draw_main_window();
+        }
+    }
+
+    fn dismiss_update_banner(&mut self) {
+        self.ui.update_banner_dismissed = true;
+        self.ui.hovered_update_banner = None;
+        self.ui.hits_update_banner.clear();
+        if self.is_unified_video() && self.is_loaded() {
+            self.draw_video_canvas(false);
+        } else {
+            self.draw_main_window();
+        }
+    }
+
     /// Explicitly terminates libmpv, timers, GPU/DComp surfaces, and workers BEFORE DestroyWindow!
     fn shutdown_engines(&mut self) {
+        self.updater.cancel_and_shutdown();
         self.stop_slideshow();
         self.smtc = None;
         self.set_cursor_hidden(false);
@@ -7004,8 +7220,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             return true;
                         }
                     }
-                    let nh = UiState::hit_test_list(&a.ui.hits_main, dx, dy);
-                    let hov_changed = nh != a.ui.hovered_main;
+                    let nh_upd = UiState::hit_test_list(&a.ui.hits_update_banner, dx, dy);
+                    let upd_hov_changed = nh_upd != a.ui.hovered_update_banner;
+                    a.ui.hovered_update_banner = nh_upd;
+                    let nh = if a.ui.hovered_update_banner.is_some() {
+                        None
+                    } else {
+                        UiState::hit_test_list(&a.ui.hits_main, dx, dy)
+                    };
+                    let hov_changed = upd_hov_changed || nh != a.ui.hovered_main;
                     a.ui.anim.seek_hover_t.set_target(if nh == Some(HitId::SeekBar) || a.ui.dragging_seek { 1.0 } else { 0.0 });
                     a.ui.anim.vol_hover_t.set_target(if nh == Some(HitId::VolumeBar) || a.ui.dragging_volume { 1.0 } else { 0.0 });
                     a.ui.hovered_main = nh;
@@ -7056,7 +7279,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let over_bottom = !a.ui.settings.open
                         && a.ui.overlay_visible
                         && a.ui.video_bottom_rect.map(|r| r.contains(dx, dy)).unwrap_or(false);
-                    let over_any_bar = over_title || over_chrome || over_bottom;
+                    let over_upd = !a.ui.settings.open
+                        && a.ui.update_banner_rect.map(|r| r.contains(dx, dy)).unwrap_or(false);
+                    let over_any_bar = over_title || over_chrome || over_bottom || over_upd;
                     a.ui.mouse_inside_bar = over_any_bar;
 
                     if over_title {
@@ -7069,6 +7294,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
 
                     let mut hov_changed = false;
+                    if over_upd {
+                        let nh = UiState::hit_test_list(&a.ui.hits_update_banner, dx, dy);
+                        hov_changed |= nh != a.ui.hovered_update_banner;
+                        a.ui.hovered_update_banner = nh;
+                    } else if a.ui.hovered_update_banner.take().is_some() {
+                        hov_changed = true;
+                    }
                     if over_chrome {
                         if let Some(r) = a.ui.video_chrome_rect {
                             a.ui.anim.cur_chrome = (dx - r.x, dy - r.y);
@@ -7201,11 +7433,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 a.ui.anim.seek_hover_t.set_target(0.0);
                 a.ui.anim.vol_hover_t.set_target(0.0);
                 if !a.is_loaded() || a.in_audio_layout() {
-                    a.ui.hovered_main = None;
+                    if a.ui.hovered_main.take().is_some() || a.ui.hovered_update_banner.take().is_some() {
+                        a.dirty_main = true;
+                    }
                     a.ensure_anim_timer();
                 } else if a.is_unified_video() {
                     let changed = a.ui.hovered_chrome.take().is_some()
                         || a.ui.hovered_bottom.take().is_some()
+                        || a.ui.hovered_update_banner.take().is_some()
                         || a.ui.seek_hover.active;
                     if a.ui.seek_hover.active {
                         a.ui.seek_hover.active = false;
@@ -7235,6 +7470,19 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let s = a.dpi_scale();
                 let dx = x as f32 / s;
                 let dy = y as f32 / s;
+
+                if let Some(hit) = UiState::hit_test_list(&a.ui.hits_update_banner, dx, dy) {
+                    match hit {
+                        HitId::UpdateBannerApply => a.apply_available_update(),
+                        HitId::UpdateBannerSkip => a.skip_available_update(),
+                        HitId::UpdateBannerDismiss => a.dismiss_update_banner(),
+                        _ => {}
+                    }
+                    return;
+                }
+                if a.ui.update_banner_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
+                    return;
+                }
 
                 if !a.is_loaded() || a.in_audio_layout() {
                     if let Some(hit) = UiState::hit_test_list(&a.ui.hits_main, dx, dy) {
@@ -7374,6 +7622,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let s = a.dpi_scale();
                 let dx = x as f32 / s;
                 let dy = y as f32 / s;
+                if a.ui.update_banner_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
+                    return;
+                }
                 if a.in_audio_layout() {
                     let hit = UiState::hit_test_list(&a.ui.hits_main, dx, dy);
                     if hit.is_some() && !matches!(hit, Some(HitId::AudioVisArea)) {
@@ -7587,6 +7838,10 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             return LRESULT(0);
         }
+        WM_APP_UPDATE_EVENT => {
+            with_app(|a| a.on_update_event());
+            return LRESULT(0);
+        }
         WM_APP_MPV_WAKEUP => {
             with_app(|a| a.on_mpv_events());
             return LRESULT(0);
@@ -7790,6 +8045,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         }
                     });
                 }
+                TIMER_AUTO_UPDATE => {
+                    let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
+                    with_app(|a| {
+                        if a.config.auto_check_updates && !a.closing {
+                            a.updater.check_now(false, a.portable_mode, exe_dir());
+                        }
+                    });
+                }
                 TIMER_VSR_DEBOUNCE => {
                     let _ = KillTimer(hwnd, TIMER_VSR_DEBOUNCE);
                     with_app(|a| {
@@ -7837,8 +8100,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 proceed = true;
                 a.save_window_geometry_to_config();
                 let _ = ShowWindow(a.main_hwnd, SW_HIDE);
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                let watchdog_ms = if a.updater.is_applying() { 6500 } else { 2500 };
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(watchdog_ms));
                     std::process::exit(0);
                 });
                 a.shutdown_engines();
@@ -9496,6 +9760,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         info_surf: HwndSurface::new_composition(info_hwnd),
         res,
         smtc: SmtcController::new(main_hwnd, config.smtc_enabled),
+        updater: UpdateController::new(main_hwnd),
         visualizer: AudioVisualizer::new(config.process_loopback),
         config,
         config_path,
@@ -9626,6 +9891,11 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     with_app(|a| {
         a.sync_floating_geometry_and_draw();
+        if a.config.auto_check_updates {
+            unsafe {
+                let _ = SetTimer(a.main_hwnd, TIMER_AUTO_UPDATE, 1800, None);
+            }
+        }
     });
 
     let mut msg = MSG::default();

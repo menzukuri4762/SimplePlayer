@@ -7,6 +7,9 @@ use crate::metadata::{AudioMeta, DecodedImage};
 use crate::player::PlaybackState;
 use crate::playlist::{Playlist, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
 use crate::ui_state::*;
+use crate::updater::{
+    format_update_error, format_update_summary, UpdateStatus, CURRENT_VERSION,
+};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, PCWSTR};
@@ -4304,6 +4307,167 @@ impl<'a> DrawCtx<'a> {
         self.draw_text(text, &self.res.fmt_small_center, RectF::new(12.0, 0.0, (w - 24.0).max(20.0), h), rgba(1.0, 1.0, 1.0, 0.99));
     }
 
+    /// Computes a subtle, unobtrusive placement for the floating update notification capsule
+    /// that avoids overlapping top chrome pills, bottom control bars, and album artwork.
+    pub fn compute_update_banner_rect(
+        lw: f32,
+        lh: f32,
+        is_audio_compact: bool,
+        bar_pos: ControlBarPosition,
+        bars_visible: bool,
+    ) -> RectF {
+        let h = if is_audio_compact { 34.0 } else { 38.0 };
+        let max_w = if is_audio_compact { 460.0 } else { 420.0 };
+        let w = (lw - 28.0).min(max_w).max(280.0).min((lw - 12.0).max(200.0));
+        let x = (lw - w) * 0.5;
+        let y = if is_audio_compact {
+            (lh - h - 8.0).max(10.0)
+        } else if bars_visible && bar_pos == ControlBarPosition::Top {
+            142.0
+        } else {
+            56.0
+        };
+        RectF::new(x, y, w, h)
+    }
+
+    /// Draws the subtle Liquid Glass update notification pill (`Update` / `Skip` / `×`).
+    pub fn draw_update_banner_pill(
+        &self,
+        w: f32,
+        h: f32,
+        status: &UpdateStatus,
+        lang: UiLanguage,
+        style: GlassStyle,
+        hovered: Option<&HitId>,
+        out_hits: &mut Vec<HitBox>,
+    ) {
+        out_hits.clear();
+        let r = RectF::new(0.0, 0.0, w, h);
+        let rad = h * 0.5;
+        // Subtle frosted scrim keeps labels readable over bright scenes while preserving glass feel
+        let scrim_a = match style {
+            GlassStyle::UltraClear => 0.44,
+            GlassStyle::Clear => 0.54,
+            GlassStyle::Standard => 0.64,
+            GlassStyle::Subtle => 0.74,
+        };
+        unsafe {
+            self.rt.FillRoundedRectangle(&rr(r, rad), self.solid(rgba(0.05, 0.07, 0.12, scrim_a)));
+        }
+        self.draw_liquid_glass_chrome(r, rad, style);
+
+        let cy = h * 0.5;
+        let btn_h = (h - 10.0).clamp(22.0, 26.0);
+        let btn_y = (h - btn_h) * 0.5;
+        let mut rx = w - 8.0;
+
+        // Subtle close ("×") button on far right (dismiss for this session)
+        let close_w = btn_h;
+        rx -= close_w;
+        let r_close = RectF::new(rx, btn_y, close_w, btn_h);
+        if !matches!(status, UpdateStatus::Applying { .. }) {
+            let hov = hovered == Some(&HitId::UpdateBannerDismiss);
+            self.draw_button_bg(r_close, btn_h * 0.5, hov, false, false, false, false);
+            self.draw_icon_close(r_close.x + close_w * 0.5, cy, rgba(0.92, 0.96, 1.0, if hov { 0.98 } else { 0.76 }));
+            out_hits.push(HitBox { id: HitId::UpdateBannerDismiss, rect: r_close });
+            rx -= 5.0;
+        }
+
+        if let UpdateStatus::Available { .. } = status {
+            // "Skip" button
+            let skip_w = if is_en(lang) { 54.0 } else { 66.0 };
+            rx -= skip_w;
+            let r_skip = RectF::new(rx, btn_y, skip_w, btn_h);
+            let hov_skip = hovered == Some(&HitId::UpdateBannerSkip);
+            self.draw_button_bg(r_skip, btn_h * 0.5, hov_skip, false, false, false, true);
+            self.draw_text(
+                tr(lang, "スキップ", "Skip"),
+                &self.res.fmt_small_center,
+                r_skip,
+                rgba(0.94, 0.97, 1.0, 0.92),
+            );
+            out_hits.push(HitBox { id: HitId::UpdateBannerSkip, rect: r_skip });
+            rx -= 5.0;
+
+            // Primary accent "Update" button
+            let upd_w = if is_en(lang) { 64.0 } else { 58.0 };
+            rx -= upd_w;
+            let r_upd = RectF::new(rx, btn_y, upd_w, btn_h);
+            let hov_upd = hovered == Some(&HitId::UpdateBannerApply);
+            self.draw_button_bg(r_upd, btn_h * 0.5, hov_upd, false, true, false, false);
+            self.draw_text(
+                tr(lang, "更新", "Update"),
+                &self.res.fmt_small_center,
+                r_upd,
+                self.primary_btn_text_color(),
+            );
+            out_hits.push(HitBox { id: HitId::UpdateBannerApply, rect: r_upd });
+            rx -= 8.0;
+        } else {
+            rx -= 4.0;
+        }
+
+        // Accent status dot + concise message on left
+        let dot_col = self.active_tint_color();
+        unsafe {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(15.0, cy), radiusX: 3.4, radiusY: 3.4 },
+                self.solid(dot_col),
+            );
+        }
+        let msg = match status {
+            UpdateStatus::Available { info, .. } => {
+                if is_en(lang) {
+                    format!("Update v{} available", info.version)
+                } else {
+                    format!("v{} が利用可能", info.version)
+                }
+            }
+            UpdateStatus::Downloading { info, received, total } => {
+                let pct = if *total > 0 { (*received * 100 / *total).min(100) } else { 0 };
+                if is_en(lang) {
+                    format!("Downloading v{} · {}%", info.version, pct)
+                } else {
+                    format!("v{} を取得中 · {}%", info.version, pct)
+                }
+            }
+            UpdateStatus::Applying { info } => {
+                if is_en(lang) {
+                    format!("Applying v{}...", info.version)
+                } else {
+                    format!("v{} を適用中...", info.version)
+                }
+            }
+            _ => String::new(),
+        };
+        let text_x = 25.0;
+        let text_w = (rx - text_x).max(0.0);
+        if text_w >= 16.0 {
+            let disp = self.res.middle_ellipsis(&msg, text_w, &self.res.fmt_small);
+            self.draw_text(
+                &disp,
+                &self.res.fmt_small,
+                RectF::new(text_x, 0.0, text_w, h),
+                rgba(0.98, 0.99, 1.0, 0.96),
+            );
+        }
+
+        // Slim bottom progress line during download
+        if let UpdateStatus::Downloading { received, total, .. } = status {
+            let frac = if *total > 0 {
+                (*received as f32 / *total as f32).clamp(0.03, 1.0)
+            } else {
+                0.25
+            };
+            let track_x = 18.0;
+            let track_w = (w - 36.0).max(24.0);
+            let bar_r = RectF::new(track_x, h - 3.5, track_w * frac, 2.2);
+            unsafe {
+                self.rt.FillRoundedRectangle(&rr(bar_r, 1.1), self.solid(self.active_tint_color()));
+            }
+        }
+    }
+
     // =========================================================================
     // 7. INDEPENDENT GLASS CONTEXT MENU & SUBMENU
     // =========================================================================
@@ -5096,6 +5260,7 @@ impl<'a> DrawCtx<'a> {
             HitId::ToggleProcessLoopback => 15,
             HitId::ToggleSmtc => 16,
             HitId::ToggleSingleInstance => 17,
+            HitId::ToggleAutoCheckUpdates => 18,
             _ => 23,
         }
     }
@@ -6008,7 +6173,7 @@ impl<'a> DrawCtx<'a> {
         let lang = cfg.ui_language;
         let total_ext = VIDEO_EXTENSIONS.len() + AUDIO_EXTENSIONS.len() + IMAGE_EXTENSIONS.len();
         let status_extra = if st.status_msg.is_empty() { 0.0 } else { 14.0 };
-        let content_h = 656.0 + status_extra;
+        let content_h = 842.0 + status_extra;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -6178,6 +6343,222 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "動画再生中は画面消灯とシステムスリープを抑止", "Keep display and system awake during video playback"),
             cfg.prevent_sleep, HitId::TogglePreventSleep, body, st,
         );
+
+        let upd_hdr = if is_en(lang) {
+            format!("Updates · v{}", CURRENT_VERSION)
+        } else {
+            format!("アップデート · v{}", CURRENT_VERSION)
+        };
+        y = self.draw_settings_section_header(x, y, row_w, &upd_hdr, true, body);
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "起動時に自動で更新を確認", "Check for Updates on Startup"),
+            tr(lang, "オフのときは自動のネットワーク通信を行いません", "When off, no background network checks are made"),
+            cfg.auto_check_updates, HitId::ToggleAutoCheckUpdates, body, st,
+        );
+
+        // Update actions row
+        let upd_row = RectF::new(x, y, row_w, 30.0);
+        if upd_row.intersect(body).is_some() {
+            let is_checking = matches!(st.update_status, UpdateStatus::Checking { .. });
+            let is_busy = matches!(
+                st.update_status,
+                UpdateStatus::Checking { .. }
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Applying { .. }
+                    | UpdateStatus::ReadyToRestart { .. }
+            );
+            let chk_w = if is_en(lang) { 104.0 } else { 106.0 };
+            let r_chk = RectF::new(x, y, chk_w, 30.0);
+            self.draw_button_bg(
+                r_chk,
+                15.0,
+                !is_busy && st.hovered == Some(HitId::SettingsCheckUpdates),
+                false,
+                false,
+                false,
+                true,
+            );
+            let chk_lbl = if is_checking {
+                tr(lang, "確認中...", "Checking...")
+            } else {
+                tr(lang, "今すぐ確認", "Check Now")
+            };
+            self.draw_text(
+                chk_lbl,
+                &self.res.fmt_small_center,
+                r_chk,
+                if is_busy { rgba(0.84, 0.88, 0.94, 0.56) } else { rgba(0.96, 0.98, 1.0, 0.96) },
+            );
+            if !is_busy {
+                if let Some(v) = r_chk.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::SettingsCheckUpdates, rect: v });
+                }
+            }
+
+            let mut bx = r_chk.right() + 8.0;
+            match &st.update_status {
+                UpdateStatus::Available { .. } => {
+                    let apply_w = if is_en(lang) { 132.0 } else { 126.0 };
+                    let r_app = RectF::new(bx, y, apply_w, 30.0);
+                    self.draw_button_bg(
+                        r_app,
+                        15.0,
+                        st.hovered == Some(HitId::SettingsApplyUpdate),
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    self.draw_text(
+                        tr(lang, "更新して再起動", "Update & Restart"),
+                        &self.res.fmt_small_center,
+                        r_app,
+                        self.primary_btn_text_color(),
+                    );
+                    if let Some(v) = r_app.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::SettingsApplyUpdate, rect: v });
+                    }
+                    bx = r_app.right() + 8.0;
+
+                    let skip_w = if is_en(lang) { 96.0 } else { 90.0 };
+                    let r_skp = RectF::new(bx, y, skip_w, 30.0);
+                    self.draw_button_bg(
+                        r_skp,
+                        15.0,
+                        st.hovered == Some(HitId::SettingsSkipUpdate),
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                    self.draw_text(
+                        tr(lang, "スキップ", "Skip Version"),
+                        &self.res.fmt_small_center,
+                        r_skp,
+                        rgba(0.95, 0.97, 1.0, 0.94),
+                    );
+                    if let Some(v) = r_skp.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::SettingsSkipUpdate, rect: v });
+                    }
+                    bx = r_skp.right() + 8.0;
+
+                    let notes_w = (row_w - (bx - x)).clamp(52.0, 76.0);
+                    if bx + notes_w <= x + row_w + 1.0 {
+                        let r_nt = RectF::new(bx, y, notes_w, 30.0);
+                        self.draw_button_bg(
+                            r_nt,
+                            15.0,
+                            st.hovered == Some(HitId::SettingsOpenReleaseNotes),
+                            false,
+                            false,
+                            false,
+                            true,
+                        );
+                        self.draw_text(
+                            tr(lang, "詳細", "Notes"),
+                            &self.res.fmt_small_center,
+                            r_nt,
+                            rgba(0.92, 0.96, 1.0, 0.90),
+                        );
+                        if let Some(v) = r_nt.intersect(body) {
+                            st.hits.push(HitBox { id: HitId::SettingsOpenReleaseNotes, rect: v });
+                        }
+                    }
+                }
+                UpdateStatus::Downloading { received, total, .. } => {
+                    let bar_w = (x + row_w - bx).max(60.0);
+                    let bar_bg = RectF::new(bx, y + 11.0, bar_w, 8.0);
+                    self.draw_recessed_well(bar_bg, 4.0);
+                    let frac = if *total > 0 {
+                        (*received as f32 / *total as f32).clamp(0.03, 1.0)
+                    } else {
+                        0.25
+                    };
+                    let fill_r = RectF::new(bar_bg.x, bar_bg.y, (bar_bg.w * frac).max(8.0), bar_bg.h);
+                    unsafe {
+                        self.rt.FillRoundedRectangle(&rr(fill_r, 4.0), self.solid(self.active_tint_color()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        y += 36.0;
+
+        // Update status line
+        let upd_stat_r = RectF::new(x, y, row_w, 20.0);
+        if upd_stat_r.intersect(body).is_some() {
+            let (stat_txt, stat_col) = match &st.update_status {
+                UpdateStatus::Idle => {
+                    if !cfg.skipped_update_version.is_empty() {
+                        let s = if is_en(lang) {
+                            format!("Skipped v{} (click Check Now to view again)", cfg.skipped_update_version)
+                        } else {
+                            format!("v{} をスキップ中（「今すぐ確認」で再表示できます）", cfg.skipped_update_version)
+                        };
+                        (s, rgba(0.84, 0.89, 0.96, 0.82))
+                    } else {
+                        let s = tr(
+                            lang,
+                            "GitHub Releases から最新版の有無を確認できます",
+                            "Check GitHub Releases for newer versions",
+                        )
+                        .to_string();
+                        (s, rgba(0.84, 0.89, 0.96, 0.80))
+                    }
+                }
+                UpdateStatus::Checking { .. } => (
+                    tr(lang, "GitHub で最新版を確認中...", "Checking GitHub Releases...").to_string(),
+                    rgba(0.86, 0.92, 1.0, 0.90),
+                ),
+                UpdateStatus::UpToDate => (
+                    if is_en(lang) {
+                        format!("Up to date (v{})", CURRENT_VERSION)
+                    } else {
+                        format!("最新バージョンです (v{})", CURRENT_VERSION)
+                    },
+                    rgba(0.68, 0.95, 0.78, 0.96),
+                ),
+                UpdateStatus::Available { info, .. } => {
+                    let t = self.active_tint_color();
+                    let bright_tint = rgba(
+                        (t.r + (1.0 - t.r) * 0.34).min(1.0),
+                        (t.g + (1.0 - t.g) * 0.34).min(1.0),
+                        (t.b + (1.0 - t.b) * 0.34).min(1.0),
+                        0.98,
+                    );
+                    (format_update_summary(lang, info), bright_tint)
+                }
+                UpdateStatus::Downloading { info, received, total } => {
+                    let pct = if *total > 0 { (*received * 100 / *total).min(100) } else { 0 };
+                    let s = if is_en(lang) {
+                        format!("Downloading {} ({}%)...", info.asset_name, pct)
+                    } else {
+                        format!("{} をダウンロード中 ({}%)...", info.asset_name, pct)
+                    };
+                    (s, rgba(0.88, 0.94, 1.0, 0.95))
+                }
+                UpdateStatus::Applying { .. } => (
+                    tr(lang, "SHA-256 を検証して更新を適用しています...", "Verifying SHA-256 and applying update...").to_string(),
+                    rgba(0.88, 0.94, 1.0, 0.95),
+                ),
+                UpdateStatus::ReadyToRestart { version } => (
+                    if is_en(lang) {
+                        format!("Updated to v{}. Restarting...", version)
+                    } else {
+                        format!("v{} へ更新しました。再起動しています...", version)
+                    },
+                    rgba(0.68, 0.95, 0.78, 0.98),
+                ),
+                UpdateStatus::Error { code, detail, .. } => (
+                    format_update_error(lang, *code, detail),
+                    rgba(1.0, 0.78, 0.56, 0.96),
+                ),
+            };
+            let disp = self.res.middle_ellipsis(&stat_txt, row_w, &self.res.fmt_small);
+            self.draw_text(&disp, &self.res.fmt_small, upd_stat_r, stat_col);
+        }
+        y += 28.0;
 
         let mode_str = if st.portable_mode {
             tr(lang, "設定ファイル（ポータブル）", "Configuration File (Portable)")
@@ -8295,6 +8676,68 @@ mod ui_snapshot_tests {
                 ctx.draw_image_bottom_capsule(w, h, &pb, cfg.glass_style, false, true, true, true, &mut ui);
             });
             c.save(&out_dir.join("37_image_bar_tools.png"));
+        }
+
+        // 38. Settings -> General tab showing Updates section with available v0.3.0 update
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::AppsAndFiles;
+            st.scroll_y = 320.0;
+            st.scroll_target = 320.0;
+            st.update_status = UpdateStatus::Available {
+                info: crate::updater::UpdateInfo {
+                    version: "0.3.0".into(),
+                    tag: "v0.3.0".into(),
+                    release_url: "https://github.com/menzukuri4762/SimplePlayer/releases/tag/v0.3.0".into(),
+                    download_url: "https://github.com/menzukuri4762/SimplePlayer/releases/download/v0.3.0/simpleplayer.exe".into(),
+                    asset_name: "simpleplayer.exe".into(),
+                    expected_sha256: "0".repeat(64),
+                    asset_size: 2_380_000,
+                    kind: crate::updater::UpdateKind::PortableExeOnly,
+                    manifest: None,
+                },
+                manual: true,
+            };
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &cfg, cfg_path, &mut st);
+            });
+            c.save(&out_dir.join("38_settings_updates.png"));
+        }
+
+        // 39. Subtle floating update notification pill over video scene
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 630, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let upd_status = UpdateStatus::Available {
+                info: crate::updater::UpdateInfo {
+                    version: "0.3.0".into(),
+                    tag: "v0.3.0".into(),
+                    release_url: "https://github.com/menzukuri4762/SimplePlayer/releases/tag/v0.3.0".into(),
+                    download_url: "https://github.com/menzukuri4762/SimplePlayer/releases/download/v0.3.0/simpleplayer.exe".into(),
+                    asset_name: "simpleplayer.exe".into(),
+                    expected_sha256: "0".repeat(64),
+                    asset_size: 2_380_000,
+                    kind: crate::updater::UpdateKind::PortableExeOnly,
+                    manifest: None,
+                },
+                manual: false,
+            };
+            let br = DrawCtx::compute_update_banner_rect(1120.0, 630.0, false, ControlBarPosition::Bottom, true);
+            let mut banner_hits = Vec::new();
+            c.blit_glass_window(14.0, 12.0, 260.0, 36.0, 18.0, |ctx, w, h, _| {
+                ctx.draw_top_title_pill(w, h, "Never Gonna Give You Up.mp4", "", cfg.glass_style);
+            });
+            c.blit_glass_window(1120.0 - 188.0 - 14.0, 12.0, 188.0, 36.0, 18.0, |ctx, w, h, _| {
+                let mut ch = Vec::new();
+                ctx.draw_top_chrome_pill(w, h, false, false, false, cfg.glass_style, None, &mut ch);
+            });
+            c.blit_glass_window(br.x, br.y, br.w, br.h, br.h * 0.5, |ctx, w, h, _| {
+                ctx.draw_update_banner_pill(w, h, &upd_status, cfg.ui_language, cfg.glass_style, None, &mut banner_hits);
+            });
+            c.save(&out_dir.join("39_update_banner_subtle.png"));
         }
 
         unsafe { CoUninitialize(); }

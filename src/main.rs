@@ -18,6 +18,7 @@ mod smtc;
 mod thumbnail;
 mod ui_renderer;
 mod ui_state;
+mod updater;
 
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
@@ -115,10 +116,12 @@ fn main() {
     let mut do_register = false;
     let mut do_unregister = false;
     let mut force_new_window = false;
+    let mut updated_from_pid: Option<u32> = None;
     let mut literal_paths = false;
     let mut open_files = Vec::new();
 
-    for arg in std::env::args_os().skip(1) {
+    let mut args_iter = std::env::args_os().skip(1);
+    while let Some(arg) = args_iter.next() {
         if !literal_paths {
             if let Some(s) = arg.to_str() {
                 match s {
@@ -131,6 +134,15 @@ fn main() {
                         continue;
                     }
                     "--new-window" => {
+                        force_new_window = true;
+                        continue;
+                    }
+                    "--updated-from" => {
+                        if let Some(pid_arg) = args_iter.next() {
+                            if let Some(pid_num) = pid_arg.to_str().and_then(|v| v.parse::<u32>().ok()) {
+                                updated_from_pid = Some(pid_num);
+                            }
+                        }
                         force_new_window = true;
                         continue;
                     }
@@ -147,6 +159,12 @@ fn main() {
             }
         }
         open_files.push(PathBuf::from(arg));
+    }
+
+    if let Some(old_pid) = updated_from_pid {
+        updater::wait_for_old_process_and_cleanup(old_pid, &config::exe_dir());
+    } else {
+        updater::cleanup_old_update_files(&config::exe_dir());
     }
 
     if do_register {

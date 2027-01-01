@@ -374,6 +374,26 @@ pub fn open_config_file_in_shell(path: &std::path::Path) -> bool {
     }
 }
 
+/// Safely opens a verified GitHub Releases URL for this repository in the default browser.
+pub fn open_github_release_url(url: &str) -> bool {
+    if !crate::updater::is_valid_github_release_page(url) {
+        return false;
+    }
+    let op = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        let rc = ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (rc.0 as isize) > 32
+    }
+}
+
 fn notify_shell() {
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
