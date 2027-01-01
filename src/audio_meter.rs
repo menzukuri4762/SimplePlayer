@@ -4,18 +4,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID};
+use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eMultimedia, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
+};
+use windows::Win32::System::Variant::VT_BLOB;
 
 pub const VIS_BAR_COUNT: usize = 36;
 pub const VIS_WAVE_SAMPLES: usize = 128;
@@ -44,30 +54,35 @@ impl Drop for DoneGuard {
 struct LoopbackBuffer {
     samples: VecDeque<f32>,
     sample_rate: u32,
+    is_process_scoped: bool,
     last_write: Instant,
 }
 
 struct LoopbackCapture {
     buf: Arc<Mutex<LoopbackBuffer>>,
     active: Arc<(Mutex<bool>, Condvar)>,
+    process_scoped: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LoopbackCapture {
-    fn new() -> Self {
+    fn new(pid: u32, process_scoped_init: bool) -> Self {
         let buf = Arc::new(Mutex::new(LoopbackBuffer {
             samples: VecDeque::with_capacity(RING_CAP),
             sample_rate: 48_000,
+            is_process_scoped: false,
             last_write: Instant::now() - Duration::from_secs(5),
         }));
         let active = Arc::new((Mutex::new(false), Condvar::new()));
+        let process_scoped = Arc::new(AtomicBool::new(process_scoped_init));
         let shutdown = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let buf_w = Arc::clone(&buf);
         let active_w = Arc::clone(&active);
+        let proc_w = Arc::clone(&process_scoped);
         let shut_w = Arc::clone(&shutdown);
         let done_w = Arc::clone(&done);
 
@@ -75,7 +90,9 @@ impl LoopbackCapture {
             .name("sp-loopback".into())
             .spawn(move || {
                 let _done = DoneGuard(done_w);
-                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                // MTA is required by ActivateAudioInterfaceAsync (Win10 2004+ Process Loopback)
+                // and also works cleanly with standard IMMDeviceEnumerator / IAudioClient.
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 loop {
                     // Sleep cleanly at 0% CPU when visualizer doesn't need real PCM samples
                     {
@@ -100,8 +117,8 @@ impl LoopbackCapture {
                         }
                     }
 
-                    // Run WASAPI loopback while active; gracefully exit inner loop on device switch or disable
-                    run_loopback_session(&buf_w, &active_w.0, &shut_w);
+                    // Run WASAPI loopback (process-scoped when enabled & supported, with system fallback)
+                    run_loopback_session(&buf_w, &active_w.0, &proc_w, pid, &shut_w);
                     if !shut_w.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(80));
                     }
@@ -115,10 +132,15 @@ impl LoopbackCapture {
         Self {
             buf,
             active,
+            process_scoped,
             shutdown,
             done,
             thread,
         }
+    }
+
+    fn set_process_scoped(&self, enable: bool) {
+        self.process_scoped.store(enable, Ordering::Release);
     }
 
     fn set_active(&self, enable: bool) {
@@ -131,7 +153,7 @@ impl LoopbackCapture {
         }
     }
 
-    fn copy_recent(&self, out: &mut [f32; FFT_SIZE]) -> Option<u32> {
+    fn copy_recent(&self, out: &mut [f32; FFT_SIZE]) -> Option<(u32, bool)> {
         let g = self.buf.lock().ok()?;
         if g.samples.len() < FFT_SIZE || g.last_write.elapsed().as_millis() > 250 {
             return None;
@@ -140,7 +162,7 @@ impl LoopbackCapture {
         for (i, dst) in out.iter_mut().enumerate() {
             *dst = g.samples[start + i];
         }
-        Some(g.sample_rate)
+        Some((g.sample_rate, g.is_process_scoped))
     }
 
     fn shutdown_bounded(&mut self, timeout_ms: u64) {
@@ -191,81 +213,274 @@ impl Drop for LoopbackCapture {
     }
 }
 
+/// ABI-exact stack-backed `VT_BLOB` PROPVARIANT that intentionally skips `PropVariantClear`
+/// so stack memory (`AUDIOCLIENT_ACTIVATION_PARAMS`) is never passed to `CoTaskMemFree`.
+#[repr(C)]
+struct RawPropVariantBlob {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    cb_size: u32,
+    _pad: u32,
+    p_blob_data: *mut u8,
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ProcessLoopbackActivationHandler {
+    done_event: HANDLE,
+}
+
+impl IAgileObject_Impl for ProcessLoopbackActivationHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackActivationHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            let _ = SetEvent(self.done_event);
+        }
+        Ok(())
+    }
+}
+
+/// Attempts Windows 10 2004+ / Windows 11 Process-Scoped WASAPI Loopback capturing only
+/// audio produced by `target_pid` (and its child tree). Returns `None` on unsupported OS builds.
+unsafe fn activate_process_loopback_client(target_pid: u32) -> Option<IAudioClient> {
+    let ev = CreateEventW(None, false, false, None).ok()?;
+    let handler: IActivateAudioInterfaceCompletionHandler =
+        ProcessLoopbackActivationHandler { done_event: ev }.into();
+    let mut act_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: target_pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let raw_pv = RawPropVariantBlob {
+        vt: VT_BLOB.0,
+        reserved1: 0,
+        reserved2: 0,
+        reserved3: 0,
+        cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        _pad: 0,
+        p_blob_data: &mut act_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
+    };
+    let op = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        &IAudioClient::IID,
+        Some(&raw_pv as *const RawPropVariantBlob as *const PROPVARIANT),
+        &handler,
+    )
+    .ok();
+    let client = if let Some(op) = op {
+        let wait_rc = WaitForSingleObject(ev, 2000);
+        if wait_rc.0 == 0 {
+            let mut hr = HRESULT(0);
+            let mut unk = None;
+            if op.GetActivateResult(&mut hr, &mut unk).is_ok() && hr.is_ok() {
+                unk.and_then(|u| u.cast::<IAudioClient>().ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _ = CloseHandle(ev);
+    client
+}
+
+/// Activates and initializes a Windows 10 2004+ / Windows 11 Process-Scoped WASAPI Loopback
+/// client using `AUDCLNT_STREAMFLAGS_LOOPBACK` (without `AUTOCONVERTPCM`, which process loopback
+/// rejects with `E_INVALIDARG`). Returns `None` if activation or initialization fails so the caller
+/// falls back seamlessly to default-endpoint loopback.
+unsafe fn try_init_process_loopback(
+    target_pid: u32,
+) -> Option<(IAudioClient, bool, u16, usize, u32, Option<HANDLE>)> {
+    let sr = 48_000u32;
+    let channels = 2u16;
+    let configs: &[(bool, u16, bool)] = &[
+        (true, 32, true),   // 48 kHz stereo float32 + EVENTCALLBACK
+        (false, 16, true),  // 48 kHz stereo PCM16 + EVENTCALLBACK (MS ApplicationLoopback sample format)
+        (true, 32, false),  // 48 kHz stereo float32 polling
+        (false, 16, false), // 48 kHz stereo PCM16 polling
+    ];
+    for &(is_float, bits, use_event) in configs {
+        let client = activate_process_loopback_client(target_pid)?;
+        let bytes_per_sample = (bits / 8) as u16;
+        let block_align = channels * bytes_per_sample;
+        let wfx = WAVEFORMATEX {
+            wFormatTag: if is_float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM },
+            nChannels: channels,
+            nSamplesPerSec: sr,
+            nAvgBytesPerSec: sr * block_align as u32,
+            nBlockAlign: block_align,
+            wBitsPerSample: bits,
+            cbSize: 0,
+        };
+        let flags = if use_event {
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        } else {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+        };
+        // Process loopback uses hnsBufferDuration = 0 in Microsoft's ApplicationLoopback reference.
+        if client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, None)
+            .is_ok()
+        {
+            if use_event {
+                if let Ok(ev) = CreateEventW(None, false, false, None) {
+                    if client.SetEventHandle(ev).is_ok() {
+                        return Some((client, is_float, bits, channels as usize, sr, Some(ev)));
+                    }
+                    let _ = CloseHandle(ev);
+                }
+            } else {
+                return Some((client, is_float, bits, channels as usize, sr, None));
+            }
+        }
+    }
+    None
+}
+
 fn run_loopback_session(
     buf: &Mutex<LoopbackBuffer>,
     active_flag: &Mutex<bool>,
+    process_scoped: &AtomicBool,
+    pid: u32,
     shutdown: &AtomicBool,
 ) {
     unsafe {
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return;
+        let want_process = process_scoped.load(Ordering::Acquire);
+        let proc_init = if want_process {
+            try_init_process_loopback(pid)
+        } else {
+            None
         };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return;
-        };
-        let Ok(client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
-            return;
-        };
-        let Ok(fmt_ptr) = client.GetMixFormat() else {
-            return;
-        };
-        let fmt = *fmt_ptr;
-        let is_float;
-        let bits = fmt.wBitsPerSample;
-        let ch = fmt.nChannels.max(1) as usize;
-        let sample_rate = fmt.nSamplesPerSec.max(8_000);
-        if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-            is_float = true;
-        } else if fmt.wFormatTag == WAVE_FORMAT_PCM {
-            is_float = false;
-        } else if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
-            let ext = *(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
-            let sub = ext.SubFormat;
-            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+
+        let (client, is_float, bits, ch, sample_rate, event_handle, is_proc_active) =
+            if let Some((c, flt, b, chn, sr, ev)) = proc_init {
+                (c, flt, b, chn, sr, ev, true)
+            } else {
+            // Standard default-endpoint loopback (used when process loopback is disabled or OS unsupported)
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return;
+            };
+            let Ok(client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
+                return;
+            };
+            let Ok(fmt_ptr) = client.GetMixFormat() else {
+                return;
+            };
+            let fmt = *fmt_ptr;
+            let is_float;
+            let bits = fmt.wBitsPerSample;
+            let ch = fmt.nChannels.max(1) as usize;
+            let sample_rate = fmt.nSamplesPerSec.max(8_000);
+            if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
                 is_float = true;
-            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            } else if fmt.wFormatTag == WAVE_FORMAT_PCM {
                 is_float = false;
+            } else if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+                let ext = *(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
+                let sub = ext.SubFormat;
+                if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    is_float = true;
+                } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                    is_float = false;
+                } else {
+                    CoTaskMemFree(Some(fmt_ptr as *const _));
+                    return;
+                }
             } else {
                 CoTaskMemFree(Some(fmt_ptr as *const _));
                 return;
             }
-        } else {
-            CoTaskMemFree(Some(fmt_ptr as *const _));
-            return;
-        }
-        let supported_fmt = (is_float && bits == 32)
-            || (!is_float && (bits == 16 || bits == 24 || bits == 32));
-        if !supported_fmt {
-            CoTaskMemFree(Some(fmt_ptr as *const _));
-            return;
-        }
+            let supported_fmt = (is_float && bits == 32)
+                || (!is_float && (bits == 16 || bits == 24 || bits == 32));
+            if !supported_fmt {
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return;
+            }
 
-        let init_ok = client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                400_000, // 40ms low-latency buffer
-                0,
-                fmt_ptr as *const WAVEFORMATEX,
-                None,
-            )
-            .is_ok();
-        CoTaskMemFree(Some(fmt_ptr as *const _));
-        if !init_ok {
-            return;
-        }
+            let mut ev_opt: Option<HANDLE> = None;
+            let ev_init_ok = if let Ok(ev) = CreateEventW(None, false, false, None) {
+                if client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        400_000,
+                        0,
+                        fmt_ptr as *const WAVEFORMATEX,
+                        None,
+                    )
+                    .is_ok()
+                {
+                    if client.SetEventHandle(ev).is_ok() {
+                        ev_opt = Some(ev);
+                        true
+                    } else {
+                        let _ = CloseHandle(ev);
+                        false
+                    }
+                } else {
+                    let _ = CloseHandle(ev);
+                    false
+                }
+            } else {
+                false
+            };
+
+            let init_ok = ev_init_ok
+                || client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        400_000,
+                        0,
+                        fmt_ptr as *const WAVEFORMATEX,
+                        None,
+                    )
+                    .is_ok();
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+            if !init_ok {
+                if let Some(ev) = ev_opt {
+                    let _ = CloseHandle(ev);
+                }
+                return;
+            }
+            (client, is_float, bits, ch, sample_rate, ev_opt, false)
+        };
+
         let Ok(cap): Result<IAudioCaptureClient, _> = client.GetService() else {
+            if let Some(ev) = event_handle {
+                let _ = CloseHandle(ev);
+            }
             return;
         };
         if client.Start().is_err() {
+            if let Some(ev) = event_handle {
+                let _ = CloseHandle(ev);
+            }
             return;
         }
 
         let mut tmp_mono = Vec::with_capacity(512);
         while !shutdown.load(Ordering::Acquire) {
-            if !active_flag.lock().map(|g| *g).unwrap_or(false) {
+            if !active_flag.lock().map(|g| *g).unwrap_or(false)
+                || process_scoped.load(Ordering::Acquire) != want_process
+            {
                 break;
             }
             tmp_mono.clear();
@@ -289,39 +504,53 @@ fn run_loopback_session(
                     break;
                 }
                 if frames_read > 0 {
+                    let bytes_per_sample = (bits / 8) as usize;
+                    let total_bytes = (frames_read as usize)
+                        .checked_mul(ch)
+                        .and_then(|v| v.checked_mul(bytes_per_sample));
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
                         tmp_mono.extend(std::iter::repeat(0.0_f32).take(frames_read as usize));
-                    } else if is_float && bits == 32 {
-                        let total = frames_read as usize * ch;
-                        let slice = std::slice::from_raw_parts(data_ptr as *const f32, total);
-                        for f in slice.chunks_exact(ch) {
-                            let sum: f32 = f.iter().copied().sum();
-                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
-                        }
-                    } else if !is_float && bits == 16 {
-                        let total = frames_read as usize * ch;
-                        let slice = std::slice::from_raw_parts(data_ptr as *const i16, total);
-                        for f in slice.chunks_exact(ch) {
-                            let sum: f32 = f.iter().map(|&s| s as f32 / 32768.0).sum();
-                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
-                        }
-                    } else if !is_float && bits == 24 {
-                        let total = frames_read as usize * ch * 3;
-                        let slice = std::slice::from_raw_parts(data_ptr as *const u8, total);
-                        for f in slice.chunks_exact(ch * 3) {
-                            let mut sum = 0.0_f32;
-                            for c in f.chunks_exact(3) {
-                                let v = (c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i8 as i32) << 16);
-                                sum += v as f32 / 8_388_608.0;
+                    } else if let Some(total_bytes) = total_bytes {
+                        // Read raw bytes and decode via `from_ne_bytes` to avoid unaligned pointer cast UB.
+                        let bytes = std::slice::from_raw_parts(data_ptr as *const u8, total_bytes);
+                        if is_float && bits == 32 {
+                            for frame in bytes.chunks_exact(ch * 4) {
+                                let mut sum = 0.0_f32;
+                                for c in frame.chunks_exact(4) {
+                                    let s = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                                    if s.is_finite() {
+                                        sum += s;
+                                    }
+                                }
+                                tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
                             }
-                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
-                        }
-                    } else if !is_float && bits == 32 {
-                        let total = frames_read as usize * ch;
-                        let slice = std::slice::from_raw_parts(data_ptr as *const i32, total);
-                        for f in slice.chunks_exact(ch) {
-                            let sum: f32 = f.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
-                            tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                        } else if !is_float && bits == 16 {
+                            for frame in bytes.chunks_exact(ch * 2) {
+                                let mut sum = 0.0_f32;
+                                for c in frame.chunks_exact(2) {
+                                    let s = i16::from_ne_bytes([c[0], c[1]]);
+                                    sum += s as f32 / 32768.0;
+                                }
+                                tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                            }
+                        } else if !is_float && bits == 24 {
+                            for frame in bytes.chunks_exact(ch * 3) {
+                                let mut sum = 0.0_f32;
+                                for c in frame.chunks_exact(3) {
+                                    let v = (c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i8 as i32) << 16);
+                                    sum += v as f32 / 8_388_608.0;
+                                }
+                                tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                            }
+                        } else if !is_float && bits == 32 {
+                            for frame in bytes.chunks_exact(ch * 4) {
+                                let mut sum = 0.0_f32;
+                                for c in frame.chunks_exact(4) {
+                                    let s = i32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                                    sum += s as f32 / 2_147_483_648.0;
+                                }
+                                tmp_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+                            }
                         }
                     }
                 }
@@ -337,6 +566,7 @@ fn run_loopback_session(
             if !tmp_mono.is_empty() {
                 if let Ok(mut g) = buf.lock() {
                     g.sample_rate = sample_rate;
+                    g.is_process_scoped = is_proc_active;
                     g.last_write = Instant::now();
                     for &s in &tmp_mono {
                         if g.samples.len() >= RING_CAP {
@@ -349,9 +579,16 @@ fn run_loopback_session(
             if dev_err {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if let Some(ev) = event_handle {
+                let _ = WaitForSingleObject(ev, 30);
+            } else {
+                std::thread::sleep(Duration::from_millis(16));
+            }
         }
         let _ = client.Stop();
+        if let Some(ev) = event_handle {
+            let _ = CloseHandle(ev);
+        }
     }
 }
 
@@ -431,13 +668,14 @@ pub struct AudioVisualizer {
 }
 
 impl AudioVisualizer {
-    pub fn new() -> Self {
+    pub fn new(process_loopback: bool) -> Self {
+        let pid = unsafe { GetCurrentProcessId() };
         Self {
             meter: None,
-            loopback: LoopbackCapture::new(),
+            loopback: LoopbackCapture::new(pid, process_loopback),
             last_probe: Instant::now() - Duration::from_secs(5),
             silent_since: None,
-            pid: unsafe { GetCurrentProcessId() },
+            pid,
             history: [0.0; VIS_BAR_COUNT],
             bars: [0.0; VIS_BAR_COUNT],
             spectrum: [0.0; VIS_BAR_COUNT],
@@ -446,6 +684,10 @@ impl AudioVisualizer {
             spec_agc: 0.08,
             phase: 0.0,
         }
+    }
+
+    pub fn set_process_loopback(&self, enabled: bool) {
+        self.loopback.set_process_scoped(enabled);
     }
 
     fn ensure_meter(&mut self) {
@@ -498,17 +740,37 @@ impl AudioVisualizer {
             self.silent_since = None;
         }
 
-        self.shape_peak(peak, active_playing);
-
-        // Real 2048-pt FFT spectrum & steepest zero-crossing oscilloscope gated by self-process peak meter
-        let self_audible = active_playing && peak >= 0.0008;
+        // Real 2048-pt FFT spectrum & steepest zero-crossing oscilloscope.
+        // When process-scoped loopback is active, PCM already belongs exclusively to this process,
+        // so we use it directly without depending on the default-endpoint session meter.
         let mut pcm = [0.0_f32; FFT_SIZE];
-        let pcm_sr = if need_pcm && self_audible {
+        let pcm_res = if need_pcm && active_playing {
             self.loopback.copy_recent(&mut pcm)
         } else {
             None
         };
-        if let Some(sr) = pcm_sr {
+        let mut pcm_peak = 0.0_f32;
+        if let Some((_, true)) = pcm_res {
+            for &s in &pcm[FFT_SIZE - 512..] {
+                let a = s.abs();
+                if a > pcm_peak {
+                    pcm_peak = a;
+                }
+            }
+            if pcm_peak > peak {
+                peak = pcm_peak;
+            }
+        }
+
+        self.shape_peak(peak, active_playing);
+
+        let self_audible = active_playing && peak >= 0.0008;
+        let use_pcm_sr = match pcm_res {
+            Some((sr, true)) if pcm_peak >= 0.0004 || self_audible => Some(sr),
+            Some((sr, false)) if self_audible => Some(sr),
+            _ => None,
+        };
+        if let Some(sr) = use_pcm_sr {
             self.update_from_pcm(&pcm, sr);
         } else if self_audible
             && matches!(
@@ -706,7 +968,7 @@ mod tests {
 
     #[test]
     fn agc_boosts_quiet_signal_and_settles_on_silence() {
-        let mut vis = AudioVisualizer::new();
+        let mut vis = AudioVisualizer::new(false);
         for _ in 0..24 {
             vis.shape_peak(0.04, true);
         }
@@ -722,7 +984,7 @@ mod tests {
 
     #[test]
     fn fft_detects_sine_peak() {
-        let mut vis = AudioVisualizer::new();
+        let mut vis = AudioVisualizer::new(false);
         let sr = 48_000_u32;
         let freq = 1000.0_f32;
         let mut pcm = [0.0_f32; FFT_SIZE];
@@ -749,7 +1011,7 @@ mod tests {
     fn low_frequency_bands_separate_cleanly() {
         let sr = 48_000_u32;
         let peak_band = |freq: f32| -> usize {
-            let mut vis = AudioVisualizer::new();
+            let mut vis = AudioVisualizer::new(false);
             let mut pcm = [0.0_f32; FFT_SIZE];
             for (i, s) in pcm.iter_mut().enumerate() {
                 *s = (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * 0.6;
@@ -772,5 +1034,48 @@ mod tests {
             b160,
             b320
         );
+    }
+
+    #[test]
+    fn process_loopback_initializes_on_supported_windows() {
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            // Headless Windows Server CI runners may not have Windows Audio service / endpoints.
+            let has_render_endpoint = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+                .is_ok();
+            if !has_render_endpoint {
+                eprintln!("[ProcessLoopbackTest] Skipping on headless environment without default audio render endpoint");
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            }
+            let pid = GetCurrentProcessId();
+            let res = try_init_process_loopback(pid);
+            assert!(
+                res.is_some(),
+                "try_init_process_loopback should succeed on Windows 10 2004+ / Windows 11"
+            );
+            if let Some((client, is_float, bits, ch, sr, ev)) = res {
+                eprintln!(
+                    "[ProcessLoopbackTest] OK: is_float={} bits={} ch={} sr={} has_ev={}",
+                    is_float,
+                    bits,
+                    ch,
+                    sr,
+                    ev.is_some()
+                );
+                let _cap: IAudioCaptureClient = client.GetService().expect("GetService(IAudioCaptureClient)");
+                client.Start().expect("IAudioClient::Start");
+                let _ = client.Stop();
+                if let Some(h) = ev {
+                    let _ = CloseHandle(h);
+                }
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
     }
 }

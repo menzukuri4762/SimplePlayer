@@ -1,8 +1,38 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+
+const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    Japanese,
+    English,
+}
+
+impl Default for UiLanguage {
+    fn default() -> Self {
+        Self::Japanese
+    }
+}
+
+impl UiLanguage {
+    pub fn label(self) -> &'static str {
+        match self {
+            UiLanguage::Japanese => "日本語",
+            UiLanguage::English => "English",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Action {
@@ -16,9 +46,19 @@ pub enum Action {
     VolumeUp,
     VolumeDown,
     Mute,
+    ToggleLoudnessNorm,
+    AudioDelayPlus,
+    AudioDelayMinus,
+    AudioDelayReset,
+    SubDelayPlus,
+    SubDelayMinus,
+    SubDelayReset,
     Fullscreen,
     OriginalSize,
     FitWindow,
+    RotateCw,
+    RotateCcw,
+    FlipHorizontal,
     AlwaysOnTop,
     NextFile,
     PrevFile,
@@ -30,6 +70,8 @@ pub enum Action {
     FrameStep,
     FrameBackStep,
     Screenshot,
+    CopyImage,
+    ToggleSlideshow,
     CycleSubtitle,
     CycleAudio,
     ZoomIn,
@@ -52,9 +94,19 @@ impl Action {
         Action::VolumeUp,
         Action::VolumeDown,
         Action::Mute,
+        Action::ToggleLoudnessNorm,
+        Action::AudioDelayPlus,
+        Action::AudioDelayMinus,
+        Action::AudioDelayReset,
+        Action::SubDelayPlus,
+        Action::SubDelayMinus,
+        Action::SubDelayReset,
         Action::Fullscreen,
         Action::OriginalSize,
         Action::FitWindow,
+        Action::RotateCw,
+        Action::RotateCcw,
+        Action::FlipHorizontal,
         Action::AlwaysOnTop,
         Action::NextFile,
         Action::PrevFile,
@@ -66,6 +118,8 @@ impl Action {
         Action::FrameStep,
         Action::FrameBackStep,
         Action::Screenshot,
+        Action::CopyImage,
+        Action::ToggleSlideshow,
         Action::CycleSubtitle,
         Action::CycleAudio,
         Action::ZoomIn,
@@ -102,8 +156,15 @@ impl Action {
                 Action::VolumeUp,
                 Action::VolumeDown,
                 Action::Mute,
+                Action::ToggleLoudnessNorm,
                 Action::CycleAudio,
                 Action::CycleSubtitle,
+                Action::AudioDelayPlus,
+                Action::AudioDelayMinus,
+                Action::AudioDelayReset,
+                Action::SubDelayPlus,
+                Action::SubDelayMinus,
+                Action::SubDelayReset,
             ],
         ),
         (
@@ -114,6 +175,10 @@ impl Action {
                 Action::FitWindow,
                 Action::ZoomIn,
                 Action::ZoomOut,
+                Action::RotateCw,
+                Action::RotateCcw,
+                Action::FlipHorizontal,
+                Action::ToggleSlideshow,
                 Action::AlwaysOnTop,
             ],
         ),
@@ -124,6 +189,7 @@ impl Action {
                 Action::NextFile,
                 Action::OpenFile,
                 Action::Screenshot,
+                Action::CopyImage,
                 Action::ToggleMediaInfo,
                 Action::OpenSettings,
                 Action::Quit,
@@ -142,6 +208,10 @@ impl Action {
                 | Action::LongSeekForward
                 | Action::VolumeUp
                 | Action::VolumeDown
+                | Action::AudioDelayPlus
+                | Action::AudioDelayMinus
+                | Action::SubDelayPlus
+                | Action::SubDelayMinus
                 | Action::FrameStep
                 | Action::FrameBackStep
                 | Action::ZoomIn
@@ -163,9 +233,19 @@ impl Action {
             Action::VolumeUp => "音量を上げる",
             Action::VolumeDown => "音量を下げる",
             Action::Mute => "ミュート切替",
+            Action::ToggleLoudnessNorm => "音量正規化の切替",
+            Action::AudioDelayPlus => "音声タイミング (+50ms)",
+            Action::AudioDelayMinus => "音声タイミング (-50ms)",
+            Action::AudioDelayReset => "音声タイミングをリセット",
+            Action::SubDelayPlus => "字幕タイミング (+50ms)",
+            Action::SubDelayMinus => "字幕タイミング (-50ms)",
+            Action::SubDelayReset => "字幕タイミングをリセット",
             Action::Fullscreen => "フルスクリーン切替",
             Action::OriginalSize => "オリジナルサイズ (1:1)",
             Action::FitWindow => "ウィンドウにフィット / ズームリセット",
+            Action::RotateCw => "右へ 90° 回転",
+            Action::RotateCcw => "左へ 90° 回転",
+            Action::FlipHorizontal => "左右反転の切替",
             Action::AlwaysOnTop => "最前面表示の切替",
             Action::NextFile => "次のファイル",
             Action::PrevFile => "前のファイル",
@@ -177,6 +257,8 @@ impl Action {
             Action::FrameStep => "コマ送り",
             Action::FrameBackStep => "コマ戻し",
             Action::Screenshot => "スクリーンショット保存",
+            Action::CopyImage => "画像をクリップボードにコピー",
+            Action::ToggleSlideshow => "スライドショー再生 / 停止",
             Action::CycleSubtitle => "字幕トラック切替",
             Action::CycleAudio => "音声トラック切替",
             Action::ZoomIn => "拡大 (ズームイン)",
@@ -185,6 +267,62 @@ impl Action {
             Action::ToggleMediaInfo => "メディア情報を表示",
             Action::OpenSettings => "設定を開く",
             Action::Quit => "終了",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Action::PlayPause => "Play / Pause",
+            Action::SeekBack => "Seek Back",
+            Action::SeekForward => "Seek Forward",
+            Action::SeekBackFine => "Fine Seek Back",
+            Action::SeekForwardFine => "Fine Seek Forward",
+            Action::LongSeekBack => "Long Seek Back",
+            Action::LongSeekForward => "Long Seek Forward",
+            Action::VolumeUp => "Volume Up",
+            Action::VolumeDown => "Volume Down",
+            Action::Mute => "Toggle Mute",
+            Action::ToggleLoudnessNorm => "Toggle Loudness Normalization",
+            Action::AudioDelayPlus => "Audio Delay (+50ms)",
+            Action::AudioDelayMinus => "Audio Delay (-50ms)",
+            Action::AudioDelayReset => "Reset Audio Delay",
+            Action::SubDelayPlus => "Subtitle Delay (+50ms)",
+            Action::SubDelayMinus => "Subtitle Delay (-50ms)",
+            Action::SubDelayReset => "Reset Subtitle Delay",
+            Action::Fullscreen => "Toggle Fullscreen",
+            Action::OriginalSize => "Original Size (1:1)",
+            Action::FitWindow => "Fit Window / Reset Zoom",
+            Action::RotateCw => "Rotate 90° Right",
+            Action::RotateCcw => "Rotate 90° Left",
+            Action::FlipHorizontal => "Toggle Horizontal Flip",
+            Action::AlwaysOnTop => "Toggle Always on Top",
+            Action::NextFile => "Next File",
+            Action::PrevFile => "Previous File",
+            Action::ToggleLoop => "Cycle Loop Mode",
+            Action::ToggleShuffle => "Toggle Shuffle",
+            Action::SpeedUp => "Speed Up",
+            Action::SpeedDown => "Speed Down",
+            Action::SpeedReset => "Reset Speed (1.0x)",
+            Action::FrameStep => "Frame Step Forward",
+            Action::FrameBackStep => "Frame Step Back",
+            Action::Screenshot => "Save Screenshot",
+            Action::CopyImage => "Copy Image to Clipboard",
+            Action::ToggleSlideshow => "Toggle Slideshow",
+            Action::CycleSubtitle => "Cycle Subtitle Track",
+            Action::CycleAudio => "Cycle Audio Track",
+            Action::ZoomIn => "Zoom In",
+            Action::ZoomOut => "Zoom Out",
+            Action::OpenFile => "Open File",
+            Action::ToggleMediaInfo => "Show Media Info",
+            Action::OpenSettings => "Open Settings",
+            Action::Quit => "Quit",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match lang {
+            UiLanguage::Japanese => self.label_ja(),
+            UiLanguage::English => self.label_en(),
         }
     }
 
@@ -200,9 +338,19 @@ impl Action {
             Action::VolumeUp => "Up",
             Action::VolumeDown => "Down",
             Action::Mute => "M",
+            Action::ToggleLoudnessNorm => "",
+            Action::AudioDelayPlus => "",
+            Action::AudioDelayMinus => "",
+            Action::AudioDelayReset => "",
+            Action::SubDelayPlus => "",
+            Action::SubDelayMinus => "",
+            Action::SubDelayReset => "",
             Action::Fullscreen => "F",
             Action::OriginalSize => "1",
             Action::FitWindow => "0",
+            Action::RotateCw => "Ctrl+R",
+            Action::RotateCcw => "Ctrl+Shift+R",
+            Action::FlipHorizontal => "H",
             Action::AlwaysOnTop => "T",
             Action::NextFile => "PageDown",
             Action::PrevFile => "PageUp",
@@ -214,6 +362,8 @@ impl Action {
             Action::FrameStep => ".",
             Action::FrameBackStep => ",",
             Action::Screenshot => "",
+            Action::CopyImage => "Ctrl+C",
+            Action::ToggleSlideshow => "",
             Action::CycleSubtitle => "V",
             Action::CycleAudio => "A",
             Action::ZoomIn => "+",
@@ -251,6 +401,13 @@ impl LeftClickAction {
             LeftClickAction::None => "なし",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, LeftClickAction::PlayPause) => "Play / Pause",
+            (UiLanguage::English, LeftClickAction::None) => "None",
+        }
+    }
     pub fn next(self) -> Self {
         match self {
             LeftClickAction::PlayPause => LeftClickAction::None,
@@ -272,6 +429,14 @@ impl DoubleClickAction {
             DoubleClickAction::Fullscreen => "フルスクリーン",
             DoubleClickAction::OriginalSize => "オリジナルサイズ",
             DoubleClickAction::None => "なし",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, DoubleClickAction::Fullscreen) => "Fullscreen",
+            (UiLanguage::English, DoubleClickAction::OriginalSize) => "Original Size",
+            (UiLanguage::English, DoubleClickAction::None) => "None",
         }
     }
     pub fn next(self) -> Self {
@@ -308,6 +473,16 @@ impl MiddleClickAction {
             MiddleClickAction::None => "なし",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, MiddleClickAction::Mute) => "Toggle Mute",
+            (UiLanguage::English, MiddleClickAction::PlayPause) => "Play / Pause",
+            (UiLanguage::English, MiddleClickAction::Fullscreen) => "Fullscreen",
+            (UiLanguage::English, MiddleClickAction::OriginalSize) => "Original Size",
+            (UiLanguage::English, MiddleClickAction::None) => "None",
+        }
+    }
     pub fn next(self) -> Self {
         match self {
             MiddleClickAction::Mute => MiddleClickAction::PlayPause,
@@ -338,6 +513,13 @@ impl EmptyBgStyle {
             EmptyBgStyle::SolidDark => "単色ダーク",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, EmptyBgStyle::AnimatedGradient) => "Animated",
+            (UiLanguage::English, EmptyBgStyle::SolidDark) => "Solid Dark",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +535,14 @@ impl WheelAction {
             WheelAction::Volume => "音量調整",
             WheelAction::Seek => "シーク",
             WheelAction::Zoom => "ズーム",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, WheelAction::Volume) => "Volume",
+            (UiLanguage::English, WheelAction::Seek) => "Seek",
+            (UiLanguage::English, WheelAction::Zoom) => "Zoom",
         }
     }
     pub fn next(self) -> Self {
@@ -375,6 +565,13 @@ impl ImageWheelAction {
         match self {
             ImageWheelAction::Zoom => "ズーム",
             ImageWheelAction::PrevNext => "前/次の画像",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, ImageWheelAction::Zoom) => "Zoom",
+            (UiLanguage::English, ImageWheelAction::PrevNext) => "Prev / Next",
         }
     }
     pub fn next(self) -> Self {
@@ -408,6 +605,15 @@ impl ControlBarPosition {
             ControlBarPosition::Right => "右",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, ControlBarPosition::Bottom) => "Bottom",
+            (UiLanguage::English, ControlBarPosition::Top) => "Top",
+            (UiLanguage::English, ControlBarPosition::Left) => "Left",
+            (UiLanguage::English, ControlBarPosition::Right) => "Right",
+        }
+    }
     pub fn is_vertical(self) -> bool {
         matches!(self, ControlBarPosition::Left | ControlBarPosition::Right)
     }
@@ -432,6 +638,14 @@ impl LoopMode {
             LoopMode::Off => "オフ",
             LoopMode::All => "全ループ",
             LoopMode::One => "1曲ループ",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, LoopMode::Off) => "Off",
+            (UiLanguage::English, LoopMode::All) => "Loop All",
+            (UiLanguage::English, LoopMode::One) => "Loop One",
         }
     }
     pub fn next(self) -> Self {
@@ -466,6 +680,15 @@ impl PlaylistSortBy {
             PlaylistSortBy::Kind => "種類",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, PlaylistSortBy::Name) => "Name",
+            (UiLanguage::English, PlaylistSortBy::Modified) => "Modified",
+            (UiLanguage::English, PlaylistSortBy::Size) => "Size",
+            (UiLanguage::English, PlaylistSortBy::Kind) => "Type",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +713,13 @@ impl StartupSizeMode {
             StartupSizeMode::FitVideo => "映像に合わせる",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, StartupSizeMode::RememberLast) => "Remember",
+            (UiLanguage::English, StartupSizeMode::FitVideo) => "Fit Media",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +735,14 @@ impl QualityProfile {
             QualityProfile::Lightweight => "軽量",
             QualityProfile::Balanced => "標準",
             QualityProfile::HighSharp => "高精細",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, QualityProfile::Lightweight) => "Light",
+            (UiLanguage::English, QualityProfile::Balanced) => "Balanced",
+            (UiLanguage::English, QualityProfile::HighSharp) => "High",
         }
     }
 }
@@ -532,6 +770,16 @@ impl AudioVisStyle {
             AudioVisStyle::Waveform => "実波形",
             AudioVisStyle::MirrorBars => "ミラー",
             AudioVisStyle::MirrorSpectrum => "ミラーFFT",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, AudioVisStyle::Bars) => "Bars",
+            (UiLanguage::English, AudioVisStyle::Spectrum) => "Spectrum",
+            (UiLanguage::English, AudioVisStyle::Waveform) => "Waveform",
+            (UiLanguage::English, AudioVisStyle::MirrorBars) => "Mirror",
+            (UiLanguage::English, AudioVisStyle::MirrorSpectrum) => "Mirror FFT",
         }
     }
 
@@ -647,6 +895,23 @@ impl ControlBarItem {
             ControlBarItem::Fullscreen => "フルスクリーン",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, ControlBarItem::Prev) => "Previous",
+            (UiLanguage::English, ControlBarItem::SeekBack) => "Skip Back",
+            (UiLanguage::English, ControlBarItem::PlayPause) => "Play / Pause",
+            (UiLanguage::English, ControlBarItem::SeekForward) => "Skip Forward",
+            (UiLanguage::English, ControlBarItem::Next) => "Next",
+            (UiLanguage::English, ControlBarItem::Time) => "Time",
+            (UiLanguage::English, ControlBarItem::Loop) => "Loop",
+            (UiLanguage::English, ControlBarItem::Shuffle) => "Shuffle",
+            (UiLanguage::English, ControlBarItem::Speed) => "Speed",
+            (UiLanguage::English, ControlBarItem::Mute) => "Mute",
+            (UiLanguage::English, ControlBarItem::Volume) => "Volume",
+            (UiLanguage::English, ControlBarItem::Fullscreen) => "Fullscreen",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -714,6 +979,14 @@ impl UiTheme {
             UiTheme::Solid => "透過オフ",
         }
     }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, UiTheme::LiquidGlass) => "Liquid Glass",
+            (UiLanguage::English, UiTheme::DarkSmoke) => "Dark Smoke",
+            (UiLanguage::English, UiTheme::Solid) => "Solid",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -731,6 +1004,15 @@ impl GlassStyle {
             GlassStyle::Clear => "クリア",
             GlassStyle::Standard => "標準",
             GlassStyle::Subtle => "濃いめ",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, GlassStyle::UltraClear) => "Ultra Clear",
+            (UiLanguage::English, GlassStyle::Clear) => "Clear",
+            (UiLanguage::English, GlassStyle::Standard) => "Standard",
+            (UiLanguage::English, GlassStyle::Subtle) => "Subtle",
         }
     }
     /// Direct2D translucent tint alpha over the glass surface (preserves >=4.5:1 contrast on white frames)
@@ -819,9 +1101,21 @@ pub struct AppConfig {
     pub hr_seek: bool,
     pub hwdec_enabled: bool,
     pub audio_pitch_correction: bool,
+    #[serde(default)]
+    pub loudness_norm: bool,
     pub sub_scale: f64,
     pub sub_auto_load: bool,
     pub prevent_sleep: bool,
+    #[serde(default)]
+    pub single_instance: bool,
+    #[serde(default = "default_true")]
+    pub smtc_enabled: bool,
+    #[serde(default = "default_true")]
+    pub process_loopback: bool,
+    #[serde(default = "default_slideshow_sec")]
+    pub slideshow_interval_sec: f64,
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     pub edge_dblclick_seek: bool,
     pub end_action: EndAction,
     pub startup_size: StartupSizeMode,
@@ -890,9 +1184,15 @@ impl Default for AppConfig {
             hr_seek: true,
             hwdec_enabled: true,
             audio_pitch_correction: true,
+            loudness_norm: false,
             sub_scale: 1.0,
             sub_auto_load: true,
             prevent_sleep: true,
+            single_instance: false,
+            smtc_enabled: true,
+            process_loopback: true,
+            slideshow_interval_sec: 4.0,
+            ui_language: UiLanguage::Japanese,
             edge_dblclick_seek: true,
             end_action: EndAction::LoopAll,
             startup_size: StartupSizeMode::RememberLast,
@@ -1170,6 +1470,7 @@ impl AppConfig {
         self.edge_seek_sec = self.edge_seek_sec.clamp(1.0, 120.0);
         self.speed_step = self.speed_step.clamp(0.05, 0.50);
         self.sub_scale = self.sub_scale.clamp(0.50, 2.00);
+        self.slideshow_interval_sec = self.slideshow_interval_sec.clamp(1.0, 60.0);
         if self.audio_window_w < 420 {
             self.audio_window_w = 516;
         }
@@ -1336,28 +1637,104 @@ impl AppConfig {
         exe_dir().join("Screenshots")
     }
 
-    pub fn load() -> (Self, PathBuf, bool) {
-        let (path, portable) = config_path();
-        if let Ok(text) = fs::read_to_string(&path) {
-            let clean = text.trim_start_matches('\u{FEFF}');
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(clean) {
-                cfg.ensure_all_keys();
-                return (cfg, path, portable);
+    pub fn load_from_path(path: &Path) -> Self {
+        let size_ok = fs::metadata(path)
+            .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_CONFIG_BYTES)
+            .unwrap_or(false);
+        if size_ok {
+            if let Ok(text) = fs::read_to_string(path) {
+                let clean = text.trim_start_matches('\u{FEFF}');
+                if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(clean) {
+                    cfg.ensure_all_keys();
+                    return cfg;
+                }
             }
         }
         let mut cfg = AppConfig::default();
         cfg.ensure_all_keys();
-        (cfg, path, portable)
+        cfg
+    }
+
+    pub fn load() -> (Self, PathBuf, bool) {
+        let (path, portable) = config_path();
+        (Self::load_from_path(&path), path, portable)
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        let _ = self.export_to_path(path);
     }
+
+    pub fn export_to_path(&self, path: &Path) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Err("invalid destination path".into());
+        };
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.json");
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{}.tmp.{}.{}", file_name, std::process::id(), seq));
+
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(json.as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+
+        let src_w: Vec<u16> = tmp_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if let Err(e) = moved {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn import_from_path(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_BYTES {
+            return Err("invalid or oversized config file".into());
+        }
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let clean = text.trim_start_matches('\u{FEFF}');
+        let mut cfg: AppConfig = serde_json::from_str(clean).map_err(|e| e.to_string())?;
+        cfg.ensure_all_keys();
+        Ok(cfg)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_slideshow_sec() -> f64 {
+    4.0
 }
 
 pub fn exe_path() -> PathBuf {
@@ -1373,16 +1750,14 @@ pub fn exe_dir() -> PathBuf {
 
 pub fn config_path() -> (PathBuf, bool) {
     let dir = exe_dir();
-    if dir.join("portable").exists() {
-        return (dir.join("config.json"), true);
-    }
-
     let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
     let in_install_dir = dir_lower.contains("\\program files\\")
         || dir_lower.contains("\\program files (x86)\\")
         || dir_lower.contains("\\appdata\\local\\programs\\");
 
-    if !in_install_dir && is_dir_writable(&dir) {
+    // Portable mode only when an explicit `portable` marker or an existing local `config.json`
+    // is present beside the executable (never writes probe files into Downloads/Desktop/OneDrive).
+    if dir.join("portable").exists() || (!in_install_dir && dir.join("config.json").is_file()) {
         return (dir.join("config.json"), true);
     }
 
@@ -1390,27 +1765,6 @@ pub fn config_path() -> (PathBuf, bool) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| dir.clone());
     (appdata.join("SimplePlayer").join("config.json"), false)
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".sp_probe_{}", std::process::id()));
-    if fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .is_ok()
-    {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        let existing = dir.join("config.json");
-        existing.exists()
-            && fs::OpenOptions::new()
-                .write(true)
-                .append(true)
-                .open(&existing)
-                .is_ok()
-    }
 }
 
 #[cfg(test)]
@@ -1542,5 +1896,55 @@ mod tests {
         assert!(!cfg.control_bar_items[0].visible);
         assert_eq!(cfg.control_bar_items[0].zone, ControlBarZone::Left);
         assert_eq!(cfg.audio_control_bar_items.len(), ControlBarItem::ALL.len());
+    }
+
+    #[test]
+    fn atomic_save_and_oversized_load_guard() {
+        let dir = std::env::temp_dir().join(format!("sp_cfg_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.volume = 63.0;
+        cfg.overlay_hide_ms = 900;
+        cfg.save(&cfg_path);
+
+        let loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded.volume, 63.0);
+        assert_eq!(loaded.overlay_hide_ms, 900);
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+
+        let big = vec![b' '; (MAX_CONFIG_BYTES as usize) + 64];
+        fs::write(&cfg_path, big).unwrap();
+        let fallback = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(fallback.overlay_hide_ms, AppConfig::default().overlay_hide_ms);
+
+        // Export & import roundtrip with new feature settings
+        let exp_path = dir.join("exported.json");
+        let mut custom = AppConfig::default();
+        custom.ui_language = UiLanguage::English;
+        custom.single_instance = true;
+        custom.smtc_enabled = false;
+        custom.process_loopback = false;
+        custom.loudness_norm = true;
+        custom.slideshow_interval_sec = 10.0;
+        custom.export_to_path(&exp_path).expect("export ok");
+
+        let imported = AppConfig::import_from_path(&exp_path).expect("import ok");
+        assert_eq!(imported.ui_language, UiLanguage::English);
+        assert!(imported.single_instance);
+        assert!(!imported.smtc_enabled);
+        assert!(!imported.process_loopback);
+        assert!(imported.loudness_norm);
+        assert_eq!(imported.slideshow_interval_sec, 10.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

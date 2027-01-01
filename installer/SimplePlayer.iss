@@ -3,7 +3,7 @@
 
 #define MyAppName "SimplePlayer"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppPublisher "SimplePlayer"
 #define MyAppExeName "simpleplayer.exe"
@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "デスクトップにショートカットを
 [Files]
 Source: "..\dist\portable\simpleplayer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\portable\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\portable\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\portable\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\portable\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 

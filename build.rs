@@ -34,36 +34,40 @@ fn main() {
 
     #[cfg(windows)]
     {
-        // Recompile HLSL -> .cso automatically whenever liquid_glass.hlsl is newer than .cso
-        if let Some(fxc) = find_fxc() {
-            let hlsl = Path::new("shaders/liquid_glass.hlsl");
-            let hlsl_mtime = std::fs::metadata(hlsl).and_then(|m| m.modified()).ok();
-            let targets = [
-                ("vs_4_0", "fullscreen_vs", "shaders/fullscreen_vs.cso"),
-                ("ps_4_0", "blur_h_ps", "shaders/blur_h_ps.cso"),
-                ("ps_4_0", "blur_v_ps", "shaders/blur_v_ps.cso"),
-                ("ps_4_0", "blit_opaque_ps", "shaders/blit_opaque_ps.cso"),
-                ("ps_4_0", "liquid_glass_ps", "shaders/liquid_glass_ps.cso"),
-                ("ps_4_0", "empty_bg_ps", "shaders/empty_bg_ps.cso"),
-                ("ps_4_0", "image_blit_ps", "shaders/image_blit_ps.cso"),
-            ];
-            for (profile, entry, out_file) in targets {
-                let out_path = Path::new(out_file);
-                let need_compile = match (
-                    hlsl_mtime,
-                    std::fs::metadata(out_path).and_then(|m| m.modified()).ok(),
-                ) {
-                    (Some(src_t), Some(dst_t)) => src_t > dst_t,
-                    _ => true,
-                };
-                if need_compile {
-                    let status = Command::new(&fxc)
-                        .args(["/nologo", "/O3", "/WX", "/T", profile, "/E", entry, "/Fo", out_file])
-                        .arg(hlsl)
-                        .status()
-                        .expect("Failed to launch fxc.exe");
-                    assert!(status.success(), "fxc.exe failed compiling {} ({})", entry, profile);
-                }
+        // Recompile HLSL -> .cso automatically whenever liquid_glass.hlsl is newer than .cso;
+        // fail loudly if .hlsl is newer (or .cso is missing) and fxc.exe is unavailable.
+        let hlsl = Path::new("shaders/liquid_glass.hlsl");
+        let hlsl_mtime = std::fs::metadata(hlsl).and_then(|m| m.modified()).ok();
+        let targets = [
+            ("vs_4_0", "fullscreen_vs", "shaders/fullscreen_vs.cso"),
+            ("ps_4_0", "blur_h_ps", "shaders/blur_h_ps.cso"),
+            ("ps_4_0", "blur_v_ps", "shaders/blur_v_ps.cso"),
+            ("ps_4_0", "blit_opaque_ps", "shaders/blit_opaque_ps.cso"),
+            ("ps_4_0", "liquid_glass_ps", "shaders/liquid_glass_ps.cso"),
+            ("ps_4_0", "empty_bg_ps", "shaders/empty_bg_ps.cso"),
+            ("ps_4_0", "image_blit_ps", "shaders/image_blit_ps.cso"),
+        ];
+        let fxc = find_fxc();
+        for (profile, entry, out_file) in targets {
+            let out_path = Path::new(out_file);
+            let cso_mtime = std::fs::metadata(out_path).and_then(|m| m.modified()).ok();
+            let need_compile = match (hlsl_mtime, cso_mtime) {
+                (Some(src_t), Some(dst_t)) => src_t > dst_t,
+                _ => true,
+            };
+            if need_compile {
+                let fxc_path = fxc.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "shaders/liquid_glass.hlsl is newer than {} (or .cso is missing), but fxc.exe was not found. Install Windows SDK or set FXC_EXE.",
+                        out_file
+                    )
+                });
+                let status = Command::new(fxc_path)
+                    .args(["/nologo", "/O3", "/WX", "/T", profile, "/E", entry, "/Fo", out_file])
+                    .arg(hlsl)
+                    .status()
+                    .expect("Failed to launch fxc.exe");
+                assert!(status.success(), "fxc.exe failed compiling {} ({})", entry, profile);
             }
         }
 
@@ -73,7 +77,7 @@ fn main() {
         res.set("ProductName", "SimplePlayer");
         res.set("FileDescription", "SimplePlayer - Lightweight Media Player");
         res.set("CompanyName", "SimplePlayer");
-        res.set("LegalCopyright", "SimplePlayer");
+        res.set("LegalCopyright", "Copyright (C) SimplePlayer Contributors (GPL-3.0-or-later)");
         res.compile().expect("Failed to compile Windows resources");
     }
 }

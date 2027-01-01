@@ -104,7 +104,7 @@ impl ThumbnailService {
         video_w: i32,
         video_h: i32,
     ) -> Option<Arc<DecodedImage>> {
-        if duration <= 0.5 || video_w <= 0 || video_h <= 0 {
+        if !(duration > 0.5 && duration.is_finite()) || !sec.is_finite() || video_w <= 0 || video_h <= 0 {
             return None;
         }
         let step = (duration / 180.0).ceil().max(1.0);
@@ -210,6 +210,8 @@ impl ThumbMpv {
             api.set_opt_str(handle, "config", "no");
             api.set_opt_str(handle, "load-scripts", "no");
             api.set_opt_str(handle, "ytdl", "no");
+            api.set_opt_str(handle, "load-unsafe-playlists", "no");
+            api.set_opt_str(handle, "demuxer-lavf-o", "protocol_whitelist=file,pipe,memory");
             api.set_opt_str(handle, "vo", "libmpv");
             api.set_opt_str(handle, "aid", "no");
             api.set_opt_str(handle, "sid", "no");
@@ -482,7 +484,7 @@ fn worker_loop(
                         st.cache.insert(bucket_sec, rendered.map(Arc::new));
                     }
                 }
-                if had_image && raw_hwnd != 0 {
+                if had_image && raw_hwnd != 0 && !shutdown.load(Ordering::Acquire) {
                     unsafe {
                         let _ = PostMessageW(
                             HWND(raw_hwnd as *mut c_void),

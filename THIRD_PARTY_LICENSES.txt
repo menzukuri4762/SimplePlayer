@@ -1,30 +1,41 @@
-SimplePlayer - Third-Party Licenses and Notices
-===============================================
+SimplePlayer - License & Third-Party Notices
+============================================
 
-1. libmpv (libmpv-2.dll)
+1. SimplePlayer
+---------------
+SimplePlayer is free software licensed under the GNU General Public License,
+version 3 or (at your option) any later version (GPL-3.0-or-later).
+See `LICENSE` (and `licenses/GPL-3.0.txt`) for the full license text.
+Source code: https://github.com/menzukuri4762/SimplePlayer
+
+2. libmpv (libmpv-2.dll)
 ------------------------
-SimplePlayer dynamically loads libmpv-2.dll from the mpv project
-(built via shinchiro/mpv-winbuild-cmake, release mpv-dev-x86_64-20261210-git-afd386480c).
+SimplePlayer dynamically loads and redistributes `libmpv-2.dll` built by
+shinchiro/mpv-winbuild-cmake:
+- Release artifact: mpv-dev-x86_64-20261210-git-afd386480c.7z
+- Artifact SHA-256: 9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5
+- Corresponding upstream sources & build recipes:
+  - Build scripts & exact dependency pins:
+    https://github.com/shinchiro/mpv-winbuild-cmake
+    https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210
+  - mpv source code (commit afd386480c):
+    https://github.com/mpv-player/mpv/commit/afd386480c
+  - FFmpeg source code:
+    https://ffmpeg.org/ / https://git.ffmpeg.org/ffmpeg.git
 
-- mpv source code: https://github.com/mpv-player/mpv
-- Windows build scripts & source instructions: https://github.com/shinchiro/mpv-winbuild-cmake
-- FFmpeg source code: https://ffmpeg.org/
+This `libmpv-2.dll` build includes GPLv3 components (such as FFmpeg configured
+with `--enable-gpl --enable-version3` and associated codecs/filters) and is
+distributed under GPLv3 (and applicable GPLv2+ / LGPLv2.1+ terms). Full copies
+of these licenses are bundled alongside this notice in `LICENSE` and `licenses/`:
+- LICENSE / licenses/GPL-3.0.txt (https://www.gnu.org/licenses/gpl-3.0.txt)
+- licenses/GPL-2.0.txt           (https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt)
+- licenses/LGPL-2.1.txt          (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt)
 
-Depending on the bundled libmpv-2.dll build configuration (including GPL components
-such as FFmpeg x264/libass/etc.), libmpv-2.dll is distributed under the GNU General
-Public License v2 or later / v3 (GPL) and/or GNU Lesser General Public License v2.1
-or later (LGPL). Full copies of these licenses are bundled alongside this notice in
-the `licenses/` directory:
-- licenses/GPL-2.0.txt  (https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt)
-- licenses/GPL-3.0.txt  (https://www.gnu.org/licenses/gpl-3.0.txt)
-- licenses/LGPL-2.1.txt (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt)
+Users may also replace `libmpv-2.dll` with any ABI-compatible custom build.
 
-Because SimplePlayer loads libmpv-2.dll dynamically at runtime, users may replace
-libmpv-2.dll with any ABI-compatible custom build of libmpv-2.dll.
-
-2. Rust Crates
+3. Rust Crates
 --------------
-SimplePlayer uses the following open-source Rust crates (MIT / Apache-2.0 / ISC):
+SimplePlayer uses the following open-source Rust crates (all GPL-3.0 compatible):
 - windows / windows-core (Microsoft Corporation, MIT OR Apache-2.0)
 - serde / serde_json (MIT OR Apache-2.0)
 - libloading (ISC)

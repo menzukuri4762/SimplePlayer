@@ -58,12 +58,18 @@ if (-not (Test-Path $LibMpv)) {
     throw "libmpv-2.dll not found at $LibMpv"
 }
 Copy-Item $LibMpv (Join-Path $PortableDir "libmpv-2.dll") -Force
+Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE") -Force
 Copy-Item (Join-Path $Root "THIRD_PARTY_LICENSES.txt") (Join-Path $PortableDir "THIRD_PARTY_LICENSES.txt") -Force
 $LicensesSrc = Join-Path $Root "licenses"
 if (Test-Path $LicensesSrc) {
     $LicensesDst = Join-Path $PortableDir "licenses"
     New-Item -ItemType Directory -Force -Path $LicensesDst | Out-Null
     Copy-Item (Join-Path $LicensesSrc "*") $LicensesDst -Force
+}
+# Create explicit `portable` marker so Portable ZIP always stores config.json beside the executable.
+$PortableMarker = Join-Path $PortableDir "portable"
+if (-not (Test-Path $PortableMarker)) {
+    New-Item -ItemType File -Path $PortableMarker -Force | Out-Null
 }
 
 Write-Host "[2/3] Portable build ready: $PortableDir"
@@ -74,6 +80,8 @@ if ($Zip) {
     $ZipItems = @(
         (Join-Path $PortableDir "simpleplayer.exe"),
         (Join-Path $PortableDir "libmpv-2.dll"),
+        (Join-Path $PortableDir "portable"),
+        (Join-Path $PortableDir "LICENSE"),
         (Join-Path $PortableDir "THIRD_PARTY_LICENSES.txt")
     )
     $LicDir = Join-Path $PortableDir "licenses"

@@ -2,7 +2,7 @@ use crate::anim::UiAnimState;
 use crate::config::{
     AccentColor, Action, AudioVisStyle, ControlBarItem, ControlBarPosition, ControlBarZone,
     EmptyBgStyle, EndAction, GlassStyle, PlaylistSortBy, QualityProfile, ScreenshotFormat,
-    StartupSizeMode, UiTheme,
+    StartupSizeMode, UiLanguage, UiTheme,
 };
 use crate::metadata::DecodedImage;
 use std::sync::Arc;
@@ -72,6 +72,10 @@ pub enum HitId {
     BtnZoomReset,
     BtnZoomIn,
     BtnOriginalSize,
+    BtnRotateCw,
+    BtnFlipH,
+    BtnCopyImage,
+    BtnSlideshow,
     // Empty screen
     BtnOpenFile,
     // Settings window
@@ -89,12 +93,15 @@ pub enum HitId {
     SetStartupSize(StartupSizeMode),
     SetQualityProfile(QualityProfile),
     SetSubScale(u32),
+    SetSlideshowInterval(u32),
     ToggleHwdec,
     TogglePitchCorrection,
+    ToggleLoudnessNorm,
     ToggleHrSeek,
     ToggleSubAutoLoad,
     ToggleEdgeDblClickSeek,
     // UI & Appearance settings
+    SetUiLanguage(UiLanguage),
     SetOverlayHide(u32),
     SetControlBarPos(ControlBarPosition),
     SetUiTheme(UiTheme),
@@ -106,6 +113,7 @@ pub enum HitId {
     ToggleWavySeekbar,
     ToggleThumbPreview,
     ToggleAudioVis,
+    ToggleProcessLoopback,
     ToggleOsdToast,
     ToggleShowTitlePill,
     ToggleAlwaysOnTop,
@@ -120,7 +128,6 @@ pub enum HitId {
     SettingsMouseWheel,
     SettingsMouseImageWheel,
     SettingsKeySlot(Action, u8),
-    SettingsKeySlotClear(Action, u8),
     SettingsKeyReset(Action),
     SettingsResetKeys,
     // Default apps & Management settings
@@ -132,7 +139,11 @@ pub enum HitId {
     SettingsOpenScreenshotDir,
     ToggleRememberVolume,
     TogglePreventSleep,
+    ToggleSmtc,
+    ToggleSingleInstance,
     SettingsOpenConfigFile,
+    SettingsExportConfig,
+    SettingsImportConfig,
     SettingsResetAll,
     // Folder playlist panel
     PlaylistClose,
@@ -169,13 +180,26 @@ pub enum MenuCommand {
     NextFile,
     OriginalSize,
     FitWindow,
+    RotateCw,
+    RotateCcw,
+    FlipHorizontal,
+    ResetTransform,
     SetSpeed(f64),
     SelectAudio(i64),
     SelectSubtitle(Option<i64>),
     LoadExternalSubtitle,
+    AudioDelayPlus,
+    AudioDelayMinus,
+    AudioDelayReset,
+    SubDelayPlus,
+    SubDelayMinus,
+    SubDelayReset,
+    ToggleLoudnessNorm,
     FrameStep,
     FrameBackStep,
     Screenshot,
+    CopyImage,
+    ToggleSlideshow,
     ToggleLoop,
     ToggleAlwaysOnTop,
     ToggleMediaInfo,
@@ -191,6 +215,8 @@ pub enum SubMenuKind {
     Speed,
     AudioTracks,
     SubTracks,
+    Transform,
+    Timing,
 }
 
 #[derive(Debug, Clone)]
@@ -590,7 +616,10 @@ impl UiState {
 }
 
 pub fn format_time(sec: f64) -> String {
-    let s = sec.max(0.0).floor() as u64;
+    if !sec.is_finite() || sec <= 0.0 {
+        return "00:00".to_string();
+    }
+    let s = sec.min(3_599_999.0).floor() as u64;
     let h = s / 3600;
     let m = (s % 3600) / 60;
     let rem = s % 60;
@@ -622,5 +651,15 @@ mod tests {
         assert!(txt.contains("sample.mp4"));
         assert!(txt.contains("[ファイル]"));
         assert!(txt.contains("サイズ: 1.20 MB"));
+    }
+
+    #[test]
+    fn format_time_handles_non_finite_and_negative() {
+        assert_eq!(format_time(f64::NAN), "00:00");
+        assert_eq!(format_time(f64::INFINITY), "00:00");
+        assert_eq!(format_time(f64::NEG_INFINITY), "00:00");
+        assert_eq!(format_time(-42.5), "00:00");
+        assert_eq!(format_time(65.9), "01:05");
+        assert_eq!(format_time(3661.0), "1:01:01");
     }
 }

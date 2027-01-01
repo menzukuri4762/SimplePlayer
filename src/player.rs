@@ -77,6 +77,10 @@ pub struct PlaybackState {
     pub video_w: i32,
     pub video_h: i32,
     pub rotate: i32,
+    pub user_rotate: i32,
+    pub flip_h: bool,
+    pub audio_delay: f64,
+    pub sub_delay: f64,
     pub video_gamma: String,
     pub video_primaries: String,
     pub video_pixfmt: String,
@@ -108,6 +112,10 @@ impl Default for PlaybackState {
             video_w: 0,
             video_h: 0,
             rotate: 0,
+            user_rotate: 0,
+            flip_h: false,
+            audio_delay: 0.0,
+            sub_delay: 0.0,
             video_gamma: String::new(),
             video_primaries: String::new(),
             video_pixfmt: String::new(),
@@ -248,6 +256,8 @@ pub struct Player {
     vsr_pending_sync_at: Option<Instant>,
     viewport_w: i32,
     viewport_h: i32,
+    stream_base_rotate: i32,
+    hflip_vf_active: bool,
 }
 
 impl Player {
@@ -267,6 +277,8 @@ impl Player {
             api.set_opt_str(handle, "config", "no");
             api.set_opt_str(handle, "load-scripts", "no");
             api.set_opt_str(handle, "ytdl", "no");
+            api.set_opt_str(handle, "load-unsafe-playlists", "no");
+            api.set_opt_str(handle, "demuxer-lavf-o", "protocol_whitelist=file,pipe,memory");
             if d3d.is_some() {
                 api.set_opt_str(handle, "vo", "libmpv");
                 api.set_opt_str(handle, "video-timing-offset", "0");
@@ -304,6 +316,9 @@ impl Player {
             api.set_opt_str(handle, "sub-scale", &format!("{:.2}", cfg.sub_scale));
             api.set_opt_str(handle, "audio-file-auto", "no");
             api.set_opt_str(handle, "audio-pitch-correction", if cfg.audio_pitch_correction { "yes" } else { "no" });
+            if cfg.loudness_norm {
+                api.set_opt_str(handle, "af", "@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]");
+            }
             api.set_opt_str(handle, "video-sync", "audio");
             api.set_opt_str(handle, "hr-seek", if cfg.hr_seek { "yes" } else { "no" });
             let init_vol = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
@@ -454,6 +469,8 @@ impl Player {
             vsr_pending_sync_at: None,
             viewport_w: cfg.window_w,
             viewport_h: cfg.window_h,
+            stream_base_rotate: 0,
+            hflip_vf_active: false,
         })
     }
 
@@ -638,6 +655,11 @@ impl Player {
         self.state.video_w = 0;
         self.state.video_h = 0;
         self.state.rotate = 0;
+        self.state.user_rotate = 0;
+        self.state.flip_h = false;
+        self.state.audio_delay = 0.0;
+        self.state.sub_delay = 0.0;
+        self.stream_base_rotate = 0;
         self.state.video_gamma.clear();
         self.state.video_primaries.clear();
         self.state.video_pixfmt.clear();
@@ -645,6 +667,14 @@ impl Player {
         self.state.tracks.clear();
 
         unsafe {
+            self.api.set_prop_str(self.handle, "video-rotate", "no");
+            self.api.set_prop_f64(self.handle, "video-scale-x", 1.0);
+            if self.hflip_vf_active {
+                self.api.cmd(self.handle, &["vf", "remove", "@hflip"]);
+                self.hflip_vf_active = false;
+            }
+            self.api.set_prop_f64(self.handle, "audio-delay", 0.0);
+            self.api.set_prop_f64(self.handle, "sub-delay", 0.0);
             if self.state.media_kind == MediaKind::Audio {
                 self.api.set_prop_str(self.handle, "vid", "no");
             } else {
@@ -773,6 +803,94 @@ impl Player {
         self.state.speed = clamped;
         unsafe {
             self.api.set_prop_f64(self.handle, "speed", clamped);
+        }
+    }
+
+    pub fn set_user_rotate(&mut self, deg: i32) -> i32 {
+        let d = deg.rem_euclid(360) / 90 * 90;
+        self.state.user_rotate = d;
+        if self.state.is_still_image {
+            self.state.rotate = d;
+            return d;
+        }
+        let target = (self.stream_base_rotate + d).rem_euclid(360);
+        self.state.rotate = target;
+        unsafe {
+            if d == 0 {
+                self.api.set_prop_str(self.handle, "video-rotate", "no");
+            } else {
+                self.api.set_prop_str(self.handle, "video-rotate", &target.to_string());
+            }
+        }
+        self.schedule_vsr_sync();
+        d
+    }
+
+    pub fn rotate_step(&mut self, delta_deg: i32) -> i32 {
+        let next = (self.state.user_rotate + delta_deg).rem_euclid(360);
+        self.set_user_rotate(next)
+    }
+
+    pub fn set_flip_h(&mut self, flip: bool) -> bool {
+        self.state.flip_h = flip;
+        if self.state.is_still_image {
+            return flip;
+        }
+        unsafe {
+            let rc = self.api.set_prop_f64(self.handle, "video-scale-x", if flip { -1.0 } else { 1.0 });
+            if rc < 0 {
+                if flip {
+                    let _ = self.api.cmd(self.handle, &["vf", "add", "@hflip:lavfi=[hflip]"]);
+                    self.hflip_vf_active = true;
+                } else if self.hflip_vf_active {
+                    let _ = self.api.cmd(self.handle, &["vf", "remove", "@hflip"]);
+                    self.hflip_vf_active = false;
+                }
+            } else if self.hflip_vf_active {
+                let _ = self.api.cmd(self.handle, &["vf", "remove", "@hflip"]);
+                self.hflip_vf_active = false;
+            }
+        }
+        flip
+    }
+
+    pub fn toggle_flip_h(&mut self) -> bool {
+        self.set_flip_h(!self.state.flip_h)
+    }
+
+    pub fn set_audio_delay(&mut self, sec: f64) -> f64 {
+        let c = (sec.clamp(-10.0, 10.0) * 1000.0).round() / 1000.0;
+        self.state.audio_delay = c;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "audio-delay", c);
+        }
+        c
+    }
+
+    pub fn adjust_audio_delay(&mut self, delta_sec: f64) -> f64 {
+        self.set_audio_delay(self.state.audio_delay + delta_sec)
+    }
+
+    pub fn set_sub_delay(&mut self, sec: f64) -> f64 {
+        let c = (sec.clamp(-60.0, 60.0) * 1000.0).round() / 1000.0;
+        self.state.sub_delay = c;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "sub-delay", c);
+        }
+        c
+    }
+
+    pub fn adjust_sub_delay(&mut self, delta_sec: f64) -> f64 {
+        self.set_sub_delay(self.state.sub_delay + delta_sec)
+    }
+
+    pub fn set_loudness_norm(&self, enabled: bool) {
+        unsafe {
+            self.api.cmd(self.handle, &["af", "remove", "@norm"]);
+            if enabled {
+                self.api
+                    .cmd(self.handle, &["af", "add", "@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]"]);
+            }
         }
     }
 
@@ -1233,7 +1351,11 @@ impl Player {
                                 need_vsr_sync = true;
                             }
                             OBS_ROTATE if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() => {
-                                self.state.rotate = unsafe { *(prop.data as *const i64) } as i32;
+                                let r = unsafe { *(prop.data as *const i64) } as i32;
+                                self.state.rotate = r;
+                                if self.state.user_rotate == 0 {
+                                    self.stream_base_rotate = r.rem_euclid(360);
+                                }
                                 need_vsr_sync = true;
                             }
                             OBS_GAMMA => {

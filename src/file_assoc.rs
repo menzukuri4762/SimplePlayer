@@ -177,7 +177,7 @@ fn set_reg_none(subkey: &str, name: &str) -> Result<(), String> {
 fn register_progid(progid: &str, friendly: &str, exe_str: &str) -> Result<(), String> {
     let base = format!(r"Software\Classes\{}", progid);
     set_reg_sz(&base, None, friendly)?;
-    set_reg_sz(&format!(r"{}\DefaultIcon", base), None, &format!("{},0", exe_str))?;
+    set_reg_sz(&format!(r"{}\DefaultIcon", base), None, &format!("\"{}\",0", exe_str))?;
     set_reg_sz(
         &format!(r"{}\shell\open\command", base),
         None,
@@ -205,7 +205,7 @@ pub fn register_current_user() -> Result<(), String> {
     set_reg_sz(
         CAPABILITIES_PATH,
         Some("ApplicationIcon"),
-        &format!("{},0", exe_str),
+        &format!("\"{}\",0", exe_str),
     )?;
 
     let file_assoc_key = format!(r"{}\FileAssociations", CAPABILITIES_PATH);
@@ -216,7 +216,7 @@ pub fn register_current_user() -> Result<(), String> {
     set_reg_sz(
         &format!(r"{}\DefaultIcon", app_base),
         None,
-        &format!("{},0", exe_str),
+        &format!("\"{}\",0", exe_str),
     )?;
     set_reg_sz(
         &format!(r"{}\shell\open\command", app_base),
@@ -328,11 +328,16 @@ pub fn open_windows_default_apps_settings() {
     }
 }
 
-pub fn open_in_shell(path: &std::path::Path) {
-    let op = to_wide("open");
+/// Safely opens a verified existing directory in Windows Explorer (`explore` verb),
+/// refusing files, executables, or URI schemes that could be abused via `ShellExecuteW("open")`.
+pub fn open_directory_in_shell(path: &std::path::Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let op = to_wide("explore");
     let target = to_wide(&path.to_string_lossy());
     unsafe {
-        let _ = ShellExecuteW(
+        let rc = ShellExecuteW(
             None,
             PCWSTR(op.as_ptr()),
             PCWSTR(target.as_ptr()),
@@ -340,6 +345,32 @@ pub fn open_in_shell(path: &std::path::Path) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+        (rc.0 as isize) > 32
+    }
+}
+
+/// Safely opens the local JSON configuration file after verifying it is an existing `.json` file.
+pub fn open_config_file_in_shell(path: &std::path::Path) -> bool {
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json || !path.is_file() {
+        return false;
+    }
+    let op = to_wide("open");
+    let target = to_wide(&path.to_string_lossy());
+    unsafe {
+        let rc = ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (rc.0 as isize) > 32
     }
 }
 

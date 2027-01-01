@@ -337,6 +337,10 @@ fn load_folder_cover(audio_path: &Path, target_size: u32) -> Option<DecodedImage
         for ext in ["jpg", "jpeg", "png", "webp", "bmp"] {
             let cand = parent.join(format!("{}.{}", base, ext));
             if cand.is_file() {
+                let len = std::fs::metadata(&cand).map(|m| m.len()).unwrap_or(0);
+                if len == 0 || len > MAX_COVER_BYTES {
+                    continue;
+                }
                 if let Ok(bytes) = std::fs::read(&cand) {
                     if let Some(img) = decode_cover_square_wic(&bytes, target_size) {
                         return Some(img);
@@ -347,6 +351,11 @@ fn load_folder_cover(audio_path: &Path, target_size: u32) -> Option<DecodedImage
     }
     None
 }
+
+const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_COVER_DECODE_DIM: u32 = 16384;
+const MAX_COVER_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_THUMB_DIM: u32 = 4096;
 
 fn load_shell_thumbnail_square(path: &Path, target_size: u32) -> Option<DecodedImage> {
     let wide: Vec<u16> = path
@@ -374,6 +383,14 @@ fn load_shell_thumbnail_square(path: &Path, target_size: u32) -> Option<DecodedI
         }
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight as u32;
+        let Some(buf_bytes) = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(4))
+            .filter(|_| w <= MAX_THUMB_DIM && h <= MAX_THUMB_DIM)
+        else {
+            let _ = DeleteObject(hbmp);
+            return None;
+        };
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -386,7 +403,7 @@ fn load_shell_thumbnail_square(path: &Path, target_size: u32) -> Option<DecodedI
             },
             ..Default::default()
         };
-        let mut raw = vec![0u8; (w * h * 4) as usize];
+        let mut raw = vec![0u8; buf_bytes as usize];
         let hdc = GetDC(None);
         let lines = GetDIBits(
             hdc,
@@ -425,9 +442,22 @@ fn load_shell_thumbnail_square(path: &Path, target_size: u32) -> Option<DecodedI
 }
 
 fn crop_scale_pbgra_square(raw: &[u8], src_w: u32, src_h: u32, dst: u32) -> Option<DecodedImage> {
-    if src_w == 0 || src_h == 0 || dst == 0 {
+    if src_w == 0
+        || src_h == 0
+        || dst == 0
+        || src_w > MAX_THUMB_DIM
+        || src_h > MAX_THUMB_DIM
+        || dst > MAX_THUMB_DIM
+    {
         return None;
     }
+    let src_stride = src_w.checked_mul(4)?;
+    let expected_src = (src_stride as usize).checked_mul(src_h as usize)?;
+    if raw.len() < expected_src {
+        return None;
+    }
+    let dst_stride = dst.checked_mul(4)?;
+    let dst_total = (dst_stride as usize).checked_mul(dst as usize)?;
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -436,8 +466,8 @@ fn crop_scale_pbgra_square(raw: &[u8], src_w: u32, src_h: u32, dst: u32) -> Opti
                 src_w,
                 src_h,
                 &GUID_WICPixelFormat32bppPBGRA,
-                src_w * 4,
-                raw,
+                src_stride,
+                &raw[..expected_src],
             )
             .ok()?;
         let crop_side = src_w.min(src_h);
@@ -459,9 +489,8 @@ fn crop_scale_pbgra_square(raw: &[u8], src_w: u32, src_h: u32, dst: u32) -> Opti
         scaler
             .Initialize(&clipper, dst, dst, WICBitmapInterpolationModeHighQualityCubic)
             .ok()?;
-        let stride = dst * 4;
-        let mut pbgra = vec![0u8; (stride * dst) as usize];
-        scaler.CopyPixels(std::ptr::null(), stride, &mut pbgra).ok()?;
+        let mut pbgra = vec![0u8; dst_total];
+        scaler.CopyPixels(std::ptr::null(), dst_stride, &mut pbgra).ok()?;
         Some(DecodedImage {
             id: next_image_id(),
             width: dst,
@@ -475,9 +504,15 @@ fn crop_scale_pbgra_square(raw: &[u8], src_w: u32, src_h: u32, dst: u32) -> Opti
 /// profile conversion (CMYK/YCCK/Display-P3/AdobeRGB -> sRGB), aspect-preserving Center-Crop
 /// into a square of `target_size x target_size`, and HighQualityCubic resampling.
 pub fn decode_cover_square_wic(bytes: &[u8], target_size: u32) -> Option<DecodedImage> {
-    if bytes.is_empty() || target_size == 0 {
+    if bytes.is_empty()
+        || (bytes.len() as u64) > MAX_COVER_BYTES
+        || target_size == 0
+        || target_size > MAX_THUMB_DIM
+    {
         return None;
     }
+    let dst_stride = target_size.checked_mul(4)?;
+    let dst_total = (dst_stride as usize).checked_mul(target_size as usize)?;
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -487,6 +522,17 @@ pub fn decode_cover_square_wic(bytes: &[u8], target_size: u32) -> Option<Decoded
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
+        let mut raw_w = 0u32;
+        let mut raw_h = 0u32;
+        frame.GetSize(&mut raw_w, &mut raw_h).ok()?;
+        if raw_w == 0
+            || raw_h == 0
+            || raw_w > MAX_COVER_DECODE_DIM
+            || raw_h > MAX_COVER_DECODE_DIM
+            || (raw_w as u64).saturating_mul(raw_h as u64) > MAX_COVER_DECODE_PIXELS
+        {
+            return None;
+        }
 
         // Check EXIF orientation metadata on both JPEG IFD and root tag paths
         let mut source: IWICBitmapSource = frame.cast().ok()?;
@@ -606,10 +652,9 @@ pub fn decode_cover_square_wic(bytes: &[u8], target_size: u32) -> Option<Decoded
             .Initialize(&clipper, dst, dst, WICBitmapInterpolationModeHighQualityCubic)
             .ok()?;
 
-        let stride = dst * 4;
-        let mut pbgra = vec![0u8; (stride * dst) as usize];
+        let mut pbgra = vec![0u8; dst_total];
         scaler
-            .CopyPixels(std::ptr::null(), stride, &mut pbgra)
+            .CopyPixels(std::ptr::null(), dst_stride, &mut pbgra)
             .ok()?;
 
         Some(DecodedImage {

@@ -536,7 +536,7 @@ float4 empty_bg_ps(VSOut inp) : SV_TARGET {
 // ============================================================================
 cbuffer ImageBlitCB : register(b0) {
     float4 fit_pan;  // xy = uv_scale, zw = pan_offset_uv
-    float4 img_info; // xy = inv_img_size, zw = unused
+    float4 img_info; // x = inv_img_w, y = inv_img_h, z = rotate_quad (0..3), w = flip_h (0/1)
 };
 
 float4 image_blit_ps(VSOut inp) : SV_TARGET {
@@ -545,7 +545,19 @@ float4 image_blit_ps(VSOut inp) : SV_TARGET {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return float4(base_bg, 1.0);
     }
-    float4 tex = raw_tex.Sample(lin_samp, uv);
+    if (img_info.w > 0.5) {
+        uv.x = 1.0 - uv.x;
+    }
+    float q = img_info.z;
+    float2 suv = uv;
+    if (q > 0.5 && q < 1.5) {
+        suv = float2(uv.y, 1.0 - uv.x);
+    } else if (q >= 1.5 && q < 2.5) {
+        suv = float2(1.0 - uv.x, 1.0 - uv.y);
+    } else if (q >= 2.5) {
+        suv = float2(1.0 - uv.y, uv.x);
+    }
+    float4 tex = raw_tex.Sample(lin_samp, suv);
     float3 rgb = saturate(tex.rgb + base_bg * (1.0 - tex.a));
     return float4(rgb, 1.0);
 }

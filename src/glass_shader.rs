@@ -234,7 +234,7 @@ pub struct GlassShaderEngine {
     still_img_srv: Option<ID3D11ShaderResourceView>,
     still_img_w: u32,
     still_img_h: u32,
-    still_canvas_key: Option<(u64, u32, u32, i32, i32, i32)>,
+    still_canvas_key: Option<(u64, u32, u32, i32, i32, i32, u8, bool)>,
     popup_tex: Option<BackdropTextures>,
     luma_rtv: Option<ID3D11RenderTargetView>,
     luma_tex: Option<ID3D11Texture2D>,
@@ -976,6 +976,8 @@ impl GlassShaderEngine {
         zoom: f64,
         pan_x: f64,
         pan_y: f64,
+        rotate_deg: i32,
+        flip_h: bool,
         need_blur: bool,
         update_luma: bool,
         dynamic_opt: bool,
@@ -983,6 +985,7 @@ impl GlassShaderEngine {
         if out_w == 0 || out_h == 0 || img_w == 0 || img_h == 0 {
             return false;
         }
+        let rot_quad = ((rotate_deg.rem_euclid(360)) / 90) as u8;
         let cache_key = (
             img_id,
             out_w,
@@ -990,6 +993,8 @@ impl GlassShaderEngine {
             (zoom * 1000.0).round() as i32,
             (pan_x * 10000.0).round() as i32,
             (pan_y * 10000.0).round() as i32,
+            rot_quad,
+            flip_h,
         );
         if dynamic_opt
             && self.still_img_id == img_id
@@ -1070,7 +1075,12 @@ impl GlassShaderEngine {
         };
 
         let vp_aspect = out_w as f32 / out_h.max(1) as f32;
-        let img_aspect = img_w as f32 / img_h.max(1) as f32;
+        let (eff_w, eff_h) = if rot_quad % 2 == 1 {
+            (img_h, img_w)
+        } else {
+            (img_w, img_h)
+        };
+        let img_aspect = eff_w as f32 / eff_h.max(1) as f32;
         let zoom_lin = 2.0_f32.powf(zoom as f32).clamp(0.125, 16.0);
         let (sx, sy) = if img_aspect > vp_aspect {
             (1.0 / zoom_lin, (img_aspect / vp_aspect) / zoom_lin)
@@ -1079,7 +1089,12 @@ impl GlassShaderEngine {
         };
         let cb = ImageBlitCB {
             fit_pan: [sx, sy, pan_x as f32, pan_y as f32],
-            img_info: [1.0 / img_w as f32, 1.0 / img_h as f32, zoom_lin, 0.0],
+            img_info: [
+                1.0 / img_w as f32,
+                1.0 / img_h as f32,
+                rot_quad as f32,
+                if flip_h { 1.0 } else { 0.0 },
+            ],
         };
 
         let ok = unsafe {

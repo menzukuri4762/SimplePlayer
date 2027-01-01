@@ -1,3 +1,5 @@
+use crate::config::UiLanguage;
+use crate::i18n::tr;
 use crate::playlist::{AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS};
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
@@ -5,8 +7,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_ALLOWMULTISELECT,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -20,7 +22,7 @@ fn exts_to_pattern(exts: &[&str]) -> String {
         .join(";")
 }
 
-pub fn open_media_files_dialog(owner: HWND) -> Vec<PathBuf> {
+pub fn open_media_files_dialog(owner: HWND, lang: UiLanguage) -> Vec<PathBuf> {
     let mut results = Vec::new();
     unsafe {
         let Ok(dialog): Result<IFileOpenDialog, _> =
@@ -29,7 +31,7 @@ pub fn open_media_files_dialog(owner: HWND) -> Vec<PathBuf> {
             return results;
         };
 
-        let title = to_wide("メディアファイルを開く");
+        let title = to_wide(tr(lang, "メディアファイルを開く", "Open Media Files"));
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
 
         let opts = dialog.GetOptions().unwrap_or_default();
@@ -42,15 +44,15 @@ pub fn open_media_files_dialog(owner: HWND) -> Vec<PathBuf> {
         let img_pat = exts_to_pattern(IMAGE_EXTENSIONS);
         let all_pat = format!("{};{};{}", vid_pat, aud_pat, img_pat);
 
-        let n_all = to_wide("対応メディア (動画・音声・画像)");
+        let n_all = to_wide(tr(lang, "対応メディア (動画・音声・画像)", "Supported Media (Video, Audio, Image)"));
         let p_all = to_wide(&all_pat);
-        let n_vid = to_wide("動画ファイル");
+        let n_vid = to_wide(tr(lang, "動画ファイル", "Video Files"));
         let p_vid = to_wide(&vid_pat);
-        let n_aud = to_wide("音声ファイル");
+        let n_aud = to_wide(tr(lang, "音声ファイル", "Audio Files"));
         let p_aud = to_wide(&aud_pat);
-        let n_img = to_wide("画像ファイル");
+        let n_img = to_wide(tr(lang, "画像ファイル", "Image Files"));
         let p_img = to_wide(&img_pat);
-        let n_any = to_wide("すべてのファイル (*.*)");
+        let n_any = to_wide(tr(lang, "すべてのファイル (*.*)", "All Files (*.*)"));
         let p_any = to_wide("*.*");
 
         let specs = [
@@ -96,19 +98,19 @@ pub fn open_media_files_dialog(owner: HWND) -> Vec<PathBuf> {
     results
 }
 
-pub fn open_subtitle_dialog(owner: HWND) -> Option<PathBuf> {
+pub fn open_subtitle_dialog(owner: HWND, lang: UiLanguage) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let title = to_wide("字幕ファイルを開く");
+        let title = to_wide(tr(lang, "字幕ファイルを開く", "Open Subtitle File"));
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
         let opts = dialog.GetOptions().unwrap_or_default();
         let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
 
         let sub_pat = exts_to_pattern(SUBTITLE_EXTENSIONS);
-        let n_sub = to_wide("字幕ファイル");
+        let n_sub = to_wide(tr(lang, "字幕ファイル", "Subtitle Files"));
         let p_sub = to_wide(&sub_pat);
-        let n_any = to_wide("すべてのファイル (*.*)");
+        let n_any = to_wide(tr(lang, "すべてのファイル (*.*)", "All Files (*.*)"));
         let p_any = to_wide("*.*");
         let specs = [
             COMDLG_FILTERSPEC {
@@ -139,6 +141,62 @@ pub fn pick_folder_dialog(owner: HWND, title_str: &str) -> Option<PathBuf> {
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
         let opts = dialog.GetOptions().unwrap_or_default();
         let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr_to_path(pwstr);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        path
+    }
+}
+
+pub fn save_config_dialog(owner: HWND, lang: UiLanguage) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let title = to_wide(tr(lang, "設定をエクスポート", "Export Settings"));
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+
+        let n_json = to_wide(tr(lang, "JSON 設定ファイル (*.json)", "JSON Settings (*.json)"));
+        let p_json = to_wide("*.json");
+        let specs = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(n_json.as_ptr()),
+            pszSpec: PCWSTR(p_json.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&specs);
+        let def_ext = to_wide("json");
+        let _ = dialog.SetDefaultExtension(PCWSTR(def_ext.as_ptr()));
+        let def_name = to_wide("simpleplayer-config.json");
+        let _ = dialog.SetFileName(PCWSTR(def_name.as_ptr()));
+
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr_to_path(pwstr);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        path
+    }
+}
+
+pub fn open_config_dialog(owner: HWND, lang: UiLanguage) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let title = to_wide(tr(lang, "設定をインポート", "Import Settings"));
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+
+        let n_json = to_wide(tr(lang, "JSON 設定ファイル (*.json)", "JSON Settings (*.json)"));
+        let p_json = to_wide("*.json");
+        let specs = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(n_json.as_ptr()),
+            pszSpec: PCWSTR(p_json.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&specs);
 
         dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;

@@ -116,9 +116,18 @@ impl DecodedStillImage {
 /// - `Ok(Some(img))` for decoded single-frame images
 /// - `Ok(None)` for multi-frame animated images (GIF/WebP/APNG) so `libmpv` handles playback
 /// - `Err(())` if WIC cannot decode this file (caller falls back to `libmpv`)
+const MAX_STILL_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DECODE_DIM: u32 = 32768;
+const MAX_DECODE_PIXELS: u64 = 200_000_000;
+
 pub fn decode_still_image_wic(path: &Path) -> Result<Option<DecodedStillImage>, ()> {
+    let meta = std::fs::metadata(path).map_err(|_| ())?;
+    let file_len = meta.len();
+    if file_len == 0 || file_len > MAX_STILL_IMAGE_BYTES {
+        return Err(());
+    }
     let bytes = std::fs::read(path).map_err(|_| ())?;
-    if bytes.is_empty() {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_STILL_IMAGE_BYTES {
         return Err(());
     }
     decode_still_image_bytes_wic(path, &bytes)
@@ -128,6 +137,9 @@ pub fn decode_still_image_bytes_wic(
     path: &Path,
     bytes: &[u8],
 ) -> Result<Option<DecodedStillImage>, ()> {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_STILL_IMAGE_BYTES {
+        return Err(());
+    }
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|_| ())?;
@@ -145,6 +157,18 @@ pub fn decode_still_image_bytes_wic(
         }
 
         let frame = decoder.GetFrame(0).map_err(|_| ())?;
+        // Reject decompression bombs BEFORE creating WIC transform/scaler pipelines or allocating buffers.
+        let mut raw_w = 0u32;
+        let mut raw_h = 0u32;
+        frame.GetSize(&mut raw_w, &mut raw_h).map_err(|_| ())?;
+        if raw_w == 0
+            || raw_h == 0
+            || raw_w > MAX_DECODE_DIM
+            || raw_h > MAX_DECODE_DIM
+            || (raw_w as u64).saturating_mul(raw_h as u64) > MAX_DECODE_PIXELS
+        {
+            return Err(());
+        }
         let container_format = decoder
             .GetContainerFormat()
             .map(|g| wic_container_label(g, path))
@@ -300,12 +324,175 @@ pub fn decode_still_image_bytes_wic(
     }
 }
 
+/// Applies clockwise rotation (0/90/180/270) and optional horizontal flip (in display space,
+/// matching `image_blit_ps`) to a premultiplied BGRA image buffer.
+pub fn transform_pbgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rotate_deg: i32,
+    flip_h: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src.len() < expected {
+        return None;
+    }
+    let q = (rotate_deg.rem_euclid(360) / 90) as u32;
+    if q == 0 && !flip_h {
+        return Some((src_w, src_h, src[..expected].to_vec()));
+    }
+    let (dst_w, dst_h) = if q % 2 == 1 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let mut dst = vec![0u8; expected];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let ux = if flip_h { dw - 1 - dx } else { dx };
+            let uy = dy;
+            let (sx, sy) = match q {
+                1 => (uy, sh - 1 - ux),
+                2 => (sw - 1 - ux, sh - 1 - uy),
+                3 => (sw - 1 - uy, ux),
+                _ => (ux, uy),
+            };
+            let s_off = (sy * sw + sx) * 4;
+            let d_off = (dy * dw + dx) * 4;
+            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+        }
+    }
+    Some((dst_w, dst_h, dst))
+}
+
+/// Copies a decoded still image (applying current rotation and horizontal flip) to the Windows
+/// clipboard as a 32-bit opaque BGRA `CF_DIB` bitmap.
+pub fn copy_still_image_to_clipboard(
+    hwnd: HWND,
+    img: &DecodedStillImage,
+    rotate_deg: i32,
+    flip_h: bool,
+) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    const CF_DIB: u32 = 8;
+
+    let (w, h, pbgra) = transform_pbgra(&img.pbgra, img.width, img.height, rotate_deg, flip_h)
+        .ok_or_else(|| "Invalid image buffer".to_string())?;
+    let row_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "Image size overflow".to_string())?;
+    let pix_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| "Image size overflow".to_string())?;
+    let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let total = hdr_size
+        .checked_add(pix_bytes)
+        .ok_or_else(|| "Clipboard buffer overflow".to_string())?;
+
+    let bih = BITMAPINFOHEADER {
+        biSize: hdr_size as u32,
+        biWidth: w as i32,
+        biHeight: h as i32, // bottom-up DIB for maximum app compatibility
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: pix_bytes as u32,
+        ..Default::default()
+    };
+
+    unsafe {
+        let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total)
+            .map_err(|e| format!("GlobalAlloc failed: {}", e))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock failed".into());
+        }
+        std::ptr::copy_nonoverlapping(&bih as *const BITMAPINFOHEADER as *const u8, ptr, hdr_size);
+        let dst_pix = ptr.add(hdr_size);
+        // Write bottom-up rows with dark background flattened onto premultiplied alpha for clean paste
+        for y in 0..h as usize {
+            let src_y = (h as usize) - 1 - y;
+            let s_row = &pbgra[src_y * row_bytes..(src_y + 1) * row_bytes];
+            let d_row = std::slice::from_raw_parts_mut(dst_pix.add(y * row_bytes), row_bytes);
+            for (sc, dc) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                let a = sc[3];
+                if a == 255 {
+                    dc[0] = sc[0];
+                    dc[1] = sc[1];
+                    dc[2] = sc[2];
+                    dc[3] = 255;
+                } else {
+                    let inv = 255u16.saturating_sub(a as u16);
+                    dc[0] = (sc[0] as u16 + (20 * inv) / 255).min(255) as u8;
+                    dc[1] = (sc[1] as u16 + (14 * inv) / 255).min(255) as u8;
+                    dc[2] = (sc[2] as u16 + (12 * inv) / 255).min(255) as u8;
+                    dc[3] = 255;
+                }
+            }
+        }
+        let _ = GlobalUnlock(hmem);
+
+        if OpenClipboard(hwnd).is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("OpenClipboard failed".into());
+        }
+        let _ = EmptyClipboard();
+        let set_res = SetClipboardData(CF_DIB, HANDLE(hmem.0));
+        let _ = CloseClipboard();
+        if set_res.is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("SetClipboardData failed".into());
+        }
+    }
+    Ok(())
+}
+
 /// Saves a decoded still image via WIC (PNG or JPEG; WebP falls back cleanly to PNG).
+#[cfg(test)]
 pub fn save_still_image_wic(
     img: &DecodedStillImage,
     out_path: &Path,
     fmt: ScreenshotFormat,
 ) -> Result<(), String> {
+    save_still_image_wic_transformed(img, 0, false, out_path, fmt)
+}
+
+/// Saves a decoded still image via WIC with optional rotation and horizontal flip applied.
+pub fn save_still_image_wic_transformed(
+    img: &DecodedStillImage,
+    rotate_deg: i32,
+    flip_h: bool,
+    out_path: &Path,
+    fmt: ScreenshotFormat,
+) -> Result<(), String> {
+    let (save_w, save_h, transformed_buf);
+    let save_bytes: &[u8] = if rotate_deg.rem_euclid(360) == 0 && !flip_h {
+        save_w = img.width;
+        save_h = img.height;
+        &img.pbgra
+    } else {
+        let (tw, th, buf) = transform_pbgra(&img.pbgra, img.width, img.height, rotate_deg, flip_h)
+            .ok_or_else(|| "Image transform failed".to_string())?;
+        save_w = tw;
+        save_h = th;
+        transformed_buf = buf;
+        &transformed_buf
+    };
     let (container, actual_path) = match fmt {
         ScreenshotFormat::Jpg => (GUID_ContainerFormatJpeg, out_path.to_path_buf()),
         ScreenshotFormat::Png => (GUID_ContainerFormatPng, out_path.to_path_buf()),
@@ -321,11 +508,11 @@ pub fn save_still_image_wic(
                 .map_err(|e| format!("WIC init failed: {}", e))?;
         let bmp = factory
             .CreateBitmapFromMemory(
-                img.width,
-                img.height,
+                save_w,
+                save_h,
                 &GUID_WICPixelFormat32bppPBGRA,
-                img.width * 4,
-                &img.pbgra,
+                save_w * 4,
+                save_bytes,
             )
             .map_err(|e| format!("WIC bitmap failed: {}", e))?;
         let encoder = factory
@@ -355,7 +542,7 @@ pub fn save_still_image_wic(
             .Initialize(props.as_ref())
             .map_err(|e| format!("Frame init failed: {}", e))?;
         frame
-            .SetSize(img.width, img.height)
+            .SetSize(save_w, save_h)
             .map_err(|e| format!("SetSize failed: {}", e))?;
         let mut pf = if fmt == ScreenshotFormat::Jpg {
             GUID_WICPixelFormat24bppBGR
@@ -833,5 +1020,50 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn wic_rejects_decompression_bomb_dimensions() {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        // Minimal BMP header claiming 50000 x 50000 (2.5 billion pixels) — tiny payload, huge dimensions.
+        let mut bmp = vec![0u8; 64];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[2..6].copy_from_slice(&(64u32).to_le_bytes());
+        bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
+        bmp[14..18].copy_from_slice(&(40u32).to_le_bytes()); // BITMAPINFOHEADER
+        bmp[18..22].copy_from_slice(&(50_000i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(50_000i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&(1u16).to_le_bytes()); // planes
+        bmp[28..30].copy_from_slice(&(24u16).to_le_bytes()); // bpp
+        let res = decode_still_image_bytes_wic(Path::new("bomb.bmp"), &bmp);
+        assert!(res.is_err(), "oversized dimensions must be rejected before allocation");
+        if com_ok {
+            unsafe { CoUninitialize(); }
+        }
+    }
+
+    #[test]
+    fn transform_pbgra_rotates_and_flips_accurately() {
+        // 2x1 image: left pixel = A(1,2,3,255), right pixel = B(4,5,6,255)
+        let src = vec![1, 2, 3, 255, 4, 5, 6, 255];
+
+        // Horizontal flip -> [B, A]
+        let (w, h, fl) = transform_pbgra(&src, 2, 1, 0, true).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&fl[0..4], &[4, 5, 6, 255]);
+        assert_eq!(&fl[4..8], &[1, 2, 3, 255]);
+
+        // 90° CW -> 1x2 column: top = A, bottom = B
+        let (w90, h90, r90) = transform_pbgra(&src, 2, 1, 90, false).unwrap();
+        assert_eq!((w90, h90), (1, 2));
+        assert_eq!(&r90[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&r90[4..8], &[4, 5, 6, 255]);
+
+        // 270° CW -> 1x2 column: top = B, bottom = A
+        let (w270, h270, r270) = transform_pbgra(&src, 2, 1, 270, false).unwrap();
+        assert_eq!((w270, h270), (1, 2));
+        assert_eq!(&r270[0..4], &[4, 5, 6, 255]);
+        assert_eq!(&r270[4..8], &[1, 2, 3, 255]);
     }
 }

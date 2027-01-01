@@ -8,18 +8,22 @@ mod dialogs;
 mod file_assoc;
 mod glass;
 mod glass_shader;
+mod i18n;
 mod image_viewer;
 mod metadata;
 mod mpv_ffi;
 mod player;
 mod playlist;
+mod smtc;
 mod thumbnail;
 mod ui_renderer;
 mod ui_state;
 
 use std::path::PathBuf;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{
     SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
 };
@@ -28,8 +32,55 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, MessageBoxW,
+    SendMessageTimeoutW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SMTO_ABORTIFHUNG, WM_COPYDATA,
 };
+
+pub const COPYDATA_OPEN_PATHS_MAGIC: usize = 0x5350_4F50;
+
+fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
+    unsafe {
+        let Ok(existing) = FindWindowW(w!("SimplePlayerMainWnd"), PCWSTR::null()) else {
+            return false;
+        };
+        if existing.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let strings: Vec<String> = files
+            .iter()
+            .map(|p| {
+                std::fs::canonicalize(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let Ok(payload) = serde_json::to_vec(&strings) else {
+            return false;
+        };
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_OPEN_PATHS_MAGIC,
+            cbData: payload.len() as u32,
+            lpData: payload.as_ptr() as *mut _,
+        };
+        let mut res = 0usize;
+        let sent = SendMessageTimeoutW(
+            existing,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut res),
+        );
+        sent.0 != 0 && res == 1
+    }
+}
 
 fn show_msg_box(title: &str, text: &str, error: bool) {
     let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -63,6 +114,7 @@ fn main() {
     let mut silent = false;
     let mut do_register = false;
     let mut do_unregister = false;
+    let mut force_new_window = false;
     let mut literal_paths = false;
     let mut open_files = Vec::new();
 
@@ -76,6 +128,10 @@ fn main() {
                     }
                     "--unregister" => {
                         do_unregister = true;
+                        continue;
+                    }
+                    "--new-window" => {
+                        force_new_window = true;
                         continue;
                     }
                     "--silent" => {
@@ -133,6 +189,14 @@ fn main() {
         };
         cleanup_apartment();
         std::process::exit(code);
+    }
+
+    if !force_new_window {
+        let (cfg, _, _) = config::AppConfig::load();
+        if cfg.single_instance && try_forward_to_existing_instance(&open_files) {
+            cleanup_apartment();
+            return;
+        }
     }
 
     if let Err(err) = app::run(open_files) {

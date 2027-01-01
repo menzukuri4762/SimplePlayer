@@ -2,6 +2,7 @@ use crate::anim::UiAnimState;
 use crate::audio_meter::{VIS_BAR_COUNT, VIS_WAVE_SAMPLES};
 use crate::config::*;
 use crate::glass_shader::{GlassPassParams, GlassShaderEngine};
+use crate::i18n::{action_group_label, is_en, tr};
 use crate::metadata::{AudioMeta, DecodedImage};
 use crate::player::PlaybackState;
 use crate::playlist::{Playlist, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
@@ -1048,6 +1049,8 @@ impl UiResources {
         zoom: f64,
         pan_x: f64,
         pan_y: f64,
+        rotate_deg: i32,
+        flip_h: bool,
         need_blur: bool,
         update_luma: bool,
         dynamic_opt: bool,
@@ -1057,7 +1060,7 @@ impl UiResources {
         {
             sh.render_still_image_to_canvas(
                 d3d, ctx, out_w, out_h, img_id, img_w, img_h, pbgra, zoom, pan_x, pan_y,
-                need_blur, update_luma, dynamic_opt,
+                rotate_deg, flip_h, need_blur, update_luma, dynamic_opt,
             )
         } else {
             false
@@ -1440,6 +1443,19 @@ pub fn compute_audio_top_buttons(
         None
     };
     (pl_rect, info_rect, top_right_edge)
+}
+
+/// Computes the in-window OSD toast pill rect in Audio mode, centered near the bottom of the
+/// album artwork so it never overlaps track metadata, top buttons, waveform, or transport dock.
+pub fn compute_audio_toast_rect(lw: f32, lh: f32, tw_dip: f32, ta_toast: f32) -> RectF {
+    let lay = compute_audio_layout(lw, lh);
+    let th_dip = 30.0_f32;
+    let margin = 12.0_f32;
+    let tx = (lay.art_rect.x + (lay.art_rect.w - tw_dip) * 0.5)
+        .clamp(margin, (lw - tw_dip - margin).max(margin));
+    let base_y = (lay.art_rect.bottom() - th_dip - 10.0).max(lay.art_rect.y + 8.0);
+    let ty = base_y + (1.0 - ta_toast.clamp(0.0, 1.0)) * 4.0;
+    RectF::new(tx, ty, tw_dip, th_dip)
 }
 
 /// Generates an opaque (`alpha = 255`) Apple Pro Studio ambient Layer 0 BGRA canvas for Empty mode.
@@ -2599,15 +2615,16 @@ impl<'a> DrawCtx<'a> {
             y += 66.0;
         }
 
+        let lang = cfg.ui_language;
         self.draw_text(
-            "ここにファイルをドロップ",
+            tr(lang, "ここにファイルをドロップ", "Drop files here"),
             &self.res.fmt_title_center,
             RectF::new(card.x + 16.0, y, (card.w - 32.0).max(120.0), 24.0),
             rgba(0.98, 0.99, 1.0, 0.96),
         );
         y += 26.0;
         self.draw_text(
-            "動画・音声・画像に対応",
+            tr(lang, "動画・音声・画像に対応", "Video, audio, and images"),
             &self.res.fmt_small_center,
             RectF::new(card.x + 16.0, y, (card.w - 32.0).max(120.0), 20.0),
             rgba(0.84, 0.88, 0.94, 0.80),
@@ -2616,7 +2633,7 @@ impl<'a> DrawCtx<'a> {
 
         let btn = RectF::new(cx - 76.0, y, 152.0, 34.0);
         self.draw_button_bg(btn, 17.0, hovered == Some(&HitId::BtnOpenFile), false, true, false, false);
-        self.draw_text("ファイルを開く", &self.res.fmt_small_center, btn, self.primary_btn_text_color());
+        self.draw_text(tr(lang, "ファイルを開く", "Open File"), &self.res.fmt_small_center, btn, self.primary_btn_text_color());
         hits.push(HitBox { id: HitId::BtnOpenFile, rect: btn });
 
         let open_hint = cfg
@@ -2838,7 +2855,7 @@ impl<'a> DrawCtx<'a> {
         self.draw_liquid_glass_chrome(bar, 22.0, cfg.glass_style);
 
         let pad_x = 18.0;
-        let seek_hit = RectF::new(pad_x, 9.0, (w - pad_x * 2.0).max(40.0), 18.0);
+        let seek_hit = RectF::new(pad_x, 8.0, (w - pad_x * 2.0).max(40.0), 16.0);
         ui.seek_bar_rect = seek_hit;
         ui.hits_bottom.push(HitBox { id: HitId::SeekBar, rect: seek_hit });
 
@@ -2931,7 +2948,7 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        let row_y = 34.0;
+        let row_y = 32.0;
         let bs = 32.0;
         let gap = 6.0;
         let inner_x = 14.0;
@@ -3129,24 +3146,74 @@ impl<'a> DrawCtx<'a> {
             active.retain(|&(_, it, _)| it != drop_cand);
         }
 
-        let lw = group_w(&active, ControlBarZone::Left);
-        let cw = group_w(&active, ControlBarZone::Center);
-        let rw = group_w(&active, ControlBarZone::Right);
+        // If items still exceed `inner_w` (e.g. WYSIWYG preview with `drop_order = &[]` or narrow
+        // custom layouts), compress gaps first and then proportionally scale item widths so zones
+        // never overlap each other.
+        let count_zone = |z: ControlBarZone| -> usize {
+            active.iter().filter(|&&(_, _, iz)| iz == z).count()
+        };
+        let lc = count_zone(ControlBarZone::Left);
+        let cc = count_zone(ControlBarZone::Center);
+        let rc = count_zone(ControlBarZone::Right);
+        let parts = (lc > 0) as usize + (cc > 0) as usize + (rc > 0) as usize;
+        let total_gaps = lc.saturating_sub(1)
+            + cc.saturating_sub(1)
+            + rc.saturating_sub(1)
+            + parts.saturating_sub(1);
+        let raw_widths_sum: f32 = active.iter().map(|&(_, it, _)| item_w(it)).sum();
 
-        let left_end = if lw > 0.0 { inner_x + lw + gap } else { inner_x };
-        let right_start = if rw > 0.0 { inner_x + inner_w - rw } else { inner_x + inner_w };
-        let max_cx = if rw > 0.0 { (right_start - gap - cw).max(left_end) } else { (right_start - cw).max(left_end) };
+        let mut eff_gap = gap;
+        let mut width_scale = 1.0_f32;
+        if total_gaps > 0 && raw_widths_sum + total_gaps as f32 * eff_gap > inner_w {
+            let avail_for_gaps = (inner_w - raw_widths_sum).max(0.0);
+            eff_gap = (avail_for_gaps / total_gaps as f32).clamp(1.5, gap);
+        }
+        let needed_after_gap = raw_widths_sum + total_gaps as f32 * eff_gap;
+        if needed_after_gap > inner_w && raw_widths_sum > 1.0 {
+            let avail_for_items = (inner_w - total_gaps as f32 * eff_gap).max(1.0);
+            width_scale = (avail_for_items / raw_widths_sum).min(1.0);
+        }
+
+        let scaled_w = |it: ControlBarItem| -> f32 { item_w(it) * width_scale };
+        let scaled_group_w = |z: ControlBarZone| -> f32 {
+            let mut sum = 0.0_f32;
+            let mut cnt = 0usize;
+            for &(_, it, iz) in &active {
+                if iz == z {
+                    sum += scaled_w(it);
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 { 0.0 } else { sum + eff_gap * (cnt - 1) as f32 }
+        };
+
+        let lw = scaled_group_w(ControlBarZone::Left);
+        let cw = scaled_group_w(ControlBarZone::Center);
+        let rw = scaled_group_w(ControlBarZone::Right);
+
+        let left_end = if lw > 0.0 { inner_x + lw + eff_gap } else { inner_x };
+        let right_start = if rw > 0.0 {
+            let min_rx = left_end + if cw > 0.0 { cw + eff_gap } else { 0.0 };
+            (inner_x + inner_w - rw).max(min_rx)
+        } else {
+            inner_x + inner_w
+        };
+        let max_cx = if rw > 0.0 {
+            (right_start - eff_gap - cw).max(left_end)
+        } else {
+            (right_start - cw).max(left_end)
+        };
         let mut cx = (inner_x + (inner_w - cw) * 0.5).clamp(left_end, max_cx);
         let mut lx = inner_x;
         let mut rx = right_start;
 
         let mut out = Vec::with_capacity(active.len());
         for &(idx, it, z) in &active {
-            let iw = item_w(it);
+            let iw = scaled_w(it);
             let x = match z {
-                ControlBarZone::Left => { let px = lx; lx += iw + gap; px }
-                ControlBarZone::Center => { let px = cx; cx += iw + gap; px }
-                ControlBarZone::Right => { let px = rx; rx += iw + gap; px }
+                ControlBarZone::Left => { let px = lx; lx += iw + eff_gap; px }
+                ControlBarZone::Center => { let px = cx; cx += iw + eff_gap; px }
+                ControlBarZone::Right => { let px = rx; rx += iw + eff_gap; px }
             };
             out.push((idx, it, z, x, iw));
         }
@@ -3173,8 +3240,8 @@ impl<'a> DrawCtx<'a> {
         self.draw_liquid_glass_chrome(bar, 22.0, cfg.glass_style);
 
         let cx = w * 0.5;
-        let pad_edge = 12.0;
-        let gap = 4.0;
+        let pad_edge = 16.0;
+        let gap = 5.0;
         let seek_pad = 8.0;
         let min_seek_h = if h >= 260.0 { 44.0 } else { 24.0 };
         let bs = 28.0;
@@ -3192,7 +3259,7 @@ impl<'a> DrawCtx<'a> {
                 | ControlBarItem::Fullscreen => bs,
                 ControlBarItem::Time => 18.0,
                 ControlBarItem::Speed => 24.0,
-                ControlBarItem::Volume => 70.0, // 52 slider + 2 gap + 16 pct
+                ControlBarItem::Volume => 74.0, // 52 slider + 2 gap + 16 pct + 4 bottom clearance
             }
         };
         let skip_sec = cfg.edge_seek_sec.round() as i32;
@@ -3455,6 +3522,7 @@ impl<'a> DrawCtx<'a> {
     // =========================================================================
     // 4. FLOATING BOTTOM IMAGE CAPSULE (Clean separation of readout vs buttons)
     // =========================================================================
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_image_bottom_capsule(
         &self,
         w: f32,
@@ -3464,6 +3532,7 @@ impl<'a> DrawCtx<'a> {
         fullscreen: bool,
         has_prev: bool,
         has_next: bool,
+        slideshow_active: bool,
         ui: &mut UiState,
     ) {
         ui.hits_bottom.clear();
@@ -3483,17 +3552,7 @@ impl<'a> DrawCtx<'a> {
         self.draw_button_bg(r_next, 8.0, ui.hovered_bottom == Some(HitId::BtnNext), false, false, false, false);
         self.draw_icon_next(r_next.x + 16.0, r_next.y + 16.0, if has_next { self.ink_primary() } else { self.ink_disabled() });
         ui.hits_bottom.push(HitBox { id: HitId::BtnNext, rect: r_next });
-        x += bs + 12.0;
-
-        let (ew, eh) = playback.effective_video_size();
-        if ew > 0 && eh > 0 && w >= 330.0 {
-            self.draw_text_tabular(
-                &format!("{}×{}", ew, eh),
-                &self.res.fmt_small,
-                RectF::new(x, y, 88.0, bs),
-                self.ink_secondary(),
-            );
-        }
+        x += bs + 10.0;
 
         let mut rx = w - 10.0;
 
@@ -3537,6 +3596,61 @@ impl<'a> DrawCtx<'a> {
         self.draw_button_bg(r_zo, 8.0, ui.hovered_bottom == Some(HitId::BtnZoomOut), false, false, false, false);
         self.draw_icon_minus(r_zo.x + 14.0, r_zo.y + 14.0, self.ink_primary());
         ui.hits_bottom.push(HitBox { id: HitId::BtnZoomOut, rect: r_zo });
+
+        // Auxiliary image viewer tools (placed cleanly if space permits)
+        if rx - x >= 36.0 {
+            rx -= 8.0;
+            // Slideshow toggle
+            if rx - x >= 32.0 && w >= 420.0 {
+                rx -= 28.0;
+                let r_ss = RectF::new(rx, y + 2.0, 28.0, 28.0);
+                self.draw_button_bg(r_ss, 8.0, ui.hovered_bottom == Some(HitId::BtnSlideshow), slideshow_active, false, false, false);
+                let sc = if slideshow_active { self.active_tint_color() } else { self.ink_primary() };
+                self.draw_icon_slideshow(r_ss.x + 14.0, r_ss.y + 14.0, slideshow_active, sc);
+                ui.hits_bottom.push(HitBox { id: HitId::BtnSlideshow, rect: r_ss });
+                rx -= 4.0;
+            }
+            // Copy image to clipboard
+            if rx - x >= 32.0 && w >= 460.0 {
+                rx -= 28.0;
+                let r_cp = RectF::new(rx, y + 2.0, 28.0, 28.0);
+                self.draw_button_bg(r_cp, 8.0, ui.hovered_bottom == Some(HitId::BtnCopyImage), false, false, false, false);
+                self.draw_icon_copy(r_cp.x + 14.0, r_cp.y + 14.0, self.ink_primary());
+                ui.hits_bottom.push(HitBox { id: HitId::BtnCopyImage, rect: r_cp });
+                rx -= 4.0;
+            }
+            // Horizontal flip
+            if rx - x >= 32.0 && w >= 496.0 {
+                rx -= 28.0;
+                let r_fl = RectF::new(rx, y + 2.0, 28.0, 28.0);
+                self.draw_button_bg(r_fl, 8.0, ui.hovered_bottom == Some(HitId::BtnFlipH), playback.flip_h, false, false, false);
+                let fc = if playback.flip_h { self.active_tint_color() } else { self.ink_primary() };
+                self.draw_icon_flip_h(r_fl.x + 14.0, r_fl.y + 14.0, fc);
+                ui.hits_bottom.push(HitBox { id: HitId::BtnFlipH, rect: r_fl });
+                rx -= 4.0;
+            }
+            // 90° CW rotate
+            if rx - x >= 32.0 && w >= 380.0 {
+                rx -= 28.0;
+                let r_rt = RectF::new(rx, y + 2.0, 28.0, 28.0);
+                let rot_on = playback.user_rotate != 0;
+                self.draw_button_bg(r_rt, 8.0, ui.hovered_bottom == Some(HitId::BtnRotateCw), rot_on, false, false, false);
+                let rc = if rot_on { self.active_tint_color() } else { self.ink_primary() };
+                self.draw_icon_rotate_cw(r_rt.x + 14.0, r_rt.y + 14.0, rc);
+                ui.hits_bottom.push(HitBox { id: HitId::BtnRotateCw, rect: r_rt });
+            }
+        }
+
+        let (ew, eh) = playback.effective_video_size();
+        let avail_meta_w = rx - x - 8.0;
+        if ew > 0 && eh > 0 && avail_meta_w >= 66.0 {
+            self.draw_text_tabular(
+                &format!("{}×{}", ew, eh),
+                &self.res.fmt_small,
+                RectF::new(x, y, avail_meta_w.min(92.0), bs),
+                self.ink_secondary(),
+            );
+        }
     }
 
     // =========================================================================
@@ -4306,9 +4420,10 @@ impl<'a> DrawCtx<'a> {
         st.scroll_track = RectF::default();
         self.draw_glass_surface(RectF::new(0.0, 0.0, w, h), 16.0, cfg.glass_style, GlassSurface::Menu);
 
+        let lang = cfg.ui_language;
         // Header
         self.draw_text(
-            &format!("フォルダ一覧 ({})", playlist.items.len()),
+            &format!("{} ({})", tr(lang, "フォルダ一覧", "Playlist"), playlist.items.len()),
             &self.res.fmt_section,
             RectF::new(16.0, 12.0, w - 88.0, 22.0),
             rgba(0.98, 0.99, 1.0, 0.96),
@@ -4330,10 +4445,10 @@ impl<'a> DrawCtx<'a> {
         let seg_box = RectF::new(12.0, sort_y, w - 24.0 - dir_w - 6.0, sort_h);
         self.draw_recessed_well(seg_box, 13.0);
         let opts = [
-            (PlaylistSortBy::Name, PlaylistSortBy::Name.label_ja()),
-            (PlaylistSortBy::Modified, PlaylistSortBy::Modified.label_ja()),
-            (PlaylistSortBy::Size, PlaylistSortBy::Size.label_ja()),
-            (PlaylistSortBy::Kind, PlaylistSortBy::Kind.label_ja()),
+            (PlaylistSortBy::Name, PlaylistSortBy::Name.label(lang)),
+            (PlaylistSortBy::Modified, PlaylistSortBy::Modified.label(lang)),
+            (PlaylistSortBy::Size, PlaylistSortBy::Size.label(lang)),
+            (PlaylistSortBy::Kind, PlaylistSortBy::Kind.label(lang)),
         ];
         let iw = (seg_box.w - 4.0) / opts.len() as f32;
         for (i, (by, lbl)) in opts.into_iter().enumerate() {
@@ -4468,6 +4583,7 @@ impl<'a> DrawCtx<'a> {
         st.scroll_track = RectF::default();
         self.draw_glass_surface(RectF::new(0.0, 0.0, w, h), 16.0, cfg.glass_style, GlassSurface::Menu);
 
+        let lang = cfg.ui_language;
         let copied = st.is_copied_flash();
         let copy_w = if copied { 78.0 } else { 68.0 };
         let r_close = RectF::new(w - 36.0, 11.0, 24.0, 24.0);
@@ -4475,7 +4591,7 @@ impl<'a> DrawCtx<'a> {
 
         let header_w = (r_copy.x - 24.0).max(120.0);
         self.draw_text(
-            "メディア情報",
+            tr(lang, "メディア情報", "Media Info"),
             &self.res.fmt_section,
             RectF::new(16.0, 10.0, header_w, 22.0),
             rgba(0.98, 0.99, 1.0, 0.97),
@@ -4490,7 +4606,7 @@ impl<'a> DrawCtx<'a> {
             );
         } else {
             self.draw_text(
-                "再生中のファイル詳細",
+                tr(lang, "再生中のファイル詳細", "Current file details"),
                 &self.res.fmt_small,
                 RectF::new(16.0, 32.0, w - 32.0, 18.0),
                 rgba(0.78, 0.86, 0.98, 0.62),
@@ -4506,7 +4622,7 @@ impl<'a> DrawCtx<'a> {
             self.draw_icon_copy(r_copy.x + 12.0, r_copy.y + 12.0, cc);
         }
         self.draw_text(
-            if copied { "コピー済" } else { "コピー" },
+            if copied { tr(lang, "コピー済", "Copied") } else { tr(lang, "コピー", "Copy") },
             &self.res.fmt_small,
             RectF::new(r_copy.x + 22.0, r_copy.y, r_copy.w - 26.0, r_copy.h),
             cc,
@@ -4536,7 +4652,7 @@ impl<'a> DrawCtx<'a> {
             st.scroll_y = 0.0;
             st.scroll_target = 0.0;
             self.draw_text(
-                "再生中のメディアがありません",
+                tr(lang, "再生中のメディアがありません", "No media loaded"),
                 &self.res.fmt_small_center,
                 list_area,
                 rgba(0.84, 0.88, 0.95, 0.72),
@@ -4661,9 +4777,10 @@ impl<'a> DrawCtx<'a> {
         st.max_scroll_y = 0.0;
         self.draw_glass_surface(RectF::new(0.0, 0.0, w, h), 18.0, cfg.glass_style, GlassSurface::Settings);
 
+        let lang = cfg.ui_language;
         // Header (concise native title — no redundant app-name boilerplate)
         self.draw_text(
-            "設定",
+            tr(lang, "設定", "Settings"),
             &self.res.fmt_heading,
             RectF::new(22.0, 14.0, 200.0, 28.0),
             rgba(0.98, 0.99, 1.0, 0.98),
@@ -4678,10 +4795,10 @@ impl<'a> DrawCtx<'a> {
         st.tab_bar_rect = tab_bar;
         self.draw_recessed_well(tab_bar, 17.0);
         let tabs = [
-            (SettingsTab::Playback, "再生"),
-            (SettingsTab::Appearance, "外観"),
-            (SettingsTab::Keybinds, "操作"),
-            (SettingsTab::AppsAndFiles, "一般"),
+            (SettingsTab::Playback, tr(lang, "再生", "Playback")),
+            (SettingsTab::Appearance, tr(lang, "外観", "Appearance")),
+            (SettingsTab::Keybinds, tr(lang, "操作", "Controls")),
+            (SettingsTab::AppsAndFiles, tr(lang, "一般", "General")),
         ];
         let seg_pad = 3.0;
         let seg_w = (tab_bar.w - seg_pad * 2.0) / tabs.len() as f32;
@@ -4975,7 +5092,11 @@ impl<'a> DrawCtx<'a> {
             HitId::ToggleEdgeDblClickSeek => 11,
             HitId::ToggleDynamicTransparency => 12,
             HitId::ToggleWavySeekbar => 13,
-            _ => 15,
+            HitId::ToggleLoudnessNorm => 14,
+            HitId::ToggleProcessLoopback => 15,
+            HitId::ToggleSmtc => 16,
+            HitId::ToggleSingleInstance => 17,
+            _ => 23,
         }
     }
 
@@ -5072,7 +5193,8 @@ impl<'a> DrawCtx<'a> {
     }
 
     fn draw_tab_playback(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
-        let content_h = 90.0 + 10.0 * 42.0 + 5.0 * 50.0 + 8.0;
+        let lang = cfg.ui_language;
+        let content_h = 90.0 + 11.0 * 42.0 + 6.0 * 50.0 + 16.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5081,106 +5203,149 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, "シーク・音量・速度", false, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シーク・音量・速度", "Seek, Volume & Speed"), false, body);
         y = self.draw_segmented_row(
-            0, x, row_w, y, "早送り・巻き戻し", cfg.seek_step_sec.round() as u32,
-            &[(3, "3秒", HitId::SetSeekStep(3)), (5, "5秒", HitId::SetSeekStep(5)), (10, "10秒", HitId::SetSeekStep(10)), (15, "15秒", HitId::SetSeekStep(15))],
-            body, st,
-        );
-        y = self.draw_segmented_row(
-            1, x, row_w, y, "微調整シーク", cfg.seek_fine_sec.round() as u32,
-            &[(1, "1秒", HitId::SetSeekFine(1)), (2, "2秒", HitId::SetSeekFine(2)), (5, "5秒", HitId::SetSeekFine(5))],
-            body, st,
-        );
-        y = self.draw_segmented_row(
-            15, x, row_w, y, "ロングシーク / 画面端", cfg.edge_seek_sec.round() as u32,
+            0, x, row_w, y, tr(lang, "早送り・巻き戻し", "Seek Step"), cfg.seek_step_sec.round() as u32,
             &[
-                (5, "5秒", HitId::SetEdgeSeekSec(5)),
-                (10, "10秒", HitId::SetEdgeSeekSec(10)),
-                (15, "15秒", HitId::SetEdgeSeekSec(15)),
-                (30, "30秒", HitId::SetEdgeSeekSec(30)),
-                (60, "60秒", HitId::SetEdgeSeekSec(60)),
+                (3, tr(lang, "3秒", "3s"), HitId::SetSeekStep(3)),
+                (5, tr(lang, "5秒", "5s"), HitId::SetSeekStep(5)),
+                (10, tr(lang, "10秒", "10s"), HitId::SetSeekStep(10)),
+                (15, tr(lang, "15秒", "15s"), HitId::SetSeekStep(15)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            2, x, row_w, y, "音量の刻み幅", cfg.volume_step.round() as u32,
+            1, x, row_w, y, tr(lang, "微調整シーク", "Fine Seek"), cfg.seek_fine_sec.round() as u32,
+            &[
+                (1, tr(lang, "1秒", "1s"), HitId::SetSeekFine(1)),
+                (2, tr(lang, "2秒", "2s"), HitId::SetSeekFine(2)),
+                (5, tr(lang, "5秒", "5s"), HitId::SetSeekFine(5)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            15, x, row_w, y, tr(lang, "ロングシーク / 画面端", "Long / Edge Seek"), cfg.edge_seek_sec.round() as u32,
+            &[
+                (5, tr(lang, "5秒", "5s"), HitId::SetEdgeSeekSec(5)),
+                (10, tr(lang, "10秒", "10s"), HitId::SetEdgeSeekSec(10)),
+                (15, tr(lang, "15秒", "15s"), HitId::SetEdgeSeekSec(15)),
+                (30, tr(lang, "30秒", "30s"), HitId::SetEdgeSeekSec(30)),
+                (60, tr(lang, "60秒", "60s"), HitId::SetEdgeSeekSec(60)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            2, x, row_w, y, tr(lang, "音量の刻み幅", "Volume Step"), cfg.volume_step.round() as u32,
             &[(2, "2%", HitId::SetVolumeStep(2)), (5, "5%", HitId::SetVolumeStep(5)), (10, "10%", HitId::SetVolumeStep(10))],
             body, st,
         );
         y = self.draw_segmented_row(
-            3, x, row_w, y, "最大音量", cfg.volume_max.round() as u32,
+            3, x, row_w, y, tr(lang, "最大音量", "Max Volume"), cfg.volume_max.round() as u32,
             &[(100, "100%", HitId::SetVolMax(100)), (150, "150%", HitId::SetVolMax(150)), (200, "200%", HitId::SetVolMax(200))],
             body, st,
         );
         y = self.draw_segmented_row(
-            12, x, row_w, y, "再生速度の刻み幅", (cfg.speed_step * 100.0).round() as u32,
+            12, x, row_w, y, tr(lang, "再生速度の刻み幅", "Speed Step"), (cfg.speed_step * 100.0).round() as u32,
             &[(5, "0.05x", HitId::SetSpeedStep(5)), (10, "0.10x", HitId::SetSpeedStep(10)), (25, "0.25x", HitId::SetSpeedStep(25))],
             body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, "動作・デコード", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・デコード", "Playback & Decode"), true, body);
         y = self.draw_segmented_row(
-            4, x, row_w, y, "再生終了時", cfg.end_action,
+            4, x, row_w, y, tr(lang, "再生終了時", "On Track End"), cfg.end_action,
             &[
-                (EndAction::Stop, "停止", HitId::SetEndAction(EndAction::Stop)),
-                (EndAction::NextFile, "次へ", HitId::SetEndAction(EndAction::NextFile)),
-                (EndAction::LoopAll, "全ループ", HitId::SetEndAction(EndAction::LoopAll)),
-                (EndAction::LoopOne, "1曲", HitId::SetEndAction(EndAction::LoopOne)),
+                (EndAction::Stop, tr(lang, "停止", "Stop"), HitId::SetEndAction(EndAction::Stop)),
+                (EndAction::NextFile, tr(lang, "次へ", "Next"), HitId::SetEndAction(EndAction::NextFile)),
+                (EndAction::LoopAll, tr(lang, "全ループ", "Loop All"), HitId::SetEndAction(EndAction::LoopAll)),
+                (EndAction::LoopOne, tr(lang, "1曲", "Loop One"), HitId::SetEndAction(EndAction::LoopOne)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            5, x, row_w, y, "起動時のサイズ", cfg.startup_size,
+            5, x, row_w, y, tr(lang, "起動時のサイズ", "Startup Window"), cfg.startup_size,
             &[
-                (StartupSizeMode::RememberLast, StartupSizeMode::RememberLast.label_ja(), HitId::SetStartupSize(StartupSizeMode::RememberLast)),
-                (StartupSizeMode::FitVideo, StartupSizeMode::FitVideo.label_ja(), HitId::SetStartupSize(StartupSizeMode::FitVideo)),
+                (StartupSizeMode::RememberLast, StartupSizeMode::RememberLast.label(lang), HitId::SetStartupSize(StartupSizeMode::RememberLast)),
+                (StartupSizeMode::FitVideo, StartupSizeMode::FitVideo.label(lang), HitId::SetStartupSize(StartupSizeMode::FitVideo)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            6, x, row_w, y, "画質プロファイル", cfg.quality_profile,
+            6, x, row_w, y, tr(lang, "画質プロファイル", "Quality Profile"), cfg.quality_profile,
             &[
-                (QualityProfile::Lightweight, QualityProfile::Lightweight.label_ja(), HitId::SetQualityProfile(QualityProfile::Lightweight)),
-                (QualityProfile::Balanced, QualityProfile::Balanced.label_ja(), HitId::SetQualityProfile(QualityProfile::Balanced)),
-                (QualityProfile::HighSharp, QualityProfile::HighSharp.label_ja(), HitId::SetQualityProfile(QualityProfile::HighSharp)),
+                (QualityProfile::Lightweight, QualityProfile::Lightweight.label(lang), HitId::SetQualityProfile(QualityProfile::Lightweight)),
+                (QualityProfile::Balanced, QualityProfile::Balanced.label(lang), HitId::SetQualityProfile(QualityProfile::Balanced)),
+                (QualityProfile::HighSharp, QualityProfile::HighSharp.label(lang), HitId::SetQualityProfile(QualityProfile::HighSharp)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            18, x, row_w, y, tr(lang, "画像スライドショー間隔", "Slideshow Interval"), cfg.slideshow_interval_sec.round() as u32,
+            &[
+                (2, tr(lang, "2秒", "2s"), HitId::SetSlideshowInterval(2)),
+                (4, tr(lang, "4秒", "4s"), HitId::SetSlideshowInterval(4)),
+                (6, tr(lang, "6秒", "6s"), HitId::SetSlideshowInterval(6)),
+                (10, tr(lang, "10秒", "10s"), HitId::SetSlideshowInterval(10)),
+                (20, tr(lang, "20秒", "20s"), HitId::SetSlideshowInterval(20)),
             ],
             body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "ハードウェアデコード",
-            "GPU を使用して軽量・省電力に動画をデコード",
+            x, row_w, y,
+            tr(lang, "ハードウェアデコード", "Hardware Decoding"),
+            tr(lang, "GPU を使用して軽量・省電力に動画をデコード", "Use GPU D3D11VA decoding for low CPU and power usage"),
             cfg.hwdec_enabled, HitId::ToggleHwdec, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "倍速時の音程補正",
-            "再生速度を変えても声の高さが不自然にならないよう維持",
+            x, row_w, y,
+            tr(lang, "音量正規化（ラウドネス均一化）", "Loudness Normalization"),
+            tr(lang, "動画や曲ごとの音量差をリアルタイムに均一化 (dynaudnorm)", "Normalize volume differences across files in real time (dynaudnorm)"),
+            cfg.loudness_norm, HitId::ToggleLoudnessNorm, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "倍速時の音程補正", "Audio Pitch Correction"),
+            tr(lang, "再生速度を変えても声の高さが不自然にならないよう維持", "Preserve natural vocal pitch when changing playback speed"),
             cfg.audio_pitch_correction, HitId::TogglePitchCorrection, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "精密シーク",
-            "シーク時に正確なフレーム位置へ移動（オフでキーフレーム優先）",
+            x, row_w, y,
+            tr(lang, "精密シーク", "Exact Seeking"),
+            tr(lang, "シーク時に正確なフレーム位置へ移動（オフでキーフレーム優先）", "Seek to exact frame position (off prefers faster keyframes)"),
             cfg.hr_seek, HitId::ToggleHrSeek, body, st,
         );
         let edge_s = cfg.edge_seek_sec.round() as i32;
-        let edge_lbl = format!("画面端ダブルクリックで{}秒シーク", edge_s);
-        let edge_desc = format!("動画・音声の左端・右端25%のダブルクリックで{}秒戻る・進む", edge_s);
+        let edge_lbl = if is_en(lang) {
+            format!("Edge double-click seeks {}s", edge_s)
+        } else {
+            format!("画面端ダブルクリックで{}秒シーク", edge_s)
+        };
+        let edge_desc = if is_en(lang) {
+            format!("Double-click left or right 25% of player to jump ±{}s", edge_s)
+        } else {
+            format!("動画・音声の左端・右端25%のダブルクリックで{}秒戻る・進む", edge_s)
+        };
         y = self.draw_toggle_row(
             x, row_w, y, &edge_lbl,
             &edge_desc,
             cfg.edge_dblclick_seek, HitId::ToggleEdgeDblClickSeek, body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, "字幕", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "字幕", "Subtitles"), true, body);
         let sub_pct = (cfg.sub_scale * 100.0).round() as u32;
         y = self.draw_segmented_row(
-            13, x, row_w, y, "字幕サイズ", sub_pct,
-            &[(80, "小", HitId::SetSubScale(80)), (100, "標準", HitId::SetSubScale(100)), (125, "大", HitId::SetSubScale(125)), (150, "特大", HitId::SetSubScale(150))],
+            13, x, row_w, y, tr(lang, "字幕サイズ", "Subtitle Size"), sub_pct,
+            &[
+                (80, tr(lang, "小", "Small"), HitId::SetSubScale(80)),
+                (100, tr(lang, "標準", "Normal"), HitId::SetSubScale(100)),
+                (125, tr(lang, "大", "Large"), HitId::SetSubScale(125)),
+                (150, tr(lang, "特大", "XL"), HitId::SetSubScale(150)),
+            ],
             body, st,
         );
         let _ = self.draw_toggle_row(
-            x, row_w, y, "外部字幕の自動読込",
-            "動画と同じフォルダの同名 SRT / ASS 字幕を自動で読み込み",
+            x, row_w, y,
+            tr(lang, "外部字幕の自動読込", "Auto-load External Subtitles"),
+            tr(lang, "動画と同じフォルダの同名 SRT / ASS 字幕を自動で読み込み", "Automatically load matching SRT / ASS files in the same folder"),
             cfg.sub_auto_load, HitId::ToggleSubAutoLoad, body, st,
         );
         unsafe {
@@ -5190,8 +5355,47 @@ impl<'a> DrawCtx<'a> {
     }
 
     fn draw_tab_appearance(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
-        let editor_h = 224.0;
-        let content_h = 92.0 + 7.0 * 42.0 + 7.0 * 50.0 + editor_h + 16.0;
+        let lang = cfg.ui_language;
+        let active_slots = if st.cbar_edit_audio {
+            &cfg.audio_control_bar_items
+        } else {
+            &cfg.control_bar_items
+        };
+        // Pre-compute multi-row hidden-item tray layout so all hidden items remain visible & restorable.
+        let est_row_w = (body.w - 14.0).max(160.0);
+        let tray_pad_x = 10.0_f32;
+        let tray_pad_y = 10.0_f32;
+        let chip_h = 26.0_f32;
+        let chip_gap_x = 6.0_f32;
+        let chip_gap_y = 6.0_f32;
+        let tray_inner_w = (est_row_w - tray_pad_x * 2.0).max(80.0);
+        let mut tray_layout: Vec<(usize, ControlBarItem, f32, f32, f32)> = Vec::new();
+        let mut cur_x = 0.0_f32;
+        let mut cur_row = 0usize;
+        for (slot_idx, slot) in active_slots.iter().enumerate() {
+            if slot.visible {
+                continue;
+            }
+            let lbl = slot.item.label(lang);
+            let cw = (self.res.measure_text_width(lbl, &self.res.fmt_small) + 22.0)
+                .clamp(52.0, 126.0)
+                .min(tray_inner_w);
+            if cur_x > 0.0 && cur_x + cw > tray_inner_w {
+                cur_x = 0.0;
+                cur_row += 1;
+            }
+            let rel_y = tray_pad_y + cur_row as f32 * (chip_h + chip_gap_y);
+            tray_layout.push((slot_idx, slot.item, tray_pad_x + cur_x, rel_y, cw));
+            cur_x += cw + chip_gap_x;
+        }
+        let tray_rows = if tray_layout.is_empty() { 1 } else { cur_row + 1 };
+        let tray_h = if tray_rows <= 1 {
+            46.0
+        } else {
+            tray_pad_y * 2.0 + tray_rows as f32 * chip_h + (tray_rows - 1) as f32 * chip_gap_y
+        };
+        let editor_h = 178.0 + tray_h;
+        let content_h = 92.0 + 8.0 * 42.0 + 8.0 * 50.0 + editor_h + 16.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5200,23 +5404,31 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, "テーマ・背景", false, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "テーマ・背景", "Theme & Background"), false, body);
         y = self.draw_segmented_row(
-            7, x, row_w, y, "外観スタイル", cfg.ui_theme,
+            17, x, row_w, y, tr(lang, "表示言語 / Language", "Language"), cfg.ui_language,
             &[
-                (UiTheme::LiquidGlass, UiTheme::LiquidGlass.label_ja(), HitId::SetUiTheme(UiTheme::LiquidGlass)),
-                (UiTheme::DarkSmoke, UiTheme::DarkSmoke.label_ja(), HitId::SetUiTheme(UiTheme::DarkSmoke)),
-                (UiTheme::Solid, UiTheme::Solid.label_ja(), HitId::SetUiTheme(UiTheme::Solid)),
+                (UiLanguage::Japanese, UiLanguage::Japanese.label(), HitId::SetUiLanguage(UiLanguage::Japanese)),
+                (UiLanguage::English, UiLanguage::English.label(), HitId::SetUiLanguage(UiLanguage::English)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            8, x, row_w, y, "透け感", cfg.glass_style,
+            7, x, row_w, y, tr(lang, "外観スタイル", "Visual Style"), cfg.ui_theme,
             &[
-                (GlassStyle::UltraClear, GlassStyle::UltraClear.label_ja(), HitId::SetGlassStyle(GlassStyle::UltraClear)),
-                (GlassStyle::Clear, GlassStyle::Clear.label_ja(), HitId::SetGlassStyle(GlassStyle::Clear)),
-                (GlassStyle::Standard, GlassStyle::Standard.label_ja(), HitId::SetGlassStyle(GlassStyle::Standard)),
-                (GlassStyle::Subtle, GlassStyle::Subtle.label_ja(), HitId::SetGlassStyle(GlassStyle::Subtle)),
+                (UiTheme::LiquidGlass, UiTheme::LiquidGlass.label(lang), HitId::SetUiTheme(UiTheme::LiquidGlass)),
+                (UiTheme::DarkSmoke, UiTheme::DarkSmoke.label(lang), HitId::SetUiTheme(UiTheme::DarkSmoke)),
+                (UiTheme::Solid, UiTheme::Solid.label(lang), HitId::SetUiTheme(UiTheme::Solid)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            8, x, row_w, y, tr(lang, "透け感", "Glass Transparency"), cfg.glass_style,
+            &[
+                (GlassStyle::UltraClear, GlassStyle::UltraClear.label(lang), HitId::SetGlassStyle(GlassStyle::UltraClear)),
+                (GlassStyle::Clear, GlassStyle::Clear.label(lang), HitId::SetGlassStyle(GlassStyle::Clear)),
+                (GlassStyle::Standard, GlassStyle::Standard.label(lang), HitId::SetGlassStyle(GlassStyle::Standard)),
+                (GlassStyle::Subtle, GlassStyle::Subtle.label(lang), HitId::SetGlassStyle(GlassStyle::Subtle)),
             ],
             body, st,
         );
@@ -5225,7 +5437,7 @@ impl<'a> DrawCtx<'a> {
             let row_h = 38.0;
             let row = RectF::new(x, y, row_w, row_h);
             if row.intersect(body).is_some() {
-                self.draw_text("アクセントカラー", &self.res.fmt_body_med, RectF::new(x + 8.0, y, 160.0, row_h), rgba(0.96, 0.98, 1.0, 0.95));
+                self.draw_text(tr(lang, "アクセントカラー", "Accent Color"), &self.res.fmt_body_med, RectF::new(x, y, 160.0, row_h), rgba(0.96, 0.98, 1.0, 0.95));
                 let album_pill_w = 78.0;
                 let swatch_d = 22.0;
                 let swatch_gap = 8.0;
@@ -5246,7 +5458,7 @@ impl<'a> DrawCtx<'a> {
                                 self.rt.DrawRoundedRectangle(&rr(pr, 12.0), self.solid(rgba(1.0, 1.0, 1.0, 0.85)), 1.3, None);
                             }
                         }
-                        self.draw_text("アルバム", &self.res.fmt_small, RectF::new(pr.x + 22.0, pr.y, pr.w - 26.0, pr.h), if is_sel { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.84) });
+                        self.draw_text(tr(lang, "アルバム", "Album"), &self.res.fmt_small, RectF::new(pr.x + 22.0, pr.y, pr.w - 26.0, pr.h), if is_sel { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.84) });
                         if let Some(iv) = pr.intersect(body) {
                             st.hits.push(HitBox { id: hid, rect: iv });
                         }
@@ -5273,90 +5485,109 @@ impl<'a> DrawCtx<'a> {
             y += row_h + 4.0;
         }
         y = self.draw_segmented_row(
-            11, x, row_w, y, "未読み込み時の背景", cfg.empty_bg,
+            11, x, row_w, y, tr(lang, "未読み込み時の背景", "Empty Screen Background"), cfg.empty_bg,
             &[
-                (EmptyBgStyle::AnimatedGradient, EmptyBgStyle::AnimatedGradient.label_ja(), HitId::SetEmptyBg(EmptyBgStyle::AnimatedGradient)),
-                (EmptyBgStyle::SolidDark, EmptyBgStyle::SolidDark.label_ja(), HitId::SetEmptyBg(EmptyBgStyle::SolidDark)),
+                (EmptyBgStyle::AnimatedGradient, EmptyBgStyle::AnimatedGradient.label(lang), HitId::SetEmptyBg(EmptyBgStyle::AnimatedGradient)),
+                (EmptyBgStyle::SolidDark, EmptyBgStyle::SolidDark.label(lang), HitId::SetEmptyBg(EmptyBgStyle::SolidDark)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            9, x, row_w, y, "コントロールを隠す", cfg.overlay_hide_ms,
+            9, x, row_w, y, tr(lang, "コントロールを隠す", "Auto-hide Controls"), cfg.overlay_hide_ms,
             &[
-                (500, "0.5秒", HitId::SetOverlayHide(500)),
-                (900, "0.9秒", HitId::SetOverlayHide(900)),
-                (1500, "1.5秒", HitId::SetOverlayHide(1500)),
-                (2500, "2.5秒", HitId::SetOverlayHide(2500)),
-                (0, "常時", HitId::SetOverlayHide(0)),
+                (500, tr(lang, "0.5秒", "0.5s"), HitId::SetOverlayHide(500)),
+                (900, tr(lang, "0.9秒", "0.9s"), HitId::SetOverlayHide(900)),
+                (1500, tr(lang, "1.5秒", "1.5s"), HitId::SetOverlayHide(1500)),
+                (2500, tr(lang, "2.5秒", "2.5s"), HitId::SetOverlayHide(2500)),
+                (0, tr(lang, "常時", "Always"), HitId::SetOverlayHide(0)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            14, x, row_w, y, "コントロールの位置", cfg.control_bar_pos,
+            14, x, row_w, y, tr(lang, "コントロールの位置", "Control Bar Position"), cfg.control_bar_pos,
             &[
-                (ControlBarPosition::Bottom, ControlBarPosition::Bottom.label_ja(), HitId::SetControlBarPos(ControlBarPosition::Bottom)),
-                (ControlBarPosition::Top, ControlBarPosition::Top.label_ja(), HitId::SetControlBarPos(ControlBarPosition::Top)),
-                (ControlBarPosition::Left, ControlBarPosition::Left.label_ja(), HitId::SetControlBarPos(ControlBarPosition::Left)),
-                (ControlBarPosition::Right, ControlBarPosition::Right.label_ja(), HitId::SetControlBarPos(ControlBarPosition::Right)),
+                (ControlBarPosition::Bottom, ControlBarPosition::Bottom.label(lang), HitId::SetControlBarPos(ControlBarPosition::Bottom)),
+                (ControlBarPosition::Top, ControlBarPosition::Top.label(lang), HitId::SetControlBarPos(ControlBarPosition::Top)),
+                (ControlBarPosition::Left, ControlBarPosition::Left.label(lang), HitId::SetControlBarPos(ControlBarPosition::Left)),
+                (ControlBarPosition::Right, ControlBarPosition::Right.label(lang), HitId::SetControlBarPos(ControlBarPosition::Right)),
             ],
             body, st,
         );
         y = self.draw_segmented_row(
-            16, x, row_w, y, "波形スタイル", cfg.audio_vis_style,
+            16, x, row_w, y, tr(lang, "波形スタイル", "Visualizer Style"), cfg.audio_vis_style,
             &[
-                (AudioVisStyle::Bars, AudioVisStyle::Bars.label_ja(), HitId::SetAudioVisStyle(AudioVisStyle::Bars)),
-                (AudioVisStyle::Spectrum, AudioVisStyle::Spectrum.label_ja(), HitId::SetAudioVisStyle(AudioVisStyle::Spectrum)),
-                (AudioVisStyle::Waveform, AudioVisStyle::Waveform.label_ja(), HitId::SetAudioVisStyle(AudioVisStyle::Waveform)),
-                (AudioVisStyle::MirrorBars, AudioVisStyle::MirrorBars.label_ja(), HitId::SetAudioVisStyle(AudioVisStyle::MirrorBars)),
-                (AudioVisStyle::MirrorSpectrum, AudioVisStyle::MirrorSpectrum.label_ja(), HitId::SetAudioVisStyle(AudioVisStyle::MirrorSpectrum)),
+                (AudioVisStyle::Bars, AudioVisStyle::Bars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Bars)),
+                (AudioVisStyle::Spectrum, AudioVisStyle::Spectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Spectrum)),
+                (AudioVisStyle::Waveform, AudioVisStyle::Waveform.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Waveform)),
+                (AudioVisStyle::MirrorBars, AudioVisStyle::MirrorBars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorBars)),
+                (AudioVisStyle::MirrorSpectrum, AudioVisStyle::MirrorSpectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorSpectrum)),
             ],
             body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, "表示・最適化オプション", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "表示・最適化オプション", "Display & Optimization"), true, body);
         y = self.draw_toggle_row(
-            x, row_w, y, "動的な透過最適化",
-            "背景に動きがない時はブラー再計算を省略してGPU使用量を削減",
+            x, row_w, y,
+            tr(lang, "動的な透過最適化", "Dynamic Transparency"),
+            tr(lang, "背景に動きがない時はブラー再計算を省略してGPU使用量を削減", "Skip blur recomputation on static frames to save GPU usage"),
             cfg.dynamic_transparency, HitId::ToggleDynamicTransparency, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "再生中の波形シークバー",
-            "再生中のシークバー進行部分をAndroid風に滑らかに波打たせる",
+            x, row_w, y,
+            tr(lang, "再生中の波形シークバー", "Wavy Playing Seekbar"),
+            tr(lang, "再生中のシークバー進行部分をAndroid風に滑らかに波打たせる", "Animate seekbar progress with a smooth Material-style wave"),
             cfg.wavy_seekbar, HitId::ToggleWavySeekbar, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "サムネイルプレビュー",
-            "シークバー上のカーソル位置をプレビュー",
+            x, row_w, y,
+            tr(lang, "サムネイルプレビュー", "Seek Thumbnail Preview"),
+            tr(lang, "シークバー上のカーソル位置をプレビュー", "Preview video frame when hovering over the seekbar"),
             cfg.thumbnail_preview, HitId::ToggleThumbPreview, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "波形ビジュアライザ",
-            "音声再生時にスペクトル／波形を表示（クリックで種類切替）",
+            x, row_w, y,
+            tr(lang, "波形ビジュアライザ", "Audio Visualizer"),
+            tr(lang, "音声再生時にスペクトル／波形を表示（クリックで種類切替）", "Show real-time spectrum/waveform in audio mode (click to cycle)"),
             cfg.audio_visualizer, HitId::ToggleAudioVis, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "画面内通知",
-            "音量や再生速度の変更時に表示",
+            x, row_w, y,
+            tr(lang, "アプリ音声のみ解析（プロセス単位ループバック）", "App-Only Audio Capture (Process Loopback)"),
+            tr(lang, "他アプリや通知音を除外し SimplePlayer の音声のみ波形で表示", "Capture only SimplePlayer audio so notifications/other apps are ignored"),
+            cfg.process_loopback, HitId::ToggleProcessLoopback, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "画面内通知", "On-Screen Notifications"),
+            tr(lang, "音量や再生速度の変更時に表示", "Show floating pill feedback on volume, speed, and action changes"),
             cfg.osd_toast, HitId::ToggleOsdToast, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "再生中にタイトルバーを表示",
-            "画面左上にファイル名のピルを表示",
+            x, row_w, y,
+            tr(lang, "再生中にタイトルバーを表示", "Show Title Pill"),
+            tr(lang, "画面左上にファイル名のピルを表示", "Display the current filename pill at the top-left"),
             cfg.show_title_pill, HitId::ToggleShowTitlePill, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "常に最前面に表示",
-            "他のウィンドウより前面に固定して表示",
+            x, row_w, y,
+            tr(lang, "常に最前面に表示", "Always on Top"),
+            tr(lang, "他のウィンドウより前面に固定して表示", "Keep the player window above other windows"),
             cfg.always_on_top, HitId::ToggleAlwaysOnTop, body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, "シークバーのレイアウト編集", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シークバーのレイアウト編集", "Control Bar Layout Editor"), true, body);
 
         // Mode switcher (Video / Audio) + Reset button
         let mode_bar = RectF::new(x, y, 168.0, 26.0);
         if mode_bar.intersect(body).is_some() {
             self.draw_recessed_well(mode_bar, 13.0);
-            for (mi, (is_aud, lbl)) in [(false, "動画"), (true, "音楽")].into_iter().enumerate() {
+            for (mi, (is_aud, lbl)) in [
+                (false, tr(lang, "動画", "Video")),
+                (true, tr(lang, "音楽", "Audio")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mr = RectF::new(mode_bar.x + 2.0 + mi as f32 * 82.0, mode_bar.y + 2.0, 82.0, 22.0);
                 let active = st.cbar_edit_audio == is_aud;
                 let id = HitId::ControlBarEditMode(is_aud);
@@ -5373,16 +5604,11 @@ impl<'a> DrawCtx<'a> {
         let r_cbar_reset = RectF::new(x + row_w - 118.0, y, 118.0, 26.0);
         if let Some(rv) = r_cbar_reset.intersect(body) {
             self.draw_button_bg(r_cbar_reset, 13.0, st.hovered == Some(HitId::ControlBarReset), false, false, false, true);
-            self.draw_text("初期配置に戻す", &self.res.fmt_small_center, r_cbar_reset, rgba(0.96, 0.98, 1.0, 0.94));
+            self.draw_text(tr(lang, "初期配置に戻す", "Reset Layout"), &self.res.fmt_small_center, r_cbar_reset, rgba(0.96, 0.98, 1.0, 0.94));
             st.hits.push(HitBox { id: HitId::ControlBarReset, rect: rv });
         }
         y += 34.0;
 
-        let active_slots = if st.cbar_edit_audio {
-            &cfg.audio_control_bar_items
-        } else {
-            &cfg.control_bar_items
-        };
         let drag_opt = st.dragging_cbar.as_ref().filter(|d| d.moved).cloned();
         let skip_sec = cfg.edge_seek_sec.round() as i32;
 
@@ -5408,9 +5634,9 @@ impl<'a> DrawCtx<'a> {
                         self.rt.DrawLine(pt(zx, preview.y + 26.0), pt(zx, preview.bottom() - 8.0), self.solid(rgba(1.0, 1.0, 1.0, 0.14)), 1.0, None);
                     }
                 }
-                self.draw_text("左", &self.res.fmt_small_center, RectF::new(preview.x + 10.0, preview.y + 21.0, 40.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
-                self.draw_text("中央", &self.res.fmt_small_center, RectF::new(preview.x + preview.w * 0.5 - 20.0, preview.y + 21.0, 40.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
-                self.draw_text("右", &self.res.fmt_small_center, RectF::new(preview.right() - 50.0, preview.y + 21.0, 40.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
+                self.draw_text(tr(lang, "左", "Left"), &self.res.fmt_small_center, RectF::new(preview.x + 10.0, preview.y + 21.0, 40.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
+                self.draw_text(tr(lang, "中央", "Center"), &self.res.fmt_small_center, RectF::new(preview.x + preview.w * 0.5 - 24.0, preview.y + 21.0, 48.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
+                self.draw_text(tr(lang, "右", "Right"), &self.res.fmt_small_center, RectF::new(preview.right() - 50.0, preview.y + 21.0, 40.0, 14.0), rgba(0.80, 0.86, 0.96, 0.46));
             }
         }
 
@@ -5496,27 +5722,41 @@ impl<'a> DrawCtx<'a> {
         // Context hint caption
         let hint_txt = if let Some(d) = drag_opt.as_ref() {
             if d.over_tray {
-                format!("「{}」をドロップして非表示", d.item.label_ja())
+                if is_en(lang) {
+                    format!("Drop \"{}\" here to hide", d.item.label(lang))
+                } else {
+                    format!("「{}」をドロップして非表示", d.item.label(lang))
+                }
             } else {
                 let zn = match d.drop_zone {
-                    ControlBarZone::Left => "左",
-                    ControlBarZone::Center => "中央",
-                    ControlBarZone::Right => "右",
+                    ControlBarZone::Left => tr(lang, "左", "Left"),
+                    ControlBarZone::Center => tr(lang, "中央", "Center"),
+                    ControlBarZone::Right => tr(lang, "右", "Right"),
                 };
-                format!("「{}」を {} に移動中", d.item.label_ja(), zn)
+                if is_en(lang) {
+                    format!("Moving \"{}\" to {}", d.item.label(lang), zn)
+                } else {
+                    format!("「{}」を {} に移動中", d.item.label(lang), zn)
+                }
             }
         } else if let Some(HitId::ControlBarPreviewItem(idx)) | Some(HitId::ControlBarTrayItem(idx)) = st.hovered {
             if let Some(sl) = active_slots.get(idx) {
                 if sl.visible {
-                    format!("「{}」— ドラッグで移動 / 下へドロップ・右クリックで非表示", sl.item.label_ja())
+                    if is_en(lang) {
+                        format!("\"{}\" — Drag to move / drop below or right-click to hide", sl.item.label(lang))
+                    } else {
+                        format!("「{}」— ドラッグで移動 / 下へドロップ・右クリックで非表示", sl.item.label(lang))
+                    }
+                } else if is_en(lang) {
+                    format!("\"{}\" — Click or drag onto bar to show", sl.item.label(lang))
                 } else {
-                    format!("「{}」— クリックまたはバーへドラッグして表示", sl.item.label_ja())
+                    format!("「{}」— クリックまたはバーへドラッグして表示", sl.item.label(lang))
                 }
             } else {
-                "要素をドラッグして左・中央・右へ自由に配置（下へ出すと非表示）".to_string()
+                tr(lang, "要素をドラッグして左・中央・右へ自由に配置（下へ出すと非表示）", "Drag controls freely across Left, Center, and Right (drop below to hide)").to_string()
             }
         } else {
-            "要素をドラッグして左・中央・右へ自由に配置（下へ出すと非表示）".to_string()
+            tr(lang, "要素をドラッグして左・中央・右へ自由に配置（下へ出すと非表示）", "Drag controls freely across Left, Center, and Right (drop below to hide)").to_string()
         };
         let hint_r = RectF::new(x + 2.0, y, row_w - 4.0, 18.0);
         if hint_r.intersect(body).is_some() {
@@ -5524,8 +5764,8 @@ impl<'a> DrawCtx<'a> {
         }
         y += 22.0;
 
-        // Hidden items tray
-        let tray = RectF::new(x, y, row_w, 46.0);
+        // Hidden items tray (multi-row wrapped so every hidden item remains reachable)
+        let tray = RectF::new(x, y, row_w, tray_h);
         st.cbar_tray_rect = tray;
         if tray.intersect(body).is_some() {
             let hl_tray = drag_opt.as_ref().map(|d| d.over_tray).unwrap_or(false);
@@ -5536,31 +5776,21 @@ impl<'a> DrawCtx<'a> {
                 }
             }
         }
-        let mut tx = tray.x + 10.0;
-        let mut has_hidden = false;
-        for (slot_idx, slot) in active_slots.iter().enumerate() {
-            if slot.visible {
-                continue;
-            }
-            has_hidden = true;
-            let lbl = slot.item.label_ja();
-            let cw = (self.res.measure_text_width(lbl, &self.res.fmt_small) + 22.0).clamp(52.0, 126.0);
-            let cr = RectF::new(tx, tray.y + 10.0, cw, 26.0);
-            st.cbar_tray_items.push((slot_idx, slot.item, cr));
+        let has_hidden = !tray_layout.is_empty();
+        for &(slot_idx, item, rel_x, rel_y, cw) in &tray_layout {
+            let lbl = item.label(lang);
+            let cr = RectF::new(tray.x + rel_x, tray.y + rel_y, cw, chip_h);
+            st.cbar_tray_items.push((slot_idx, item, cr));
             if let Some(iv) = cr.intersect(body) {
                 let hov = drag_opt.is_none() && st.hovered == Some(HitId::ControlBarTrayItem(slot_idx));
                 self.draw_button_bg(cr, 13.0, hov, false, false, false, true);
                 self.draw_text(lbl, &self.res.fmt_small_center, cr, if hov { rgba(1.0, 1.0, 1.0, 0.98) } else { rgba(0.86, 0.90, 0.98, 0.86) });
                 st.hits.push(HitBox { id: HitId::ControlBarTrayItem(slot_idx), rect: iv });
             }
-            tx += cw + 6.0;
-            if tx > tray.right() - 60.0 {
-                break;
-            }
         }
         if !has_hidden && tray.intersect(body).is_some() {
             self.draw_text(
-                "ここにドロップして要素を非表示",
+                tr(lang, "ここにドロップして要素を非表示", "Drop items here to hide"),
                 &self.res.fmt_small_center,
                 tray,
                 rgba(0.78, 0.84, 0.94, 0.50),
@@ -5569,7 +5799,7 @@ impl<'a> DrawCtx<'a> {
 
         // Floating dragged chip rendered on top
         if let Some(d) = drag_opt {
-            let lbl = d.item.label_ja();
+            let lbl = d.item.label(lang);
             let fw = (self.res.measure_text_width(lbl, &self.res.fmt_small) + 36.0).clamp(72.0, 148.0);
             let fr = RectF::new(d.cursor_x - fw * 0.5, d.cursor_y - 15.0, fw, 30.0);
             unsafe {
@@ -5605,21 +5835,22 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(list_area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
+        let lang = cfg.ui_language;
         let mut y = list_area.y - st.scroll_y;
         let track_w = if st.max_scroll_y > 1.0 { 14.0 } else { 0.0 };
         let row_w = list_area.w - track_w;
 
         if RectF::new(list_area.x, y, row_w, hdr_h).intersect(list_area).is_some() {
-            self.draw_text("マウス", &self.res.fmt_section, RectF::new(list_area.x + 10.0, y + 4.0, 200.0, 20.0), rgba(0.86, 0.90, 0.98, 0.86));
+            self.draw_text(tr(lang, "マウス", "Mouse"), &self.res.fmt_section, RectF::new(list_area.x + 10.0, y + 4.0, 200.0, 20.0), rgba(0.86, 0.90, 0.98, 0.86));
         }
         y += hdr_h;
 
         let mouse_rows = [
-            ("左クリック", cfg.mouse.left_click.label_ja(), HitId::SettingsMouseLeft),
-            ("ダブルクリック", cfg.mouse.double_click.label_ja(), HitId::SettingsMouseDouble),
-            ("中クリック", cfg.mouse.middle_click.label_ja(), HitId::SettingsMouseMiddle),
-            ("ホイール（動画・音声）", cfg.mouse.wheel.label_ja(), HitId::SettingsMouseWheel),
-            ("ホイール（静止画）", cfg.mouse.image_wheel.label_ja(), HitId::SettingsMouseImageWheel),
+            (tr(lang, "左クリック", "Left Click"), cfg.mouse.left_click.label(lang), HitId::SettingsMouseLeft),
+            (tr(lang, "ダブルクリック", "Double Click"), cfg.mouse.double_click.label(lang), HitId::SettingsMouseDouble),
+            (tr(lang, "中クリック", "Middle Click"), cfg.mouse.middle_click.label(lang), HitId::SettingsMouseMiddle),
+            (tr(lang, "ホイール（動画・音声）", "Wheel (Video / Audio)"), cfg.mouse.wheel.label(lang), HitId::SettingsMouseWheel),
+            (tr(lang, "ホイール（静止画）", "Wheel (Images)"), cfg.mouse.image_wheel.label(lang), HitId::SettingsMouseImageWheel),
         ];
 
         for (label, val, id) in mouse_rows {
@@ -5648,7 +5879,7 @@ impl<'a> DrawCtx<'a> {
                         None,
                     );
                 }
-                self.draw_text(group_name, &self.res.fmt_section, RectF::new(list_area.x + 10.0, y + 8.0, 220.0, 18.0), rgba(0.86, 0.90, 0.98, 0.86));
+                self.draw_text(action_group_label(group_name, lang), &self.res.fmt_section, RectF::new(list_area.x + 10.0, y + 8.0, 220.0, 18.0), rgba(0.86, 0.90, 0.98, 0.86));
             }
             y += hdr_h;
 
@@ -5659,12 +5890,8 @@ impl<'a> DrawCtx<'a> {
                     let hov_reset = st.hovered.as_ref() == Some(&reset_id);
                     let slot0_id = HitId::SettingsKeySlot(action, 0);
                     let slot1_id = HitId::SettingsKeySlot(action, 1);
-                    let clr0_id = HitId::SettingsKeySlotClear(action, 0);
-                    let clr1_id = HitId::SettingsKeySlotClear(action, 1);
                     let any_hov = st.hovered.as_ref() == Some(&slot0_id)
                         || st.hovered.as_ref() == Some(&slot1_id)
-                        || st.hovered.as_ref() == Some(&clr0_id)
-                        || st.hovered.as_ref() == Some(&clr1_id)
                         || hov_reset;
 
                     let cap_any = st.capturing_action.map(|(a, _)| a) == Some(action);
@@ -5679,7 +5906,7 @@ impl<'a> DrawCtx<'a> {
 
                     let label_w = (b0.x - row.x - 14.0).max(80.0);
                     self.draw_text(
-                        action.label_ja(),
+                        action.label(lang),
                         &self.res.fmt_body,
                         RectF::new(row.x + 10.0, row.y, label_w, row.h),
                         rgba(0.96, 0.98, 1.0, 0.96),
@@ -5698,9 +5925,9 @@ impl<'a> DrawCtx<'a> {
                         let sid = HitId::SettingsKeySlot(action, slot);
                         let hov_s = st.hovered.as_ref() == Some(&sid);
                         let key_text = if capturing {
-                            "キー入力..."
+                            tr(lang, "キー入力...", "Press key...")
                         } else if is_empty {
-                            if slot == 0 { "未設定" } else { "追加 (+)" }
+                            if slot == 0 { tr(lang, "未設定", "Unbound") } else { tr(lang, "追加 (+)", "Add (+)") }
                         } else {
                             key_val
                         };
@@ -5754,14 +5981,18 @@ impl<'a> DrawCtx<'a> {
         let fy = sep_y + 10.0;
         let (hint, hint_col) = if let Some((act, slot)) = st.capturing_action {
             (
-                format!("「{}」キー{}を入力 · Delete で空にする · Esc でキャンセル", act.label_ja(), slot + 1),
+                if is_en(lang) {
+                    format!("Press key {} for \"{}\" · Delete to clear · Esc to cancel", slot + 1, act.label(lang))
+                } else {
+                    format!("「{}」キー{}を入力 · Delete で空にする · Esc でキャンセル", act.label(lang), slot + 1)
+                },
                 self.active_tint_color(),
             )
         } else if !st.key_status_msg.is_empty() {
             (st.key_status_msg.clone(), rgba(0.76, 0.96, 0.84, 0.96))
         } else {
             (
-                "各枠をクリックで変更 (2つまで割当可) · Delete / 右クリックで空".to_string(),
+                tr(lang, "各枠をクリックで変更 (2つまで割当可) · Delete / 右クリックで空", "Click slot to bind (up to 2 keys) · Delete or right-click to clear").to_string(),
                 rgba(0.84, 0.88, 0.95, 0.82),
             )
         };
@@ -5769,14 +6000,15 @@ impl<'a> DrawCtx<'a> {
 
         let r_reset = RectF::new(body.right() - 128.0, fy, 128.0, 28.0);
         self.draw_button_bg(r_reset, 14.0, st.hovered == Some(HitId::SettingsResetKeys), false, false, false, true);
-        self.draw_text("デフォルトに戻す", &self.res.fmt_small_center, r_reset, rgba(0.96, 0.98, 1.0, 0.94));
+        self.draw_text(tr(lang, "デフォルトに戻す", "Reset Defaults"), &self.res.fmt_small_center, r_reset, rgba(0.96, 0.98, 1.0, 0.94));
         st.hits.push(HitBox { id: HitId::SettingsResetKeys, rect: r_reset });
     }
 
     fn draw_tab_apps_and_files(&self, body: RectF, cfg: &AppConfig, cfg_path_str: &str, st: &mut SettingsState) {
+        let lang = cfg.ui_language;
         let total_ext = VIDEO_EXTENSIONS.len() + AUDIO_EXTENSIONS.len() + IMAGE_EXTENSIONS.len();
         let status_extra = if st.status_msg.is_empty() { 0.0 } else { 14.0 };
-        let content_h = 504.0 + status_extra;
+        let content_h = 656.0 + status_extra;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5800,7 +6032,11 @@ impl<'a> DrawCtx<'a> {
                 );
             }
             self.draw_text(
-                if st.is_registered { "Windows 既定のアプリ · 登録済み" } else { "Windows 既定のアプリ · 未登録" },
+                if st.is_registered {
+                    tr(lang, "Windows 既定のアプリ · 登録済み", "Windows Default Apps · Registered")
+                } else {
+                    tr(lang, "Windows 既定のアプリ · 未登録", "Windows Default Apps · Not Registered")
+                },
                 &self.res.fmt_section,
                 RectF::new(x + 16.0, y, row_w - 16.0, 20.0),
                 rgba(0.97, 0.99, 1.0, 0.96),
@@ -5810,11 +6046,13 @@ impl<'a> DrawCtx<'a> {
 
         let desc_r = RectF::new(x, y, row_w, 38.0);
         if desc_r.intersect(body).is_some() {
+            let desc = if is_en(lang) {
+                format!("Registers {} video, audio, and image formats so you can set SimplePlayer in Windows Default Apps or \"Open With\".", total_ext)
+            } else {
+                format!("動画・音声・画像の計 {} 形式を候補へ登録します。登録後、Windows 設定または「プログラムから開く」から既定に設定できます。", total_ext)
+            };
             self.draw_text(
-                &format!(
-                    "動画・音声・画像の計 {} 形式を候補へ登録します。登録後、Windows 設定または「プログラムから開く」から既定に設定できます。",
-                    total_ext
-                ),
+                &desc,
                 &self.res.fmt_wrap,
                 desc_r,
                 rgba(0.88, 0.92, 0.97, 0.88),
@@ -5831,7 +6069,7 @@ impl<'a> DrawCtx<'a> {
             let reg_primary = !st.is_registered;
             self.draw_button_bg(r_reg, 17.0, st.hovered == Some(HitId::SettingsAssocRegister), false, reg_primary, false, !reg_primary);
             self.draw_text(
-                if st.is_registered { "登録を更新" } else { "アプリを登録" },
+                if st.is_registered { tr(lang, "登録を更新", "Update Registration") } else { tr(lang, "アプリを登録", "Register App") },
                 &self.res.fmt_small_center,
                 r_reg,
                 if reg_primary { self.primary_btn_text_color() } else { rgba(0.97, 0.99, 1.0, 0.96) },
@@ -5843,7 +6081,7 @@ impl<'a> DrawCtx<'a> {
             let win_primary = st.is_registered;
             self.draw_button_bg(r_win, 17.0, st.hovered == Some(HitId::SettingsAssocOpenWin), false, win_primary, false, !win_primary);
             self.draw_text(
-                "既定のアプリ設定",
+                tr(lang, "既定のアプリ設定", "Default Apps Settings"),
                 &self.res.fmt_small_center,
                 r_win,
                 if win_primary { self.primary_btn_text_color() } else { rgba(0.97, 0.99, 1.0, 0.96) },
@@ -5854,7 +6092,7 @@ impl<'a> DrawCtx<'a> {
 
             self.draw_button_bg(r_unreg, 17.0, st.hovered == Some(HitId::SettingsAssocUnregister), false, false, true, true);
             self.draw_text(
-                "登録解除",
+                tr(lang, "登録解除", "Unregister"),
                 &self.res.fmt_small_center,
                 r_unreg,
                 if self.is_liquid() { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(1.0, 0.78, 0.78, 0.98) },
@@ -5875,9 +6113,9 @@ impl<'a> DrawCtx<'a> {
             y += 8.0;
         }
 
-        y = self.draw_settings_section_header(x, y, row_w, "スクリーンショット", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "スクリーンショット", "Screenshots"), true, body);
         y = self.draw_segmented_row(
-            10, x, row_w, y, "保存形式", cfg.screenshot_format,
+            10, x, row_w, y, tr(lang, "保存形式", "Format"), cfg.screenshot_format,
             &[
                 (ScreenshotFormat::Png, ScreenshotFormat::Png.label(), HitId::SetScreenshotFormat(ScreenshotFormat::Png)),
                 (ScreenshotFormat::Jpg, ScreenshotFormat::Jpg.label(), HitId::SetScreenshotFormat(ScreenshotFormat::Jpg)),
@@ -5888,7 +6126,7 @@ impl<'a> DrawCtx<'a> {
 
         let ss_lbl = RectF::new(x, y, row_w, 18.0);
         if ss_lbl.intersect(body).is_some() {
-            self.draw_text("保存先フォルダ", &self.res.fmt_small, ss_lbl, rgba(0.90, 0.94, 1.0, 0.90));
+            self.draw_text(tr(lang, "保存先フォルダ", "Save Folder"), &self.res.fmt_small, ss_lbl, rgba(0.90, 0.94, 1.0, 0.90));
         }
         y += 20.0;
 
@@ -5901,36 +6139,50 @@ impl<'a> DrawCtx<'a> {
 
             let r_pick = RectF::new(ss_box.right() + 8.0, y, 90.0, 30.0);
             self.draw_button_bg(r_pick, 15.0, st.hovered == Some(HitId::SettingsPickScreenshotDir), false, false, false, true);
-            self.draw_text("変更...", &self.res.fmt_small_center, r_pick, rgba(0.96, 0.98, 1.0, 0.95));
+            self.draw_text(tr(lang, "変更...", "Browse..."), &self.res.fmt_small_center, r_pick, rgba(0.96, 0.98, 1.0, 0.95));
             if let Some(v) = r_pick.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsPickScreenshotDir, rect: v });
             }
 
             let r_open_ss = RectF::new(r_pick.right() + 8.0, y, 90.0, 30.0);
             self.draw_button_bg(r_open_ss, 15.0, st.hovered == Some(HitId::SettingsOpenScreenshotDir), false, false, false, true);
-            self.draw_text("開く", &self.res.fmt_small_center, r_open_ss, rgba(0.96, 0.98, 1.0, 0.95));
+            self.draw_text(tr(lang, "開く", "Open"), &self.res.fmt_small_center, r_open_ss, rgba(0.96, 0.98, 1.0, 0.95));
             if let Some(v) = r_open_ss.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsOpenScreenshotDir, rect: v });
             }
         }
         y += 40.0;
 
-        y = self.draw_settings_section_header(x, y, row_w, "システム・履歴", true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "システム・履歴", "System & Integration"), true, body);
         y = self.draw_toggle_row(
-            x, row_w, y, "前回の音量を記憶",
-            "終了時の音量・ミュート状態を次回起動時に復元",
+            x, row_w, y,
+            tr(lang, "Windows メディアコントロール連携 (SMTC)", "Windows Media Controls (SMTC)"),
+            tr(lang, "Windows 11 音量パネル・ロック画面・メディアキーと連携", "Integrate with Windows 11 media flyout, lock screen, and media keys"),
+            cfg.smtc_enabled, HitId::ToggleSmtc, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "単一ウィンドウで開く", "Single Instance Mode"),
+            tr(lang, "別ファイルを開いた時に既存ウィンドウで切り替える", "Reuse the existing window when opening files from Explorer"),
+            cfg.single_instance, HitId::ToggleSingleInstance, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "前回の音量を記憶", "Remember Volume"),
+            tr(lang, "終了時の音量・ミュート状態を次回起動時に復元", "Restore last volume and mute state on startup"),
             cfg.remember_volume, HitId::ToggleRememberVolume, body, st,
         );
         y = self.draw_toggle_row(
-            x, row_w, y, "再生中のスリープを防止",
-            "動画再生中は画面消灯とシステムスリープを抑止",
+            x, row_w, y,
+            tr(lang, "再生中のスリープを防止", "Prevent System Sleep"),
+            tr(lang, "動画再生中は画面消灯とシステムスリープを抑止", "Keep display and system awake during video playback"),
             cfg.prevent_sleep, HitId::TogglePreventSleep, body, st,
         );
 
         let mode_str = if st.portable_mode {
-            "設定ファイル（ポータブル）"
+            tr(lang, "設定ファイル（ポータブル）", "Configuration File (Portable)")
         } else {
-            "設定ファイル（インストール）"
+            tr(lang, "設定ファイル（インストール）", "Configuration File (Installed)")
         };
         y = self.draw_settings_section_header(x, y, row_w, mode_str, true, body);
 
@@ -5942,9 +6194,27 @@ impl<'a> DrawCtx<'a> {
 
             let r_cfg = RectF::new(cfg_box.right() + 8.0, y, 110.0, 30.0);
             self.draw_button_bg(r_cfg, 15.0, st.hovered == Some(HitId::SettingsOpenConfigFile), false, false, false, true);
-            self.draw_text("ファイルを開く", &self.res.fmt_small_center, r_cfg, rgba(0.96, 0.98, 1.0, 0.95));
+            self.draw_text(tr(lang, "ファイルを開く", "Open File"), &self.res.fmt_small_center, r_cfg, rgba(0.96, 0.98, 1.0, 0.95));
             if let Some(v) = r_cfg.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsOpenConfigFile, rect: v });
+            }
+        }
+        y += 38.0;
+
+        // Export / Import buttons row
+        let io_btn_w = ((row_w - 8.0) * 0.5).min(176.0);
+        let r_exp = RectF::new(x, y, io_btn_w, 30.0);
+        let r_imp = RectF::new(x + io_btn_w + 8.0, y, io_btn_w, 30.0);
+        if r_exp.intersect(body).is_some() {
+            self.draw_button_bg(r_exp, 15.0, st.hovered == Some(HitId::SettingsExportConfig), false, false, false, true);
+            self.draw_text(tr(lang, "設定をエクスポート...", "Export Settings..."), &self.res.fmt_small_center, r_exp, rgba(0.96, 0.98, 1.0, 0.95));
+            if let Some(v) = r_exp.intersect(body) {
+                st.hits.push(HitBox { id: HitId::SettingsExportConfig, rect: v });
+            }
+            self.draw_button_bg(r_imp, 15.0, st.hovered == Some(HitId::SettingsImportConfig), false, false, false, true);
+            self.draw_text(tr(lang, "設定をインポート...", "Import Settings..."), &self.res.fmt_small_center, r_imp, rgba(0.96, 0.98, 1.0, 0.95));
+            if let Some(v) = r_imp.intersect(body) {
+                st.hits.push(HitBox { id: HitId::SettingsImportConfig, rect: v });
             }
         }
         y += 40.0;
@@ -5962,7 +6232,11 @@ impl<'a> DrawCtx<'a> {
                 true,
             );
             self.draw_text(
-                if confirm { "もう一度クリックで初期化" } else { "すべての設定を初期化" },
+                if confirm {
+                    tr(lang, "もう一度クリックで初期化", "Click again to confirm")
+                } else {
+                    tr(lang, "すべての設定を初期化", "Reset All Settings")
+                },
                 &self.res.fmt_small_center,
                 r_reset_all,
                 rgba(1.0, if confirm { 1.0 } else { 0.88 }, if confirm { 1.0 } else { 0.88 }, 0.98),
@@ -6517,6 +6791,61 @@ impl<'a> DrawCtx<'a> {
             let s = &self.res.stroke_round;
             self.rt.DrawLine(pt(cx - 4.2, cy + 2.2), pt(cx - 4.2, cy - 4.2), b, 1.25, s);
             self.rt.DrawLine(pt(cx - 4.2, cy - 4.2), pt(cx + 1.4, cy - 4.2), b, 1.25, s);
+        });
+    }
+
+    fn draw_icon_rotate_cw(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.shadowed(color, |oy, c| unsafe {
+            let cy = cy + oy;
+            let b = self.solid(c);
+            let s = &self.res.stroke_round;
+            let r = 5.4_f32;
+            let mut prev = pt(cx + r * (-2.2_f32).cos(), cy + r * (-2.2_f32).sin());
+            for step in 1..=10 {
+                let ang = -2.2 + (step as f32 / 10.0) * 4.55;
+                let cur = pt(cx + r * ang.cos(), cy + r * ang.sin());
+                self.rt.DrawLine(prev, cur, b, 1.45, s);
+                prev = cur;
+            }
+            // Clockwise arrowhead near top-right
+            let tip = pt(cx + r * (-0.35_f32).cos() + 0.4, cy + r * (-0.35_f32).sin() - 0.6);
+            self.rt.DrawLine(tip, pt(tip.x - 3.6, tip.y - 0.8), b, 1.45, s);
+            self.rt.DrawLine(tip, pt(tip.x - 0.6, tip.y - 3.6), b, 1.45, s);
+        });
+    }
+
+    fn draw_icon_flip_h(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.shadowed(color, |oy, c| unsafe {
+            let cy = cy + oy;
+            let b = self.solid(c);
+            let s = &self.res.stroke_round;
+            // Center mirror axis
+            self.rt.DrawLine(pt(cx, cy - 5.6), pt(cx, cy + 5.6), b, 1.25, s);
+            // Left triangle
+            self.rt.DrawLine(pt(cx - 2.0, cy - 4.0), pt(cx - 6.0, cy + 4.0), b, 1.35, s);
+            self.rt.DrawLine(pt(cx - 6.0, cy + 4.0), pt(cx - 2.0, cy + 4.0), b, 1.35, s);
+            self.rt.DrawLine(pt(cx - 2.0, cy + 4.0), pt(cx - 2.0, cy - 4.0), b, 1.35, s);
+            // Right triangle
+            self.rt.DrawLine(pt(cx + 2.0, cy - 4.0), pt(cx + 6.0, cy + 4.0), b, 1.35, s);
+            self.rt.DrawLine(pt(cx + 6.0, cy + 4.0), pt(cx + 2.0, cy + 4.0), b, 1.35, s);
+            self.rt.DrawLine(pt(cx + 2.0, cy + 4.0), pt(cx + 2.0, cy - 4.0), b, 1.35, s);
+        });
+    }
+
+    fn draw_icon_slideshow(&self, cx: f32, cy: f32, active: bool, color: D2D1_COLOR_F) {
+        self.shadowed(color, |oy, c| unsafe {
+            let cy = cy + oy;
+            let b = self.solid(c);
+            let frame = RectF::new(cx - 6.2, cy - 4.8, 12.4, 9.6);
+            self.rt.DrawRoundedRectangle(&rr(frame, 1.8), b, 1.35, &self.res.stroke_round);
+            if active {
+                // Pause bars inside frame
+                self.rt.DrawLine(pt(cx - 1.6, cy - 2.2), pt(cx - 1.6, cy + 2.2), b, 1.6, &self.res.stroke_round);
+                self.rt.DrawLine(pt(cx + 1.6, cy - 2.2), pt(cx + 1.6, cy + 2.2), b, 1.6, &self.res.stroke_round);
+            } else {
+                // Small play triangle inside frame
+                self.draw_icon_play(cx + 0.5, cy, 3.0, c);
+            }
         });
     }
 }
@@ -7263,7 +7592,7 @@ mod ui_snapshot_tests {
                 ctx.draw_top_chrome_pill(w, h, false, false, false, cfg.glass_style, None, &mut ch_hits);
             });
             c.blit_glass_window((1120.0 - 440.0) * 0.5, 630.0 - 46.0 - 18.0, 440.0, 46.0, 23.0, |ctx, w, h, _| {
-                ctx.draw_image_bottom_capsule(w, h, &pb, cfg.glass_style, false, true, true, &mut ui);
+                ctx.draw_image_bottom_capsule(w, h, &pb, cfg.glass_style, false, true, true, false, &mut ui);
             });
             c.save(&out_dir.join("04_image_overlay.png"));
         }
@@ -7780,12 +8109,19 @@ mod ui_snapshot_tests {
             let lay = compute_audio_layout(516.0, 188.0);
             let toast_txt = "ミュート解除";
             let tw_dip = (c.res.measure_text_width(toast_txt, &c.res.fmt_small) + 34.0).clamp(88.0, 320.0);
-            let tr = RectF::new((516.0 - tw_dip) * 0.5, 64.0, tw_dip, 30.0);
-            let cards = [
+            let tr = compute_audio_toast_rect(516.0, 188.0, tw_dip, 1.0);
+            let (pl_rect, info_rect, _) = compute_audio_top_buttons(&lay, "2 / 10", &c.res);
+            let mut cards = vec![
                 InWindowGlassCard { rect_dip: (lay.chrome_pill.x, lay.chrome_pill.y, lay.chrome_pill.w, lay.chrome_pill.h), params: make_card_gp(lay.chrome_pill.h * 0.5, a_cfg.ui_theme, a_cfg.glass_style, None) },
                 InWindowGlassCard { rect_dip: (lay.dock_rect.x, lay.dock_rect.y, lay.dock_rect.w, lay.dock_rect.h), params: make_card_gp(lay.dock_radius, a_cfg.ui_theme, a_cfg.glass_style, None) },
                 InWindowGlassCard { rect_dip: (tr.x, tr.y, tr.w, tr.h), params: make_card_gp(tr.h * 0.5, a_cfg.ui_theme, a_cfg.glass_style, None) },
             ];
+            if let Some(r) = pl_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, a_cfg.ui_theme, a_cfg.glass_style, None) });
+            }
+            if let Some(r) = info_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, a_cfg.ui_theme, a_cfg.glass_style, None) });
+            }
             let mut pb = PlaybackState::default();
             pb.loaded = true;
             pb.duration = 218.0;
@@ -7867,7 +8203,138 @@ mod ui_snapshot_tests {
             c.save(&out_dir.join("32_settings_appearance_pos.png"));
         }
 
+        // 33. UltraClear (4th transparency tier) Liquid Glass video overlay
+        {
+            let mut uc_cfg = cfg.clone();
+            uc_cfg.glass_style = GlassStyle::UltraClear;
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1280, 720, 1.0, SceneKind::VideoCity, uc_cfg.ui_theme, uc_cfg.glass_style);
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.duration = 254.0;
+            pb.time_pos = 102.0;
+            let mut ui = UiState::default();
+            c.blit_glass_window(14.0, 12.0, 360.0, 36.0, 18.0, |ctx, w, h, _| {
+                ctx.draw_top_title_pill(w, h, "ultraclear_glass_sample.mkv", "1 / 4", uc_cfg.glass_style);
+            });
+            c.blit_glass_window((1280.0 - 940.0) * 0.5, 720.0 - 76.0 - 18.0, 940.0, 76.0, 22.0, |ctx, w, h, _| {
+                ctx.draw_video_bottom_capsule(w, h, &pb, &uc_cfg, false, true, true, &mut ui);
+            });
+            c.save(&out_dir.join("33_glass_ultraclear_video.png"));
+        }
+
+        // 34. WYSIWYG seekbar editor with 8 hidden items (verifies multi-row hidden tray wrapping)
+        {
+            let mut tray_cfg = cfg.clone();
+            for (i, slot) in tray_cfg.control_bar_items.iter_mut().enumerate() {
+                if i < 8 {
+                    slot.visible = false;
+                }
+            }
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, tray_cfg.ui_theme, tray_cfg.glass_style);
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::Appearance;
+            st.scroll_y = 9999.0;
+            st.scroll_target = 9999.0;
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &tray_cfg, cfg_path, &mut st);
+            });
+            assert_eq!(st.cbar_tray_items.len(), 8, "all 8 hidden items must be laid out in multi-row tray");
+            c.save(&out_dir.join("34_settings_wysiwyg_seekbar_multiline.png"));
+        }
+
+        // 35. Dual keybinds UI (default primary + secondary keys)
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::Keybinds;
+            st.scroll_y = 180.0;
+            st.scroll_target = 180.0;
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &cfg, cfg_path, &mut st);
+            });
+            c.save(&out_dir.join("35_settings_dual_keybinds.png"));
+        }
+
+        // 36. English UI Settings (General tab showing SMTC, Single Instance, Export/Import)
+        {
+            let mut en_cfg = cfg.clone();
+            en_cfg.ui_language = UiLanguage::English;
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, en_cfg.ui_theme, en_cfg.glass_style);
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::AppsAndFiles;
+            st.scroll_y = 260.0;
+            st.scroll_target = 260.0;
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &en_cfg, cfg_path, &mut st);
+            });
+            c.save(&out_dir.join("36_settings_english_ui.png"));
+        }
+
+        // 37. Image viewer bottom bar with Rotate, Flip, Copy, and active Slideshow
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 630, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.is_still_image = true;
+            pb.video_w = 3840;
+            pb.video_h = 2160;
+            pb.user_rotate = 90;
+            pb.rotate = 90;
+            pb.flip_h = true;
+            let mut ui = UiState::default();
+            c.blit_glass_window((1120.0 - 580.0) * 0.5, 630.0 - 46.0 - 16.0, 580.0, 46.0, 23.0, |ctx, w, h, _| {
+                ctx.draw_image_bottom_capsule(w, h, &pb, cfg.glass_style, false, true, true, true, &mut ui);
+            });
+            c.save(&out_dir.join("37_image_bar_tools.png"));
+        }
+
         unsafe { CoUninitialize(); }
+    }
+
+    #[test]
+    fn layout_3zone_horizontal_never_overlaps_when_crowded() {
+        let mut slots = AppConfig::default().control_bar_items;
+        for s in &mut slots {
+            s.visible = true;
+        }
+        // Simulate WYSIWYG preview width with drop_order = &[] and all 12 items visible
+        let placed = DrawCtx::layout_3zone_horizontal(
+            &slots,
+            12.0,
+            420.0,
+            4.0,
+            |item| match item {
+                ControlBarItem::PlayPause => 34.0,
+                ControlBarItem::Time => 44.0,
+                ControlBarItem::Speed => 36.0,
+                ControlBarItem::Volume => 46.0,
+                _ => 28.0,
+            },
+            &[],
+            false,
+        );
+        assert_eq!(placed.len(), slots.len());
+        let mut sorted: Vec<(f32, f32)> = placed.iter().map(|&(_, _, _, x, w)| (x, x + w)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in sorted.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0 + 0.01,
+                "overlapping items detected: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(sorted.first().unwrap().0 >= 11.99);
+        assert!(sorted.last().unwrap().1 <= 432.05);
     }
 
     #[test]
@@ -8111,7 +8578,6 @@ mod ui_snapshot_tests {
             DWMSBT_NONE, DWMWCP_DONOTROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos,
             UnregisterClassW, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -8123,7 +8589,6 @@ mod ui_snapshot_tests {
             hwnds: Vec<HWND>,
             classes: Vec<PCWSTR>,
             hinst: HMODULE,
-            ro_init: bool,
             com_init: bool,
         }
         impl Drop for TestCleanup {
@@ -8137,28 +8602,19 @@ mod ui_snapshot_tests {
                     for c in self.classes.drain(..).rev() {
                         let _ = UnregisterClassW(c, self.hinst);
                     }
-                    if self.ro_init {
-                        RoUninitialize();
-                    } else if self.com_init {
+                    if self.com_init {
                         CoUninitialize();
                     }
                 }
             }
         }
 
-        let (ro_ok, com_ok) = unsafe {
-            if RoInitialize(RO_INIT_SINGLETHREADED).is_ok() {
-                (true, false)
-            } else {
-                (false, CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok())
-            }
-        };
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         let hinst = unsafe { GetModuleHandleW(None).unwrap() };
         let mut cleanup = TestCleanup {
             hwnds: Vec::new(),
             classes: Vec::new(),
             hinst,
-            ro_init: ro_ok,
             com_init: com_ok,
         };
 
