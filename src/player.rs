@@ -1,6 +1,10 @@
-use crate::config::{AppConfig, QualityProfile, ScreenshotFormat};
+use crate::config::{
+    AppConfig, AudioQualityProfile, EqPreset, QualityProfile, ReplayGainMode, ScreenshotFormat,
+    UiLanguage, VideoColorParam,
+};
 use crate::mpv_ffi::*;
 use crate::playlist::{classify_path, is_animated_image_ext, MediaKind};
+use crate::ui_state::AudioDeviceInfo;
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +47,7 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
-    pub fn display_label(&self) -> String {
+    pub fn display_label(&self, lang: UiLanguage) -> String {
         let mut parts = Vec::new();
         if !self.title.is_empty() {
             parts.push(self.title.clone());
@@ -52,7 +56,10 @@ impl TrackInfo {
             parts.push(format!("[{}]", self.lang));
         }
         if parts.is_empty() {
-            format!("トラック {}", self.id)
+            match lang {
+                UiLanguage::Japanese => format!("トラック {}", self.id),
+                UiLanguage::English => format!("Track {}", self.id),
+            }
         } else {
             parts.join(" ")
         }
@@ -187,7 +194,7 @@ pub enum PlayerNotification {
     StateChanged,
     PauseChanged,
     EndOfFile,
-    Error(String),
+    PlaybackFailed,
 }
 
 extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
@@ -293,11 +300,13 @@ impl Player {
 
             apply_quality_profile_opts(api, handle, cfg.quality_profile);
             api.set_opt_str(handle, "dither-depth", "auto");
-            let scache_dir = std::env::temp_dir().join("SimplePlayer_scache");
+            let scache_dir = persistent_shader_cache_dir();
             let _ = std::fs::create_dir_all(&scache_dir);
             api.set_opt_str(handle, "gpu-shader-cache", "yes");
             api.set_opt_str(handle, "gpu-shader-cache-dir", &scache_dir.to_string_lossy());
             api.set_opt_str(handle, "demuxer-readahead-secs", "2");
+            api.set_opt_str(handle, "demuxer-max-bytes", "48MiB");
+            api.set_opt_str(handle, "demuxer-max-back-bytes", "16MiB");
             api.set_opt_str(handle, "cache-pause", "no");
             api.set_opt_str(handle, "keepaspect", "yes");
             api.set_opt_str(handle, "background-color", "#0C0E14");
@@ -316,9 +325,23 @@ impl Player {
             api.set_opt_str(handle, "sub-scale", &format!("{:.2}", cfg.sub_scale));
             api.set_opt_str(handle, "audio-file-auto", "no");
             api.set_opt_str(handle, "audio-pitch-correction", if cfg.audio_pitch_correction { "yes" } else { "no" });
-            if cfg.loudness_norm {
-                api.set_opt_str(handle, "af", "@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]");
+            apply_audio_quality_opts(api, handle, cfg.audio_quality);
+            api.set_opt_str(handle, "gapless-audio", if cfg.gapless_audio { "yes" } else { "no" });
+            api.set_opt_str(handle, "replaygain", cfg.replaygain.mpv_value());
+            api.set_opt_str(handle, "replaygain-clip", "no");
+            api.set_opt_str(handle, "audio-exclusive", if cfg.audio_exclusive { "yes" } else { "no" });
+            let dev = cfg.audio_device.trim();
+            if !dev.is_empty() && dev != "auto" {
+                api.set_opt_str(handle, "audio-device", dev);
             }
+            let init_af = compose_initial_af(cfg.loudness_norm, cfg.eq_preset);
+            if !init_af.is_empty() {
+                api.set_opt_str(handle, "af", &init_af);
+            }
+            api.set_opt_i64(handle, "brightness", cfg.video_brightness.clamp(-100, 100) as i64);
+            api.set_opt_i64(handle, "contrast", cfg.video_contrast.clamp(-100, 100) as i64);
+            api.set_opt_i64(handle, "saturation", cfg.video_saturation.clamp(-100, 100) as i64);
+            api.set_opt_i64(handle, "gamma", cfg.video_gamma.clamp(-100, 100) as i64);
             api.set_opt_str(handle, "video-sync", "audio");
             api.set_opt_str(handle, "hr-seek", if cfg.hr_seek { "yes" } else { "no" });
             let init_vol = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
@@ -894,6 +917,114 @@ impl Player {
         }
     }
 
+    pub fn set_eq_preset(&self, preset: EqPreset) {
+        unsafe {
+            self.api.cmd(self.handle, &["af", "remove", "@eq"]);
+            if let Some(graph) = preset.lavfi_graph() {
+                let spec = format!("@eq:lavfi=[{}]", graph);
+                self.api.cmd(self.handle, &["af", "add", &spec]);
+            }
+        }
+    }
+
+    pub fn set_audio_quality(&self, profile: AudioQualityProfile) {
+        unsafe {
+            match profile {
+                AudioQualityProfile::HighPrecision => {
+                    self.api.set_prop_str(self.handle, "audio-swresample-o", "resampler=soxr,precision=28");
+                    self.api.set_prop_str(self.handle, "audio-resample-cutoff", "0.96");
+                }
+                AudioQualityProfile::Standard => {
+                    self.api.set_prop_str(self.handle, "audio-swresample-o", "");
+                    self.api.set_prop_str(self.handle, "audio-resample-cutoff", "0.94");
+                }
+            }
+        }
+    }
+
+    pub fn set_gapless_audio(&self, enabled: bool) {
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "gapless-audio", if enabled { "yes" } else { "no" });
+        }
+    }
+
+    pub fn set_replaygain(&self, mode: ReplayGainMode) {
+        unsafe {
+            self.api.set_prop_str(self.handle, "replaygain", mode.mpv_value());
+            self.api.set_prop_str(self.handle, "replaygain-clip", "no");
+        }
+    }
+
+    pub fn set_audio_exclusive(&self, enabled: bool) {
+        unsafe {
+            self.api
+                .set_prop_str(self.handle, "audio-exclusive", if enabled { "yes" } else { "no" });
+        }
+    }
+
+    pub fn set_audio_device(&self, dev_name: &str) {
+        let name = if dev_name.trim().is_empty() {
+            "auto"
+        } else {
+            dev_name.trim()
+        };
+        unsafe {
+            self.api.set_prop_str(self.handle, "audio-device", name);
+        }
+    }
+
+    pub fn query_audio_devices(&self) -> Vec<AudioDeviceInfo> {
+        let mut out = Vec::new();
+        let raw = unsafe { self.api.get_prop_str(self.handle, "audio-device-list") };
+        if let Some(json) = raw {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
+                for item in arr {
+                    let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    // Skip legacy OpenAL fallback entry when native WASAPI devices are present
+                    if name.eq_ignore_ascii_case("openal") {
+                        continue;
+                    }
+                    let desc = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(name)
+                        .to_string();
+                    out.push(AudioDeviceInfo {
+                        name: name.to_string(),
+                        description: desc,
+                    });
+                }
+            }
+        }
+        if !out.iter().any(|d| d.name == "auto") {
+            out.insert(
+                0,
+                AudioDeviceInfo {
+                    name: "auto".into(),
+                    description: "Autoselect device".into(),
+                },
+            );
+        }
+        out
+    }
+
+    pub fn set_video_color(&self, param: VideoColorParam, val: i32) {
+        let clamped = val.clamp(-100, 100);
+        unsafe {
+            self.api.set_prop_i64(self.handle, param.mpv_prop(), clamped as i64);
+        }
+    }
+
+    pub fn apply_video_color_all(&self, cfg: &AppConfig) {
+        self.set_video_color(VideoColorParam::Brightness, cfg.video_brightness);
+        self.set_video_color(VideoColorParam::Contrast, cfg.video_contrast);
+        self.set_video_color(VideoColorParam::Saturation, cfg.video_saturation);
+        self.set_video_color(VideoColorParam::Gamma, cfg.video_gamma);
+    }
+
     pub fn adjust_speed(&mut self, delta: f64) -> f64 {
         let next = (self.state.speed + delta).clamp(0.25, 4.0);
         self.set_speed(next);
@@ -916,9 +1047,10 @@ impl Player {
         }
     }
 
-    pub fn take_screenshot(&self, dir: &Path, fmt: ScreenshotFormat) -> Result<String, String> {
+    pub fn take_screenshot(&self, dir: &Path, fmt: ScreenshotFormat, lang: UiLanguage) -> Result<String, String> {
+        let en = lang == UiLanguage::English;
         if !self.state.loaded || self.state.media_kind == MediaKind::Audio {
-            return Err("映像がありません".into());
+            return Err(if en { "No video available" } else { "映像がありません" }.into());
         }
         let _ = std::fs::create_dir_all(dir);
         unsafe {
@@ -930,23 +1062,23 @@ impl Player {
             if rc >= 0 {
                 Ok(dir.to_string_lossy().into_owned())
             } else {
-                Err("スクリーンショットの保存に失敗しました".into())
+                Err(if en { "Failed to save screenshot" } else { "スクリーンショットの保存に失敗しました" }.into())
             }
         }
     }
 
-    pub fn cycle_subtitle(&self) -> String {
+    pub fn cycle_subtitle(&self, lang: UiLanguage) -> String {
         unsafe {
             self.api.cmd(self.handle, &["cycle", "sub"]);
         }
-        self.current_track_description("sub")
+        self.current_track_description("sub", lang)
     }
 
-    pub fn cycle_audio(&self) -> String {
+    pub fn cycle_audio(&self, lang: UiLanguage) -> String {
         unsafe {
             self.api.cmd(self.handle, &["cycle", "audio"]);
         }
-        self.current_track_description("audio")
+        self.current_track_description("audio", lang)
     }
 
     pub fn select_subtitle(&self, id: Option<i64>) {
@@ -968,23 +1100,28 @@ impl Player {
         }
     }
 
-    pub fn current_track_description(&self, kind: &str) -> String {
+    pub fn current_track_description(&self, kind: &str, lang: UiLanguage) -> String {
+        let en = lang == UiLanguage::English;
         let prop = if kind == "sub" { "sid" } else { "aid" };
         let val = unsafe { self.api.get_prop_str(self.handle, prop) }.unwrap_or_default();
         if val == "no" || val.is_empty() {
             return if kind == "sub" {
-                "字幕: オフ".into()
+                if en { "Subtitles: Off" } else { "字幕: オフ" }.into()
             } else {
-                "音声: なし".into()
+                if en { "Audio: None" } else { "音声: なし" }.into()
             };
         }
+        let prefix = if kind == "sub" {
+            if en { "Subtitle" } else { "字幕" }
+        } else {
+            if en { "Audio" } else { "音声" }
+        };
         if let Ok(id) = val.parse::<i64>() {
             if let Some(t) = self.state.tracks.iter().find(|t| t.kind == kind && t.id == id) {
-                let prefix = if kind == "sub" { "字幕" } else { "音声" };
-                return format!("{}: {}", prefix, t.display_label());
+                return format!("{}: {}", prefix, t.display_label(lang));
             }
         }
-        format!("{}: {}", if kind == "sub" { "字幕" } else { "音声" }, val)
+        format!("{}: {}", prefix, val)
     }
 
     pub fn set_zoom(&mut self, zoom: f64) {
@@ -1285,9 +1422,7 @@ impl Player {
                     if !ev.data.is_null() {
                         let ef = unsafe { &*(ev.data as *const MpvEventEndFile) };
                         if ef.reason == MPV_END_FILE_REASON_ERROR {
-                            out.push(PlayerNotification::Error(
-                                "このファイルを再生できませんでした".into(),
-                            ));
+                            out.push(PlayerNotification::PlaybackFailed);
                         } else if ef.reason == MPV_END_FILE_REASON_EOF {
                             out.push(PlayerNotification::EndOfFile);
                         }
@@ -1430,6 +1565,42 @@ impl Drop for Player {
                 (self.api.terminate_destroy)(self.handle);
             }
             self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn persistent_shader_cache_dir() -> std::path::PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return std::path::PathBuf::from(local)
+                .join("SimplePlayer")
+                .join("scache");
+        }
+    }
+    std::env::temp_dir().join("SimplePlayer_scache")
+}
+
+fn compose_initial_af(loudness_norm: bool, eq_preset: EqPreset) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(graph) = eq_preset.lavfi_graph() {
+        parts.push(format!("@eq:lavfi=[{}]", graph));
+    }
+    if loudness_norm {
+        parts.push("@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]".to_string());
+    }
+    parts.join(",")
+}
+
+unsafe fn apply_audio_quality_opts(api: &MpvApi, h: *mut MpvHandle, p: AudioQualityProfile) {
+    api.set_opt_str(h, "audio-normalize-downmix", "yes");
+    match p {
+        AudioQualityProfile::HighPrecision => {
+            api.set_opt_str(h, "audio-swresample-o", "resampler=soxr,precision=28");
+            api.set_opt_str(h, "audio-resample-cutoff", "0.96");
+        }
+        AudioQualityProfile::Standard => {
+            api.set_opt_str(h, "audio-swresample-o", "");
+            api.set_opt_str(h, "audio-resample-cutoff", "0.94");
         }
     }
 }
@@ -1731,23 +1902,25 @@ pub fn describe_hdr_transfer(gamma: &str, primaries: &str) -> String {
     }
 }
 
-pub fn describe_audio_sample_fmt(fmt: &str) -> String {
+pub fn describe_audio_sample_fmt(fmt: &str, lang: UiLanguage) -> String {
+    let en = lang == UiLanguage::English;
     match fmt.to_ascii_lowercase().as_str() {
-        "u8" | "u8p" => "8-bit 整数".into(),
-        "s16" | "s16p" => "16-bit 整数".into(),
-        "s24" | "s24p" => "24-bit 整数".into(),
-        "s32" | "s32p" => "32-bit 整数".into(),
-        "float" | "floatp" => "32-bit 浮動小数点".into(),
-        "double" | "doublep" => "64-bit 浮動小数点".into(),
+        "u8" | "u8p" => if en { "8-bit Integer" } else { "8-bit 整数" }.into(),
+        "s16" | "s16p" => if en { "16-bit Integer" } else { "16-bit 整数" }.into(),
+        "s24" | "s24p" => if en { "24-bit Integer" } else { "24-bit 整数" }.into(),
+        "s32" | "s32p" => if en { "32-bit Integer" } else { "32-bit 整数" }.into(),
+        "float" | "floatp" => if en { "32-bit Float" } else { "32-bit 浮動小数点" }.into(),
+        "double" | "doublep" => if en { "64-bit Float" } else { "64-bit 浮動小数点" }.into(),
         other if !other.is_empty() => other.to_string(),
         _ => String::new(),
     }
 }
 
-pub fn describe_channels(ch: u32, hr: &str) -> String {
+pub fn describe_channels(ch: u32, hr: &str, lang: UiLanguage) -> String {
+    let en = lang == UiLanguage::English;
     let base = match ch {
-        1 => "1ch (モノラル)",
-        2 => "2ch (ステレオ)",
+        1 => if en { "1ch (Mono)" } else { "1ch (モノラル)" },
+        2 => if en { "2ch (Stereo)" } else { "2ch (ステレオ)" },
         3 => "3ch (2.1)",
         6 => "6ch (5.1)",
         8 => "8ch (7.1)",
@@ -2090,9 +2263,14 @@ mod e2e_tests {
         assert_eq!(describe_hdr_transfer("pq", "bt.2020"), "HDR10 (PQ)");
         assert_eq!(describe_hdr_transfer("hlg", "bt.2020"), "HLG HDR");
         assert_eq!(describe_hdr_transfer("bt.1886", "bt.709"), "SDR");
-        assert_eq!(describe_audio_sample_fmt("floatp"), "32-bit 浮動小数点");
-        assert_eq!(describe_audio_sample_fmt("s24"), "24-bit 整数");
-        assert_eq!(describe_channels(2, "stereo"), "2ch (ステレオ)");
-        assert_eq!(describe_channels(6, "5.1"), "6ch (5.1)");
+        assert_eq!(describe_audio_sample_fmt("floatp", UiLanguage::Japanese), "32-bit 浮動小数点");
+        assert_eq!(describe_audio_sample_fmt("floatp", UiLanguage::English), "32-bit Float");
+        assert_eq!(describe_audio_sample_fmt("s24", UiLanguage::Japanese), "24-bit 整数");
+        assert_eq!(describe_audio_sample_fmt("s24", UiLanguage::English), "24-bit Integer");
+        assert_eq!(describe_channels(2, "stereo", UiLanguage::Japanese), "2ch (ステレオ)");
+        assert_eq!(describe_channels(2, "stereo", UiLanguage::English), "2ch (Stereo)");
+        assert_eq!(describe_channels(1, "mono", UiLanguage::English), "1ch (Mono)");
+        assert_eq!(describe_channels(6, "5.1", UiLanguage::Japanese), "6ch (5.1)");
+        assert_eq!(describe_channels(6, "5.1", UiLanguage::English), "6ch (5.1)");
     }
 }

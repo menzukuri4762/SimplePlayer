@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.1)'
+        description: 'Release tag (e.g. v0.3.0)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.3.0'
         type: string
 
 permissions:
@@ -183,16 +183,24 @@ jobs:
           $notesLines = @(
             "## SimplePlayer $tag (Windows x64)",
             "",
-            "### 配布ファイル",
+            "### Downloads",
+            "- **SimplePlayer-Setup-$ver.exe**: Per-user installer (no admin privileges required; supports Windows Default Apps registration)",
+            '- **SimplePlayer-Portable-x64.zip**: Portable package (extract and run; includes `libmpv-2.dll` and license files)',
+            '- **simpleplayer.exe**: Standalone executable (for updating an existing portable folder; requires `libmpv-2.dll` beside it)',
+            '- **update-manifest.json**: Manifest for the in-app updater to detect DLL/license updates',
+            '- **SHA256SUMS.txt**: SHA-256 checksums for all release assets',
+            "",
+            "### 配布ファイル (Japanese)",
             "- **SimplePlayer-Setup-$ver.exe**: インストーラー版（管理者権限不要、既定のアプリ登録に対応）",
             '- **SimplePlayer-Portable-x64.zip**: ポータブル版（展開してそのまま利用可能、`libmpv-2.dll`・ライセンス同梱）',
             '- **simpleplayer.exe**: 実行ファイル単体（既存ポータブル版の上書き更新向け。単体起動には同一フォルダに `libmpv-2.dll` が必要です）',
             '- **update-manifest.json**: アプリ内アップデータ用の差分判定マニフェスト（DLL・ライセンス変更検出）',
             '- **SHA256SUMS.txt**: 各配布ファイルの SHA-256 チェックサム一覧',
             "",
-            "### ライセンス / ソースコード",
-            "- 本ソフトウェアは **GNU General Public License v3.0 or later (GPL-3.0-or-later)** の下で配布されます（`LICENSE` 参照）。",
-            "- 同梱 `libmpv-2.dll` は `shinchiro/mpv-winbuild-cmake` (`20261210` / mpv commit `afd386480c`) ビルドを使用しています。対応ソースおよびビルドレシピは `THIRD_PARTY_LICENSES.txt` を参照してください。"
+            "### License / Source Code · ライセンス / ソースコード",
+            "- Distributed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** (see `LICENSE`).",
+            "- Bundles `libmpv-2.dll` from `shinchiro/mpv-winbuild-cmake` (`20261210` / mpv commit `afd386480c`). See `THIRD_PARTY_LICENSES.txt` for corresponding source and build recipe details.",
+            "- 本ソフトウェアは **GPL-3.0-or-later** の下で配布されます（`LICENSE` 参照）。同梱 `libmpv-2.dll` の対応ソース・ビルド手順は `THIRD_PARTY_LICENSES.txt` を参照してください。"
           )
           $notesFile = Join-Path $stage 'release-notes.md'
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

@@ -171,16 +171,16 @@ pub struct UiAnimState {
     pub art_swipe_x: Spring, // horizontal swipe offset for album art track switch
 
     // 6. Settings sliding glass pill, draggable segments, content crossfade & toggle knobs
-    pub settings_tab_pos: Spring, // 0.0..3.0 across 4 tabs
+    pub settings_tab_pos: Spring, // 0.0..4.0 across 5 tabs
     pub settings_tab_press: SmoothVal,
     pub settings_tab_stretch: SmoothVal,
     pub settings_content_t: SmoothVal,
     pub settings_content_dir: f32,
     pub settings_scroll_y: SmoothVal,
-    pub seg_pos: [Spring; 24],
-    pub seg_press: [SmoothVal; 24],
-    pub toggle_t: [SmoothVal; 24],
-    pub toggle_press: [SmoothVal; 24],
+    pub seg_pos: [Spring; 32],
+    pub seg_press: [SmoothVal; 32],
+    pub toggle_t: [SmoothVal; 32],
+    pub toggle_press: [SmoothVal; 32],
 
     // 6b. Context menu & submenu gliding hover highlight pill
     pub menu_hover_y: Spring,
@@ -252,10 +252,10 @@ impl Default for UiAnimState {
             settings_content_t: SmoothVal::new(1.0, 14.0, 14.0),
             settings_content_dir: 1.0,
             settings_scroll_y: SmoothVal::new(0.0, 20.0, 20.0),
-            seg_pos: [Spring::new(0.0, 0.26, 0.84); 24],
-            seg_press: [SmoothVal::new(0.0, 22.0, 14.0); 24],
-            toggle_t: [SmoothVal::new(0.0, 18.0, 18.0); 24],
-            toggle_press: [SmoothVal::new(0.0, 24.0, 14.0); 24],
+            seg_pos: [Spring::new(0.0, 0.26, 0.84); 32],
+            seg_press: [SmoothVal::new(0.0, 22.0, 14.0); 32],
+            toggle_t: [SmoothVal::new(0.0, 18.0, 18.0); 32],
+            toggle_press: [SmoothVal::new(0.0, 24.0, 14.0); 32],
             menu_hover_y: Spring::new(0.0, 0.16, 0.86),
             menu_hover_a: SmoothVal::new(0.0, 20.0, 14.0),
             menu_hover_seeded: false,

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::PCWSTR;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
@@ -21,11 +22,26 @@ pub enum UiLanguage {
 
 impl Default for UiLanguage {
     fn default() -> Self {
-        Self::Japanese
+        Self::detect_system()
     }
 }
 
 impl UiLanguage {
+    /// Maps a Windows LANGID to Japanese when primary language is `LANG_JAPANESE` (0x0011),
+    /// defaulting to English for all other languages.
+    pub fn from_win32_lang_id(lang_id: u16) -> Self {
+        if (lang_id & 0x03FF) == 0x0011 {
+            UiLanguage::Japanese
+        } else {
+            UiLanguage::English
+        }
+    }
+
+    pub fn detect_system() -> Self {
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        Self::from_win32_lang_id(lang_id)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             UiLanguage::Japanese => "日本語",
@@ -990,6 +1006,227 @@ impl UiTheme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowCornerStyle {
+    Standard,
+    MatchUi,
+    Square,
+}
+
+impl Default for WindowCornerStyle {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+impl WindowCornerStyle {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            WindowCornerStyle::Standard => "標準 (8px)",
+            WindowCornerStyle::MatchUi => "UIに合わせる",
+            WindowCornerStyle::Square => "なし",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, WindowCornerStyle::Standard) => "Standard",
+            (UiLanguage::English, WindowCornerStyle::MatchUi) => "Match UI",
+            (UiLanguage::English, WindowCornerStyle::Square) => "Square",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioQualityProfile {
+    Standard,
+    HighPrecision,
+}
+
+impl Default for AudioQualityProfile {
+    fn default() -> Self {
+        Self::HighPrecision
+    }
+}
+
+impl AudioQualityProfile {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            AudioQualityProfile::Standard => "標準",
+            AudioQualityProfile::HighPrecision => "高音質 (SoX)",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, AudioQualityProfile::Standard) => "Standard",
+            (UiLanguage::English, AudioQualityProfile::HighPrecision) => "High (SoX)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayGainMode {
+    Off,
+    Track,
+    Album,
+}
+
+impl Default for ReplayGainMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl ReplayGainMode {
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            ReplayGainMode::Off => "no",
+            ReplayGainMode::Track => "track",
+            ReplayGainMode::Album => "album",
+        }
+    }
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ReplayGainMode::Off => "オフ",
+            ReplayGainMode::Track => "トラック",
+            ReplayGainMode::Album => "アルバム",
+        }
+    }
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, ReplayGainMode::Off) => "Off",
+            (UiLanguage::English, ReplayGainMode::Track) => "Track",
+            (UiLanguage::English, ReplayGainMode::Album) => "Album",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EqPreset {
+    Flat,
+    BassBoost,
+    Vocal,
+    Treble,
+    Rock,
+    Classical,
+    Night,
+}
+
+impl Default for EqPreset {
+    fn default() -> Self {
+        Self::Flat
+    }
+}
+
+impl EqPreset {
+    pub const ALL: &'static [EqPreset] = &[
+        EqPreset::Flat,
+        EqPreset::BassBoost,
+        EqPreset::Vocal,
+        EqPreset::Treble,
+        EqPreset::Rock,
+        EqPreset::Classical,
+        EqPreset::Night,
+    ];
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            EqPreset::Flat => "フラット",
+            EqPreset::BassBoost => "重低音",
+            EqPreset::Vocal => "ボーカル",
+            EqPreset::Treble => "高音重視",
+            EqPreset::Rock => "ロック",
+            EqPreset::Classical => "クラシック",
+            EqPreset::Night => "ナイト",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, EqPreset::Flat) => "Flat",
+            (UiLanguage::English, EqPreset::BassBoost) => "Bass",
+            (UiLanguage::English, EqPreset::Vocal) => "Vocal",
+            (UiLanguage::English, EqPreset::Treble) => "Treble",
+            (UiLanguage::English, EqPreset::Rock) => "Rock",
+            (UiLanguage::English, EqPreset::Classical) => "Classical",
+            (UiLanguage::English, EqPreset::Night) => "Night",
+        }
+    }
+
+    /// Validated FFmpeg `lavfi` parametric EQ graph (`None` for `Flat` = zero filter overhead).
+    pub fn lavfi_graph(self) -> Option<&'static str> {
+        match self {
+            EqPreset::Flat => None,
+            EqPreset::BassBoost => Some(
+                "equalizer=f=60:t=q:w=1.2:g=5.0,equalizer=f=150:t=q:w=1.3:g=3.0,equalizer=f=320:t=q:w=1.4:g=1.0",
+            ),
+            EqPreset::Vocal => Some(
+                "equalizer=f=220:t=q:w=1.4:g=-1.5,equalizer=f=1000:t=q:w=1.3:g=2.5,equalizer=f=3000:t=q:w=1.4:g=3.5,equalizer=f=6000:t=q:w=1.5:g=1.5",
+            ),
+            EqPreset::Treble => Some(
+                "equalizer=f=3500:t=q:w=1.4:g=2.5,equalizer=f=8000:t=q:w=1.3:g=4.0,equalizer=f=14000:t=q:w=1.2:g=3.0",
+            ),
+            EqPreset::Rock => Some(
+                "equalizer=f=60:t=q:w=1.2:g=4.0,equalizer=f=170:t=q:w=1.3:g=2.5,equalizer=f=1000:t=q:w=1.3:g=-1.5,equalizer=f=4000:t=q:w=1.4:g=2.5,equalizer=f=10000:t=q:w=1.3:g=3.5",
+            ),
+            EqPreset::Classical => Some(
+                "equalizer=f=60:t=q:w=1.2:g=2.0,equalizer=f=250:t=q:w=1.3:g=1.0,equalizer=f=3000:t=q:w=1.4:g=-1.0,equalizer=f=8000:t=q:w=1.3:g=2.0,equalizer=f=14000:t=q:w=1.2:g=3.0",
+            ),
+            EqPreset::Night => Some(
+                "equalizer=f=60:t=q:w=1.1:g=-4.5,equalizer=f=170:t=q:w=1.3:g=-2.0,equalizer=f=2000:t=q:w=1.4:g=3.0,equalizer=f=4000:t=q:w=1.4:g=2.0",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoColorParam {
+    Brightness,
+    Contrast,
+    Saturation,
+    Gamma,
+}
+
+impl VideoColorParam {
+    pub const ALL: &'static [VideoColorParam] = &[
+        VideoColorParam::Brightness,
+        VideoColorParam::Contrast,
+        VideoColorParam::Saturation,
+        VideoColorParam::Gamma,
+    ];
+
+    pub fn mpv_prop(self) -> &'static str {
+        match self {
+            VideoColorParam::Brightness => "brightness",
+            VideoColorParam::Contrast => "contrast",
+            VideoColorParam::Saturation => "saturation",
+            VideoColorParam::Gamma => "gamma",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            VideoColorParam::Brightness => "明るさ",
+            VideoColorParam::Contrast => "コントラスト",
+            VideoColorParam::Saturation => "彩度",
+            VideoColorParam::Gamma => "ガンマ",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, VideoColorParam::Brightness) => "Brightness",
+            (UiLanguage::English, VideoColorParam::Contrast) => "Contrast",
+            (UiLanguage::English, VideoColorParam::Saturation) => "Saturation",
+            (UiLanguage::English, VideoColorParam::Gamma) => "Gamma",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassStyle {
     UltraClear,
     Clear,
@@ -1103,6 +1340,28 @@ pub struct AppConfig {
     pub audio_pitch_correction: bool,
     #[serde(default)]
     pub loudness_norm: bool,
+    #[serde(default)]
+    pub audio_quality: AudioQualityProfile,
+    #[serde(default = "default_true")]
+    pub gapless_audio: bool,
+    #[serde(default)]
+    pub replaygain: ReplayGainMode,
+    #[serde(default)]
+    pub audio_exclusive: bool,
+    #[serde(default = "default_audio_device")]
+    pub audio_device: String,
+    #[serde(default)]
+    pub eq_preset: EqPreset,
+    #[serde(default)]
+    pub video_brightness: i32,
+    #[serde(default)]
+    pub video_contrast: i32,
+    #[serde(default)]
+    pub video_saturation: i32,
+    #[serde(default)]
+    pub video_gamma: i32,
+    #[serde(default)]
+    pub window_corner_style: WindowCornerStyle,
     pub sub_scale: f64,
     pub sub_auto_load: bool,
     pub prevent_sleep: bool,
@@ -1189,6 +1448,17 @@ impl Default for AppConfig {
             hwdec_enabled: true,
             audio_pitch_correction: true,
             loudness_norm: false,
+            audio_quality: AudioQualityProfile::HighPrecision,
+            gapless_audio: true,
+            replaygain: ReplayGainMode::Off,
+            audio_exclusive: false,
+            audio_device: "auto".to_string(),
+            eq_preset: EqPreset::Flat,
+            video_brightness: 0,
+            video_contrast: 0,
+            video_saturation: 0,
+            video_gamma: 0,
+            window_corner_style: WindowCornerStyle::Standard,
             sub_scale: 1.0,
             sub_auto_load: true,
             prevent_sleep: true,
@@ -1196,7 +1466,7 @@ impl Default for AppConfig {
             smtc_enabled: true,
             process_loopback: true,
             slideshow_interval_sec: 4.0,
-            ui_language: UiLanguage::Japanese,
+            ui_language: UiLanguage::default(),
             auto_check_updates: false,
             skipped_update_version: String::new(),
             edge_dblclick_seek: true,
@@ -1477,6 +1747,13 @@ impl AppConfig {
         self.speed_step = self.speed_step.clamp(0.05, 0.50);
         self.sub_scale = self.sub_scale.clamp(0.50, 2.00);
         self.slideshow_interval_sec = self.slideshow_interval_sec.clamp(1.0, 60.0);
+        self.video_brightness = self.video_brightness.clamp(-100, 100);
+        self.video_contrast = self.video_contrast.clamp(-100, 100);
+        self.video_saturation = self.video_saturation.clamp(-100, 100);
+        self.video_gamma = self.video_gamma.clamp(-100, 100);
+        if self.audio_device.trim().is_empty() {
+            self.audio_device = "auto".to_string();
+        }
         if self.audio_window_w < 420 {
             self.audio_window_w = 516;
         }
@@ -1544,6 +1821,40 @@ impl AppConfig {
         if self.window_h < 220 {
             self.window_h = 630;
         }
+    }
+
+    pub fn video_color_value(&self, param: VideoColorParam) -> i32 {
+        match param {
+            VideoColorParam::Brightness => self.video_brightness,
+            VideoColorParam::Contrast => self.video_contrast,
+            VideoColorParam::Saturation => self.video_saturation,
+            VideoColorParam::Gamma => self.video_gamma,
+        }
+    }
+
+    pub fn set_video_color_value(&mut self, param: VideoColorParam, val: i32) -> i32 {
+        let clamped = val.clamp(-100, 100);
+        match param {
+            VideoColorParam::Brightness => self.video_brightness = clamped,
+            VideoColorParam::Contrast => self.video_contrast = clamped,
+            VideoColorParam::Saturation => self.video_saturation = clamped,
+            VideoColorParam::Gamma => self.video_gamma = clamped,
+        }
+        clamped
+    }
+
+    pub fn has_custom_video_color(&self) -> bool {
+        self.video_brightness != 0
+            || self.video_contrast != 0
+            || self.video_saturation != 0
+            || self.video_gamma != 0
+    }
+
+    pub fn reset_video_color(&mut self) {
+        self.video_brightness = 0;
+        self.video_contrast = 0;
+        self.video_saturation = 0;
+        self.video_gamma = 0;
     }
 
     pub fn key_for(&self, action: Action, slot: u8) -> &str {
@@ -1737,6 +2048,10 @@ impl AppConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_audio_device() -> String {
+    "auto".to_string()
 }
 
 fn default_slideshow_sec() -> f64 {
@@ -1952,5 +2267,57 @@ mod tests {
         assert_eq!(imported.slideshow_interval_sec, 10.0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_language_auto_detect_defaults_to_english_except_japanese() {
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0411), UiLanguage::Japanese); // ja-JP
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0011), UiLanguage::Japanese); // primary ja
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0409), UiLanguage::English);  // en-US
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0809), UiLanguage::English);  // en-GB
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0412), UiLanguage::English);  // ko-KR
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0804), UiLanguage::English);  // zh-CN
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0407), UiLanguage::English);  // de-DE
+        assert_eq!(UiLanguage::from_win32_lang_id(0x0000), UiLanguage::English);  // neutral
+    }
+
+    #[test]
+    fn audio_quality_eq_video_color_and_window_corners_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.window_corner_style, WindowCornerStyle::Standard);
+        assert_eq!(cfg.audio_quality, AudioQualityProfile::HighPrecision);
+        assert!(cfg.gapless_audio);
+        assert_eq!(cfg.replaygain, ReplayGainMode::Off);
+        assert!(!cfg.audio_exclusive);
+        assert_eq!(cfg.audio_device, "auto");
+        assert_eq!(cfg.eq_preset, EqPreset::Flat);
+        assert!(!cfg.has_custom_video_color());
+        assert!(EqPreset::Flat.lavfi_graph().is_none());
+        assert!(EqPreset::BassBoost.lavfi_graph().is_some());
+
+        cfg.window_corner_style = WindowCornerStyle::MatchUi;
+        cfg.replaygain = ReplayGainMode::Album;
+        cfg.audio_exclusive = true;
+        cfg.audio_device = "wasapi/{test-guid}".into();
+        cfg.eq_preset = EqPreset::Vocal;
+        cfg.video_brightness = 250; // clamped on ensure_all_keys
+        cfg.video_contrast = -150;
+        cfg.video_saturation = 15;
+        cfg.video_gamma = -10;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        parsed.ensure_all_keys();
+        assert_eq!(parsed.window_corner_style, WindowCornerStyle::MatchUi);
+        assert_eq!(parsed.replaygain, ReplayGainMode::Album);
+        assert!(parsed.audio_exclusive);
+        assert_eq!(parsed.audio_device, "wasapi/{test-guid}");
+        assert_eq!(parsed.eq_preset, EqPreset::Vocal);
+        assert_eq!(parsed.video_brightness, 100);
+        assert_eq!(parsed.video_contrast, -100);
+        assert_eq!(parsed.video_saturation, 15);
+        assert_eq!(parsed.video_gamma, -10);
+        assert!(parsed.has_custom_video_color());
+        parsed.reset_video_color();
+        assert!(!parsed.has_custom_video_color());
     }
 }

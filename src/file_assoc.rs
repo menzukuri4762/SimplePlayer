@@ -10,7 +10,8 @@ use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGE
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const APP_NAME: &str = "SimplePlayer";
-const APP_DESC: &str = "幅広い動画・音声・画像に対応した高速軽量メディアプレーヤー";
+const APP_DESC_JA: &str = "幅広い動画・音声・画像に対応した高速軽量メディアプレーヤー";
+const APP_DESC_EN: &str = "Fast, lightweight media player for video, audio, and images";
 const CAPABILITIES_PATH: &str = r"Software\SimplePlayer\Capabilities";
 const PROGID_VIDEO: &str = "SimplePlayer.Video";
 const PROGID_AUDIO: &str = "SimplePlayer.Audio";
@@ -201,7 +202,12 @@ pub fn register_current_user() -> Result<(), String> {
 
     // Capabilities & RegisteredApplications (for Windows Default Apps)
     set_reg_sz(CAPABILITIES_PATH, Some("ApplicationName"), APP_NAME)?;
-    set_reg_sz(CAPABILITIES_PATH, Some("ApplicationDescription"), APP_DESC)?;
+    let app_desc = if crate::config::UiLanguage::detect_system() == crate::config::UiLanguage::English {
+        APP_DESC_EN
+    } else {
+        APP_DESC_JA
+    };
+    set_reg_sz(CAPABILITIES_PATH, Some("ApplicationDescription"), app_desc)?;
     set_reg_sz(
         CAPABILITIES_PATH,
         Some("ApplicationIcon"),

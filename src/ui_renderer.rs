@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionRectangleClip, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
@@ -136,6 +137,8 @@ struct OpaqueSwapState {
     rtv: Option<ID3D11RenderTargetView>,
     d2d_ctx: ID2D1DeviceContext,
     swapchain: IDXGISwapChain1,
+    dc_clip: Option<IDCompositionRectangleClip>,
+    clip_key: (u32, u32, u32),
     dc_visual: IDCompositionVisual,
     dc_target: IDCompositionTarget,
     dcomp: IDCompositionDevice,
@@ -394,6 +397,7 @@ impl HwndSurface {
         &mut self,
         res: &mut UiResources,
         dpi_scale: f32,
+        window_corner_radius_dip: f32,
         glass_cards: &[InWindowGlassCard],
         capture_screen_rect: Option<RECT>,
         anim: Option<&UiAnimState>,
@@ -480,7 +484,8 @@ impl HwndSurface {
                     let swapchain = dxgi_factory
                         .CreateSwapChainForComposition(d3d, &desc, None)
                         .ok()?;
-                    let dc_target = dcomp.CreateTargetForHwnd(self.hwnd, true).ok()?;
+                    // Use topmost=false so child video_hwnd stays visible if legacy `wid` fallback activates.
+                    let dc_target = dcomp.CreateTargetForHwnd(self.hwnd, false).ok()?;
                     let dc_visual = dcomp.CreateVisual().ok()?;
                     dc_visual.SetContent(&swapchain).ok()?;
                     dc_target.SetRoot(&dc_visual).ok()?;
@@ -503,6 +508,8 @@ impl HwndSurface {
                         rtv: Some(rtv),
                         d2d_ctx,
                         swapchain,
+                        dc_clip: None,
+                        clip_key: (0, 0, 0),
                         dc_visual,
                         dc_target,
                         dcomp: dcomp.clone(),
@@ -513,6 +520,52 @@ impl HwndSurface {
             self.opaque = Some(o);
             self.px_w = pw;
             self.px_h = ph;
+        }
+
+        // Update optional GPU-antialiased DirectComposition rounded-corner clip for MatchUi window corners
+        let rad_dip = if window_corner_radius_dip > 0.5 {
+            window_corner_radius_dip.min((w.min(h) * 0.45).max(0.0))
+        } else {
+            0.0
+        };
+        let want_clip_key = if rad_dip > 0.5 {
+            (pw, ph, (rad_dip * scale * 10.0).round() as u32)
+        } else {
+            (0, 0, 0)
+        };
+        if let Some(o_mut) = self.opaque.as_mut() {
+            if o_mut.clip_key != want_clip_key {
+                unsafe {
+                    if want_clip_key.2 > 0 {
+                        let r_px = (rad_dip * scale).min((pw.min(ph) as f32) * 0.45);
+                        let clip_opt = if let Some(c) = o_mut.dc_clip.as_ref() {
+                            Some(c.clone())
+                        } else {
+                            let created = dcomp.CreateRectangleClip().ok();
+                            o_mut.dc_clip = created.clone();
+                            created
+                        };
+                        if let Some(clip) = clip_opt {
+                            let _ = clip.SetLeft2(0.0);
+                            let _ = clip.SetTop2(0.0);
+                            let _ = clip.SetRight2(pw as f32);
+                            let _ = clip.SetBottom2(ph as f32);
+                            let _ = clip.SetTopLeftRadiusX2(r_px);
+                            let _ = clip.SetTopLeftRadiusY2(r_px);
+                            let _ = clip.SetTopRightRadiusX2(r_px);
+                            let _ = clip.SetTopRightRadiusY2(r_px);
+                            let _ = clip.SetBottomLeftRadiusX2(r_px);
+                            let _ = clip.SetBottomLeftRadiusY2(r_px);
+                            let _ = clip.SetBottomRightRadiusX2(r_px);
+                            let _ = clip.SetBottomRightRadiusY2(r_px);
+                            let _ = o_mut.dc_visual.SetClip(&clip);
+                        }
+                    } else {
+                        let _ = o_mut.dc_visual.SetClip(None);
+                    }
+                }
+                o_mut.clip_key = want_clip_key;
+            }
         }
 
         let Some(o) = self.opaque.as_ref() else { return false };
@@ -532,11 +585,13 @@ impl HwndSurface {
 
         // Pass B: Render in-window floating Liquid Glass cards sampling immutable `canvas_tex`
         // (Skip HLSL glass refraction passes entirely when `UiTheme::Solid` is selected!)
+        let mut blitted = false;
         let mut shader_drawn = false;
         if let (Some(shader), Some(d3d_ctx), Some(rtv)) =
             (res.glass_shader.as_ref(), res.d3d_ctx.as_ref(), o.rtv.as_ref())
         {
             if shader.blit_canvas_layer0_to_rtv(d3d_ctx, rtv, pw, ph) {
+                blitted = true;
                 if theme != UiTheme::Solid {
                     shader_drawn = true;
                     for card in glass_cards {
@@ -552,8 +607,6 @@ impl HwndSurface {
                             shader_drawn = false;
                         }
                     }
-                } else {
-                    shader_drawn = false;
                 }
             }
         }
@@ -561,9 +614,11 @@ impl HwndSurface {
         // Pass C: Direct2D crisp controls, typography, album art, seek bar & visualizer
         unsafe {
             rt_base.BeginDraw();
-            if !shader_drawn && theme != UiTheme::Solid {
+            if !blitted || (!shader_drawn && theme != UiTheme::Solid) {
                 rt_base.SetTransform(&Matrix3x2::identity());
-                let base_c = if theme == UiTheme::LiquidGlass {
+                let base_c = if theme == UiTheme::Solid {
+                    rgba(0.055, 0.063, 0.086, 1.0)
+                } else if theme == UiTheme::LiquidGlass {
                     rgba(0.035, 0.047, 0.078, 1.0)
                 } else {
                     rgba(0.043, 0.051, 0.071, 1.0)
@@ -590,6 +645,20 @@ impl HwndSurface {
             anim,
         };
         f(&ctx, w, h, &mut self.bmp_cache);
+
+        if rad_dip > 0.5 {
+            unsafe {
+                let rim_rect = RectF::new(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+                let rim_rad = (rad_dip - 0.5).max(1.0);
+                let rim_col = if theme == UiTheme::LiquidGlass {
+                    rgba(1.0, 1.0, 1.0, 0.22)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.14)
+                };
+                o.brush.SetColor(&rim_col);
+                rt_base.DrawRoundedRectangle(&rr(rim_rect, rim_rad), &o.brush, 1.0, None);
+            }
+        }
 
         let end_res = unsafe { rt_base.EndDraw(None, None) };
         if end_res.is_err() {
@@ -1357,58 +1426,94 @@ pub fn compute_empty_layout(w: f32, h: f32) -> EmptyLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct AudioLayout {
     pub expanded: bool,
+    pub stacked_header: bool,
     pub art_rect: RectF,
     pub chrome_pill: RectF,
     pub dock_rect: RectF,
     pub dock_radius: f32,
     pub vis_rect: RectF,
+    pub title_y: f32,
+    pub sub_y: f32,
     pub col_x: f32,
     pub col_w: f32,
 }
 
 pub fn compute_audio_layout(w: f32, h: f32) -> AudioLayout {
-    if h >= 320.0 {
-        let chrome_pill = RectF::new((w - 202.0).max(12.0), 12.0, 188.0, 36.0);
-        let dock_w = (w - 48.0).clamp(320.0, 820.0);
+    if h >= 330.0 {
+        let narrow = w < 580.0;
+        let chrome_w = if narrow { 152.0_f32 } else { 188.0_f32 };
+        let chrome_h = if narrow { 30.0_f32 } else { 36.0_f32 };
+        let chrome_pill = RectF::new((w - chrome_w - 12.0).max(12.0), 12.0, chrome_w, chrome_h);
+        let dock_w = (w - 40.0).clamp(320.0, 820.0);
         let dock_h = 74.0_f32;
-        let dock_rect = RectF::new((w - dock_w) * 0.5, h - dock_h - 20.0, dock_w, dock_h);
+        let dock_rect = RectF::new((w - dock_w) * 0.5, h - dock_h - 18.0, dock_w, dock_h);
 
-        let vis_w = (w - 80.0).clamp(240.0, 680.0);
-        let vis_h = (h * 0.12).clamp(44.0, 84.0);
-        let vis_rect = RectF::new((w - vis_w) * 0.5, dock_rect.y - vis_h - 18.0, vis_w, vis_h);
+        let vis_w = (w - 72.0).clamp(240.0, 680.0);
+        let vis_h = (h * 0.12).clamp(38.0, 84.0);
+        let vis_rect = RectF::new((w - vis_w) * 0.5, dock_rect.y - vis_h - 16.0, vis_w, vis_h);
 
-        let avail_top = 62.0_f32;
-        let avail_h = (vis_rect.y - avail_top - 64.0).max(96.0);
-        let art_size = (w * 0.34).min(avail_h).clamp(110.0, 420.0);
-        let art_rect = RectF::new((w - art_size) * 0.5, avail_top + (avail_h - art_size) * 0.40, art_size, art_size);
+        let avail_top = chrome_pill.bottom() + 10.0;
+        let meta_h = 56.0_f32;
+        let avail_art_h = (vis_rect.y - avail_top - meta_h - 12.0).max(80.0);
+        let art_size = (w * 0.36).min(avail_art_h).clamp(84.0, 420.0);
+        let block_h = art_size + meta_h;
+        let art_y = (avail_top + ((vis_rect.y - avail_top - block_h) * 0.44).max(0.0))
+            .min((vis_rect.y - block_h - 6.0).max(avail_top));
+        let art_rect = RectF::new((w - art_size) * 0.5, art_y, art_size, art_size);
         AudioLayout {
             expanded: true,
+            stacked_header: false,
             art_rect,
             chrome_pill,
             dock_rect,
             dock_radius: 22.0,
             vis_rect,
+            title_y: art_rect.bottom() + 12.0,
+            sub_y: art_rect.bottom() + 38.0,
             col_x: 32.0,
             col_w: (w - 64.0).max(200.0),
         }
     } else {
-        let outer_pad = 16.0_f32;
-        let art_size = (h - outer_pad * 2.0).clamp(92.0, 156.0);
-        let art_rect = RectF::new(outer_pad, outer_pad, art_size, art_size);
-        let chrome_pill = RectF::new((w - 164.0).max(12.0), 12.0, 152.0, 30.0);
-        let col_x = art_rect.right() + 16.0;
+        let compact_h = h < 215.0;
+        let outer_pad = if compact_h { 14.0_f32 } else { 16.0_f32 };
+        let max_art_w = (w * 0.34).clamp(132.0, 236.0);
+        let art_size = (h - outer_pad * 2.0).clamp(92.0, max_art_w);
+        let art_y = ((h - art_size) * 0.5).max(outer_pad);
+        let art_rect = RectF::new(outer_pad, art_y, art_size, art_size);
+
+        let chrome_h = if compact_h { 26.0_f32 } else { 30.0_f32 };
+        let chrome_w = if compact_h { 146.0_f32 } else { 152.0_f32 };
+        let chrome_y = if compact_h { 10.0_f32 } else { 12.0_f32 };
+        let chrome_pill = RectF::new((w - chrome_w - 12.0).max(12.0), chrome_y, chrome_w, chrome_h);
+
+        let col_x = art_rect.right() + 14.0;
         let col_w = (w - col_x - outer_pad).max(140.0);
-        let dock_rect = RectF::new(col_x - 6.0, h - 84.0, col_w + 6.0, 68.0);
-        let vis_y = 66.0_f32;
-        let vis_h = (dock_rect.y - vis_y - 8.0).clamp(18.0, 36.0);
+        let dock_h = if compact_h { 64.0_f32 } else { 68.0_f32 };
+        let dock_bottom_pad = if compact_h { 12.0_f32 } else { 14.0_f32 };
+        let dock_rect = RectF::new(col_x - 4.0, h - dock_h - dock_bottom_pad, col_w + 4.0, dock_h);
+
+        // When window width is narrow, place title & artist cleanly BELOW the top-right pills
+        // so the track title gets the FULL right-column width (~314+ DIP instead of 64 DIP).
+        let stacked_header = w < 650.0;
+        let title_y = if stacked_header {
+            chrome_pill.bottom() + 3.0
+        } else {
+            chrome_y + 2.0
+        };
+        let sub_y = title_y + 21.0;
+        let vis_y = sub_y + 19.0;
+        let vis_h = (dock_rect.y - vis_y - 8.0).clamp(18.0, 76.0);
         let vis_rect = RectF::new(col_x, vis_y, col_w, vis_h);
         AudioLayout {
             expanded: false,
+            stacked_header,
             art_rect,
             chrome_pill,
             dock_rect,
             dock_radius: 18.0,
             vis_rect,
+            title_y,
+            sub_y,
             col_x,
             col_w,
         }
@@ -1448,17 +1553,28 @@ pub fn compute_audio_top_buttons(
     (pl_rect, info_rect, top_right_edge)
 }
 
-/// Computes the in-window OSD toast pill rect in Audio mode, centered near the bottom of the
-/// album artwork so it never overlaps track metadata, top buttons, waveform, or transport dock.
+/// Computes the in-window OSD toast pill rect in Audio mode so it NEVER overlaps
+/// the transport dock (`00:00` time readout), top buttons, or overflows window bounds.
+/// - Short toasts fit cleanly near the bottom of album art.
+/// - Long toasts in compact mode sit centered over the right column directly above the dock.
 pub fn compute_audio_toast_rect(lw: f32, lh: f32, tw_dip: f32, ta_toast: f32) -> RectF {
     let lay = compute_audio_layout(lw, lh);
-    let th_dip = 30.0_f32;
+    let th_dip = 28.0_f32;
     let margin = 12.0_f32;
-    let tx = (lay.art_rect.x + (lay.art_rect.w - tw_dip) * 0.5)
-        .clamp(margin, (lw - tw_dip - margin).max(margin));
+    let slide_y = (1.0 - ta_toast.clamp(0.0, 1.0)) * 4.0;
+    if !lay.expanded && tw_dip > lay.art_rect.w - 4.0 {
+        let clamped_w = tw_dip.min((lay.col_w - 4.0).max(120.0));
+        let tx = (lay.col_x + (lay.col_w - clamped_w) * 0.5)
+            .clamp(margin, (lw - clamped_w - margin).max(margin));
+        let base_y = (lay.dock_rect.y - th_dip - 6.0)
+            .max(lay.chrome_pill.bottom() + 4.0);
+        return RectF::new(tx, base_y + slide_y, clamped_w, th_dip);
+    }
+    let clamped_w = tw_dip.min((lw - margin * 2.0).max(88.0));
+    let tx = (lay.art_rect.x + (lay.art_rect.w - clamped_w) * 0.5)
+        .clamp(margin, (lw - clamped_w - margin).max(margin));
     let base_y = (lay.art_rect.bottom() - th_dip - 10.0).max(lay.art_rect.y + 8.0);
-    let ty = base_y + (1.0 - ta_toast.clamp(0.0, 1.0)) * 4.0;
-    RectF::new(tx, ty, tw_dip, th_dip)
+    RectF::new(tx, base_y + slide_y, clamped_w, th_dip)
 }
 
 /// Generates an opaque (`alpha = 255`) Apple Pro Studio ambient Layer 0 BGRA canvas for Empty mode.
@@ -3937,8 +4053,15 @@ impl<'a> DrawCtx<'a> {
             }
         }
 
-        let (btn_w, gap) = if lay.expanded { (32.0, 4.0) } else { (26.0, 3.0) };
-        let btn_h = lay.chrome_pill.h - 8.0;
+        let (btn_w, gap) = if lay.chrome_pill.h >= 34.0 {
+            (32.0, 4.0)
+        } else if lay.chrome_pill.h <= 27.0 {
+            (25.0, 3.0)
+        } else {
+            (26.0, 3.0)
+        };
+        let pad_v = if lay.chrome_pill.h <= 27.0 { 3.0 } else { 4.0 };
+        let btn_h = lay.chrome_pill.h - pad_v * 2.0;
         let btn_rad = btn_h * 0.5;
         let cbtns = [
             (HitId::BtnPin, cfg.always_on_top, false),
@@ -3949,7 +4072,7 @@ impl<'a> DrawCtx<'a> {
         ];
         let chrome_total = cbtns.len() as f32 * (btn_w + gap) - gap;
         let chrome_x0 = lay.chrome_pill.x + (lay.chrome_pill.w - chrome_total) * 0.5;
-        let chrome_y = lay.chrome_pill.y + 4.0;
+        let chrome_y = lay.chrome_pill.y + pad_v;
         for (i, (id, active, danger)) in cbtns.into_iter().enumerate() {
             let r = RectF::new(chrome_x0 + i as f32 * (btn_w + gap), chrome_y, btn_w, btn_h);
             let is_hov = ui.hovered_main.as_ref() == Some(&id);
@@ -4012,31 +4135,35 @@ impl<'a> DrawCtx<'a> {
             self.draw_text(
                 title,
                 &self.res.fmt_title_center,
-                RectF::new(32.0, art_rect.bottom() + 14.0, w - 64.0, 26.0),
+                RectF::new(32.0, lay.title_y, w - 64.0, 26.0),
                 rgba(0.98, 0.99, 1.0, 0.97),
             );
             if !sub.is_empty() {
                 self.draw_text(
                     &sub,
                     &self.res.fmt_small_center,
-                    RectF::new(32.0, art_rect.bottom() + 40.0, w - 64.0, 22.0),
+                    RectF::new(32.0, lay.sub_y, w - 64.0, 22.0),
                     rgba(0.86, 0.90, 0.96, 0.84),
                 );
             }
         } else {
             let col_x = lay.col_x;
-            let title_w = (top_right_edge - col_x).max(64.0);
+            let title_w = if lay.stacked_header {
+                lay.col_w
+            } else {
+                (top_right_edge - col_x).max(160.0).min(lay.col_w)
+            };
             self.draw_text(
                 title,
                 &self.res.fmt_title,
-                RectF::new(col_x, 15.0, title_w, 22.0),
+                RectF::new(col_x, lay.title_y, title_w, 21.0),
                 rgba(0.98, 0.99, 1.0, 0.96),
             );
             if !sub.is_empty() {
                 self.draw_text(
                     &sub,
                     &self.res.fmt_small,
-                    RectF::new(col_x, 42.0, lay.col_w, 20.0),
+                    RectF::new(col_x, lay.sub_y, lay.col_w, 18.0),
                     rgba(0.86, 0.90, 0.96, 0.84),
                 );
             }
@@ -4050,7 +4177,8 @@ impl<'a> DrawCtx<'a> {
         let dock = lay.dock_rect;
         let seek_x = dock.x + 12.0;
         let seek_w = (dock.w - 24.0).max(80.0);
-        let seek_hit = RectF::new(seek_x, dock.y + 8.0, seek_w, 16.0);
+        let seek_top = if dock.h <= 65.0 { 6.0 } else { 8.0 };
+        let seek_hit = RectF::new(seek_x, dock.y + seek_top, seek_w, 16.0);
         ui.seek_bar_rect = seek_hit;
         ui.hits_main.push(HitBox { id: HitId::SeekBar, rect: seek_hit });
         let seek_hov = ui.hovered_main == Some(HitId::SeekBar) || ui.dragging_seek;
@@ -4304,7 +4432,9 @@ impl<'a> DrawCtx<'a> {
             self.rt.FillRoundedRectangle(&rr(r, h * 0.5), self.solid(rgba(0.06, 0.08, 0.13, 0.90)));
         }
         self.draw_liquid_glass_chrome(r, h * 0.5, style);
-        self.draw_text(text, &self.res.fmt_small_center, RectF::new(12.0, 0.0, (w - 24.0).max(20.0), h), rgba(1.0, 1.0, 1.0, 0.99));
+        let text_w = (w - 24.0).max(20.0);
+        let disp = self.res.middle_ellipsis(text, text_w, &self.res.fmt_small);
+        self.draw_text(&disp, &self.res.fmt_small_center, RectF::new(12.0, 0.0, text_w, h), rgba(1.0, 1.0, 1.0, 0.99));
     }
 
     /// Computes a subtle, unobtrusive placement for the floating update notification capsule
@@ -4935,6 +5065,7 @@ impl<'a> DrawCtx<'a> {
         st.hits.clear();
         st.seg_tracks.clear();
         st.toggle_tracks.clear();
+        st.color_tracks.clear();
         st.cbar_preview_items.clear();
         st.cbar_tray_items.clear();
         st.scroll_track = RectF::default();
@@ -4954,12 +5085,13 @@ impl<'a> DrawCtx<'a> {
         self.draw_icon_close(r_close.x + 14.0, r_close.y + 14.0, rgba(0.96, 0.98, 1.0, 0.94));
         st.hits.push(HitBox { id: HitId::SettingsClose, rect: r_close });
 
-        // Clean symmetrical 4-tab pill bar with draggable, velocity-stretched Liquid Glass lens pill
+        // Clean symmetrical 5-tab pill bar with draggable, velocity-stretched Liquid Glass lens pill
         let tab_bar = RectF::new(20.0, 52.0, w - 40.0, 34.0);
         st.tab_bar_rect = tab_bar;
         self.draw_recessed_well(tab_bar, 17.0);
         let tabs = [
             (SettingsTab::Playback, tr(lang, "再生", "Playback")),
+            (SettingsTab::Audio, tr(lang, "音声", "Audio")),
             (SettingsTab::Appearance, tr(lang, "外観", "Appearance")),
             (SettingsTab::Keybinds, tr(lang, "操作", "Controls")),
             (SettingsTab::AppsAndFiles, tr(lang, "一般", "General")),
@@ -4968,9 +5100,10 @@ impl<'a> DrawCtx<'a> {
         let seg_w = (tab_bar.w - seg_pad * 2.0) / tabs.len() as f32;
         let target_idx = match st.tab {
             SettingsTab::Playback => 0.0,
-            SettingsTab::Appearance => 1.0,
-            SettingsTab::Keybinds => 2.0,
-            SettingsTab::AppsAndFiles => 3.0,
+            SettingsTab::Audio => 1.0,
+            SettingsTab::Appearance => 2.0,
+            SettingsTab::Keybinds => 3.0,
+            SettingsTab::AppsAndFiles => 4.0,
         };
         let active_tab_drag = st.dragging_tab && (st.tab_drag_on_active || st.tab_drag_moved);
         let slide_pos = if active_tab_drag {
@@ -4978,7 +5111,7 @@ impl<'a> DrawCtx<'a> {
         } else {
             self.anim.map(|a| a.settings_tab_pos.value).unwrap_or(target_idx)
         }
-        .clamp(-0.18, 3.18);
+        .clamp(-0.18, (tabs.len() as f32 - 1.0) + 0.18);
         let press_t = self
             .anim
             .map(|a| a.settings_tab_press.value)
@@ -5079,6 +5212,7 @@ impl<'a> DrawCtx<'a> {
         }
         match st.tab {
             SettingsTab::Playback => self.draw_tab_playback(body, cfg, st),
+            SettingsTab::Audio => self.draw_tab_audio(body, cfg, st),
             SettingsTab::Appearance => self.draw_tab_appearance(body, cfg, st),
             SettingsTab::Keybinds => self.draw_tab_keybinds(body, cfg, st),
             SettingsTab::AppsAndFiles => self.draw_tab_apps_and_files(body, cfg, cfg_path_str, st),
@@ -5261,7 +5395,9 @@ impl<'a> DrawCtx<'a> {
             HitId::ToggleSmtc => 16,
             HitId::ToggleSingleInstance => 17,
             HitId::ToggleAutoCheckUpdates => 18,
-            _ => 23,
+            HitId::ToggleGaplessAudio => 19,
+            HitId::ToggleAudioExclusive => 20,
+            _ => 31,
         }
     }
 
@@ -5357,9 +5493,113 @@ impl<'a> DrawCtx<'a> {
         y + row_h + 6.0
     }
 
+    fn draw_color_slider_row(
+        &self,
+        x: f32,
+        w: f32,
+        y: f32,
+        label: &str,
+        val: i32,
+        param: VideoColorParam,
+        clip: RectF,
+        st: &mut SettingsState,
+    ) -> f32 {
+        let row_h = 34.0;
+        let row = RectF::new(x, y, w, row_h);
+        if row.intersect(clip).is_none() {
+            return y + row_h + 6.0;
+        }
+        let ctrl_w = (w * 0.55).clamp(210.0, 326.0);
+        self.draw_text(
+            label,
+            &self.res.fmt_body_med,
+            RectF::new(x, y, w - ctrl_w - 12.0, row_h),
+            rgba(0.96, 0.98, 1.0, 0.95),
+        );
+
+        let rx = x + w - ctrl_w;
+        let btn_s = 24.0;
+        let val_w = 40.0;
+        let cy = y + row_h * 0.5;
+        let r_minus = RectF::new(rx, cy - btn_s * 0.5, btn_s, btn_s);
+        let r_plus = RectF::new(rx + ctrl_w - val_w - btn_s - 4.0, cy - btn_s * 0.5, btn_s, btn_s);
+        let slider_x = r_minus.right() + 8.0;
+        let slider_w = (r_plus.x - slider_x - 8.0).max(60.0);
+        let slider_hit = RectF::new(slider_x, y + 4.0, slider_w, row_h - 8.0);
+        let track = RectF::new(slider_x, cy - 2.5, slider_w, 5.0);
+
+        let minus_id = HitId::VideoColorStep(param, -5);
+        let plus_id = HitId::VideoColorStep(param, 5);
+        let slide_id = HitId::VideoColorSlider(param);
+
+        self.draw_button_bg(r_minus, 12.0, st.hovered.as_ref() == Some(&minus_id), false, false, false, true);
+        self.draw_text("−", &self.res.fmt_small_center, r_minus, rgba(0.96, 0.98, 1.0, 0.94));
+        if let Some(iv) = r_minus.intersect(clip) {
+            st.hits.push(HitBox { id: minus_id, rect: iv });
+        }
+
+        self.draw_button_bg(r_plus, 12.0, st.hovered.as_ref() == Some(&plus_id), false, false, false, true);
+        self.draw_text("+", &self.res.fmt_small_center, r_plus, rgba(0.96, 0.98, 1.0, 0.94));
+        if let Some(iv) = r_plus.intersect(clip) {
+            st.hits.push(HitBox { id: plus_id, rect: iv });
+        }
+
+        let frac = ((val.clamp(-100, 100) + 100) as f32 / 200.0).clamp(0.0, 1.0);
+        let mid_x = track.x + track.w * 0.5;
+        let kx = track.x + track.w * frac;
+        let active_drag = st.dragging_color.map(|(p, _)| p) == Some(param);
+        let hov_s = active_drag || st.hovered.as_ref() == Some(&slide_id);
+
+        unsafe {
+            self.rt.FillRoundedRectangle(&rr(track, 2.5), self.solid(rgba(1.0, 1.0, 1.0, 0.18)));
+            // Center 0 tick
+            self.rt.DrawLine(
+                pt(mid_x, cy - 5.5),
+                pt(mid_x, cy + 5.5),
+                self.solid(rgba(1.0, 1.0, 1.0, 0.34)),
+                1.0,
+                None,
+            );
+            if val != 0 {
+                let fx0 = mid_x.min(kx);
+                let fw = (kx - mid_x).abs().max(2.0);
+                self.rt.FillRoundedRectangle(
+                    &rr(RectF::new(fx0, track.y, fw, track.h), 2.5),
+                    self.solid(self.accent_hi(0.94)),
+                );
+            }
+            let kr = if hov_s { 6.2 } else { 5.0 };
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(kx, cy + 0.8), radiusX: kr + 0.4, radiusY: kr + 0.4 },
+                self.solid(rgba(0.0, 0.0, 0.0, 0.28)),
+            );
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(kx, cy), radiusX: kr, radiusY: kr },
+                self.solid(rgba(1.0, 1.0, 1.0, 0.98)),
+            );
+        }
+        if slider_hit.y >= clip.y - 2.0 && slider_hit.bottom() <= clip.bottom() + 2.0 {
+            st.color_tracks.push((param, slider_hit));
+        }
+        if let Some(iv) = slider_hit.intersect(clip) {
+            st.hits.push(HitBox { id: slide_id, rect: iv });
+        }
+
+        let val_txt = if val > 0 { format!("+{}", val) } else { format!("{}", val) };
+        let val_col = if val != 0 { self.active_tint_color() } else { rgba(0.84, 0.88, 0.95, 0.78) };
+        self.draw_text_tabular(
+            &val_txt,
+            &self.res.fmt_small_center,
+            RectF::new(rx + ctrl_w - val_w, y, val_w, row_h),
+            val_col,
+        );
+        y + row_h + 6.0
+    }
+
     fn draw_tab_playback(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
         let lang = cfg.ui_language;
-        let content_h = 90.0 + 11.0 * 42.0 + 6.0 * 50.0 + 16.0;
+        // Sections: 4 headers (26+32+32+32=122) + 9 seg rows (9*42=378) + 4 toggles (4*50=200) + 4 color sliders (4*40=160) + pad
+        let content_h = 126.0 + 9.0 * 42.0 + 4.0 * 50.0 + 4.0 * 40.0 + 18.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5368,7 +5608,7 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シーク・音量・速度", "Seek, Volume & Speed"), false, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シーク・再生速度", "Seek & Speed"), false, body);
         y = self.draw_segmented_row(
             0, x, row_w, y, tr(lang, "早送り・巻き戻し", "Seek Step"), cfg.seek_step_sec.round() as u32,
             &[
@@ -5400,22 +5640,34 @@ impl<'a> DrawCtx<'a> {
             body, st,
         );
         y = self.draw_segmented_row(
-            2, x, row_w, y, tr(lang, "音量の刻み幅", "Volume Step"), cfg.volume_step.round() as u32,
-            &[(2, "2%", HitId::SetVolumeStep(2)), (5, "5%", HitId::SetVolumeStep(5)), (10, "10%", HitId::SetVolumeStep(10))],
-            body, st,
-        );
-        y = self.draw_segmented_row(
-            3, x, row_w, y, tr(lang, "最大音量", "Max Volume"), cfg.volume_max.round() as u32,
-            &[(100, "100%", HitId::SetVolMax(100)), (150, "150%", HitId::SetVolMax(150)), (200, "200%", HitId::SetVolMax(200))],
-            body, st,
-        );
-        y = self.draw_segmented_row(
             12, x, row_w, y, tr(lang, "再生速度の刻み幅", "Speed Step"), (cfg.speed_step * 100.0).round() as u32,
             &[(5, "0.05x", HitId::SetSpeedStep(5)), (10, "0.10x", HitId::SetSpeedStep(10)), (25, "0.25x", HitId::SetSpeedStep(25))],
             body, st,
         );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "精密シーク", "Exact Seeking"),
+            tr(lang, "シーク時に正確なフレーム位置へ移動（オフでキーフレーム優先）", "Seek to exact frame position (off prefers faster keyframes)"),
+            cfg.hr_seek, HitId::ToggleHrSeek, body, st,
+        );
+        let edge_s = cfg.edge_seek_sec.round() as i32;
+        let edge_lbl = if is_en(lang) {
+            format!("Edge double-click seeks {}s", edge_s)
+        } else {
+            format!("画面端ダブルクリックで{}秒シーク", edge_s)
+        };
+        let edge_desc = if is_en(lang) {
+            format!("Double-click left or right 25% of player to jump ±{}s", edge_s)
+        } else {
+            format!("動画・音声の左端・右端25%のダブルクリックで{}秒戻る・進む", edge_s)
+        };
+        y = self.draw_toggle_row(
+            x, row_w, y, &edge_lbl,
+            &edge_desc,
+            cfg.edge_dblclick_seek, HitId::ToggleEdgeDblClickSeek, body, st,
+        );
 
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・デコード", "Playback & Decode"), true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・デコード", "Playback & Video"), true, body);
         y = self.draw_segmented_row(
             4, x, row_w, y, tr(lang, "再生終了時", "On Track End"), cfg.end_action,
             &[
@@ -5460,40 +5712,20 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "GPU を使用して軽量・省電力に動画をデコード", "Use GPU D3D11VA decoding for low CPU and power usage"),
             cfg.hwdec_enabled, HitId::ToggleHwdec, body, st,
         );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "音量正規化（ラウドネス均一化）", "Loudness Normalization"),
-            tr(lang, "動画や曲ごとの音量差をリアルタイムに均一化 (dynaudnorm)", "Normalize volume differences across files in real time (dynaudnorm)"),
-            cfg.loudness_norm, HitId::ToggleLoudnessNorm, body, st,
-        );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "倍速時の音程補正", "Audio Pitch Correction"),
-            tr(lang, "再生速度を変えても声の高さが不自然にならないよう維持", "Preserve natural vocal pitch when changing playback speed"),
-            cfg.audio_pitch_correction, HitId::TogglePitchCorrection, body, st,
-        );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "精密シーク", "Exact Seeking"),
-            tr(lang, "シーク時に正確なフレーム位置へ移動（オフでキーフレーム優先）", "Seek to exact frame position (off prefers faster keyframes)"),
-            cfg.hr_seek, HitId::ToggleHrSeek, body, st,
-        );
-        let edge_s = cfg.edge_seek_sec.round() as i32;
-        let edge_lbl = if is_en(lang) {
-            format!("Edge double-click seeks {}s", edge_s)
-        } else {
-            format!("画面端ダブルクリックで{}秒シーク", edge_s)
-        };
-        let edge_desc = if is_en(lang) {
-            format!("Double-click left or right 25% of player to jump ±{}s", edge_s)
-        } else {
-            format!("動画・音声の左端・右端25%のダブルクリックで{}秒戻る・進む", edge_s)
-        };
-        y = self.draw_toggle_row(
-            x, row_w, y, &edge_lbl,
-            &edge_desc,
-            cfg.edge_dblclick_seek, HitId::ToggleEdgeDblClickSeek, body, st,
-        );
+
+        let color_hdr_y = y;
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "映像カラー調整", "Video Color Adjustments"), true, body);
+        if cfg.has_custom_video_color() {
+            let r_clr_reset = RectF::new(x + row_w - 86.0, color_hdr_y + 8.0, 86.0, 22.0);
+            if let Some(iv) = r_clr_reset.intersect(body) {
+                self.draw_button_bg(r_clr_reset, 11.0, st.hovered == Some(HitId::VideoColorReset), false, false, false, true);
+                self.draw_text(tr(lang, "リセット", "Reset"), &self.res.fmt_small_center, r_clr_reset, rgba(0.95, 0.98, 1.0, 0.92));
+                st.hits.push(HitBox { id: HitId::VideoColorReset, rect: iv });
+            }
+        }
+        for &param in VideoColorParam::ALL {
+            y = self.draw_color_slider_row(x, row_w, y, param.label(lang), cfg.video_color_value(param), param, body, st);
+        }
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "字幕", "Subtitles"), true, body);
         let sub_pct = (cfg.sub_scale * 100.0).round() as u32;
@@ -5513,6 +5745,212 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "動画と同じフォルダの同名 SRT / ASS 字幕を自動で読み込み", "Automatically load matching SRT / ASS files in the same folder"),
             cfg.sub_auto_load, HitId::ToggleSubAutoLoad, body, st,
         );
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+        self.draw_settings_scrollbar(body, content_h, st);
+    }
+
+    fn draw_tab_audio(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
+        let lang = cfg.ui_language;
+        // 3 section headers (26+32+32=90) + device row (44) + 5 seg rows (210) + EQ block (82) + 7 toggles (350) + pad
+        let content_h = 92.0 + 44.0 + 5.0 * 42.0 + 84.0 + 7.0 * 50.0 + 18.0;
+        self.prepare_settings_scroll(body, content_h, st);
+        let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
+        let x = body.x;
+
+        unsafe {
+            self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let mut y = body.y + 2.0 - st.scroll_y;
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "出力・音質", "Output & Audio Quality"), false, body);
+
+        // Output device selector row
+        {
+            let row_h = 36.0;
+            let row = RectF::new(x, y, row_w, row_h);
+            if row.intersect(body).is_some() {
+                let ctrl_w = (row_w * 0.55).clamp(210.0, 326.0);
+                self.draw_text(
+                    tr(lang, "出力デバイス", "Output Device"),
+                    &self.res.fmt_body_med,
+                    RectF::new(x, y, row_w - ctrl_w - 12.0, row_h),
+                    rgba(0.96, 0.98, 1.0, 0.95),
+                );
+                let rx = x + row_w - ctrl_w;
+                let cy = y + row_h * 0.5;
+                let btn_s = 26.0;
+                let r_prev = RectF::new(rx, cy - btn_s * 0.5, btn_s, btn_s);
+                let r_ref = RectF::new(rx + ctrl_w - btn_s, cy - btn_s * 0.5, btn_s, btn_s);
+                let r_next = RectF::new(r_ref.x - btn_s - 4.0, cy - btn_s * 0.5, btn_s, btn_s);
+                let dev_box = RectF::new(r_prev.right() + 4.0, cy - 14.0, (r_next.x - r_prev.right() - 8.0).max(80.0), 28.0);
+
+                self.draw_button_bg(r_prev, 13.0, st.hovered == Some(HitId::AudioDevicePrev), false, false, false, true);
+                self.draw_text("‹", &self.res.fmt_body_med, RectF::new(r_prev.x + 9.0, r_prev.y - 1.0, 12.0, r_prev.h), rgba(0.96, 0.98, 1.0, 0.94));
+                if let Some(iv) = r_prev.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::AudioDevicePrev, rect: iv });
+                }
+
+                self.draw_recessed_well(dev_box, 14.0);
+                let active_label = if cfg.audio_device.is_empty() || cfg.audio_device == "auto" {
+                    tr(lang, "システム既定 (自動)", "System Default (Auto)").to_string()
+                } else {
+                    st.audio_devices
+                        .iter()
+                        .find(|d| d.name == cfg.audio_device)
+                        .map(|d| d.description.clone())
+                        .unwrap_or_else(|| cfg.audio_device.clone())
+                };
+                let disp = self.res.middle_ellipsis(&active_label, dev_box.w - 16.0, &self.res.fmt_small);
+                self.draw_text(
+                    &disp,
+                    &self.res.fmt_small_center,
+                    RectF::new(dev_box.x + 6.0, dev_box.y, dev_box.w - 12.0, dev_box.h),
+                    rgba(0.96, 0.98, 1.0, 0.96),
+                );
+
+                self.draw_button_bg(r_next, 13.0, st.hovered == Some(HitId::AudioDeviceNext), false, false, false, true);
+                self.draw_text("›", &self.res.fmt_body_med, RectF::new(r_next.x + 10.0, r_next.y - 1.0, 12.0, r_next.h), rgba(0.96, 0.98, 1.0, 0.94));
+                if let Some(iv) = r_next.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::AudioDeviceNext, rect: iv });
+                }
+
+                self.draw_button_bg(r_ref, 13.0, st.hovered == Some(HitId::AudioDeviceRefresh), false, false, false, true);
+                self.draw_icon_reset(r_ref.x + btn_s * 0.5, r_ref.y + btn_s * 0.5, rgba(0.94, 0.97, 1.0, 0.90));
+                if let Some(iv) = r_ref.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::AudioDeviceRefresh, rect: iv });
+                }
+            }
+            y += row_h + 8.0;
+        }
+
+        y = self.draw_segmented_row(
+            19, x, row_w, y, tr(lang, "リサンプリング音質", "Audio Resampling"), cfg.audio_quality,
+            &[
+                (AudioQualityProfile::Standard, AudioQualityProfile::Standard.label(lang), HitId::SetAudioQuality(AudioQualityProfile::Standard)),
+                (AudioQualityProfile::HighPrecision, AudioQualityProfile::HighPrecision.label(lang), HitId::SetAudioQuality(AudioQualityProfile::HighPrecision)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            20, x, row_w, y, tr(lang, "ReplayGain (音量タグ)", "ReplayGain"), cfg.replaygain,
+            &[
+                (ReplayGainMode::Off, ReplayGainMode::Off.label(lang), HitId::SetReplayGain(ReplayGainMode::Off)),
+                (ReplayGainMode::Track, ReplayGainMode::Track.label(lang), HitId::SetReplayGain(ReplayGainMode::Track)),
+                (ReplayGainMode::Album, ReplayGainMode::Album.label(lang), HitId::SetReplayGain(ReplayGainMode::Album)),
+            ],
+            body, st,
+        );
+
+        // Equalizer preset grid (7 presets in 2 clean rows)
+        {
+            let lbl_r = RectF::new(x, y, row_w, 20.0);
+            if lbl_r.intersect(body).is_some() {
+                self.draw_text(tr(lang, "イコライザ", "Equalizer"), &self.res.fmt_body_med, lbl_r, rgba(0.96, 0.98, 1.0, 0.95));
+            }
+            y += 22.0;
+            let eq_well = RectF::new(x, y, row_w, 56.0);
+            if eq_well.intersect(body).is_some() {
+                self.draw_recessed_well(eq_well, 12.0);
+                let pad = 6.0;
+                let gap = 6.0;
+                let row1 = &EqPreset::ALL[..4];
+                let row2 = &EqPreset::ALL[4..];
+                for (r_idx, slice) in [row1, row2].into_iter().enumerate() {
+                    let count = slice.len() as f32;
+                    let bw = (eq_well.w - pad * 2.0 - gap * (count - 1.0)) / count;
+                    let by = eq_well.y + 4.0 + r_idx as f32 * 26.0;
+                    for (i, &preset) in slice.iter().enumerate() {
+                        let br = RectF::new(eq_well.x + pad + i as f32 * (bw + gap), by, bw, 22.0);
+                        let id = HitId::SetEqPreset(preset);
+                        let active = cfg.eq_preset == preset;
+                        let hov = st.hovered.as_ref() == Some(&id);
+                        if active || hov {
+                            self.draw_button_bg(br, 11.0, hov, active, false, false, false);
+                        }
+                        let tc = if active {
+                            rgba(1.0, 1.0, 1.0, 0.99)
+                        } else {
+                            rgba(0.84, 0.88, 0.95, 0.78)
+                        };
+                        self.draw_text(preset.label(lang), &self.res.fmt_small_center, br, tc);
+                        if let Some(iv) = br.intersect(body) {
+                            st.hits.push(HitBox { id, rect: iv });
+                        }
+                    }
+                }
+            }
+            y += 62.0;
+        }
+
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "ギャップレス再生", "Gapless Audio Playback"),
+            tr(lang, "アルバムの連続トラック間で途切れやノイズを抑制", "Eliminate brief gaps and clicks between consecutive tracks"),
+            cfg.gapless_audio, HitId::ToggleGaplessAudio, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "音量正規化（ラウドネス均一化）", "Loudness Normalization"),
+            tr(lang, "動画や曲ごとの音量差をリアルタイムに均一化 (dynaudnorm)", "Normalize volume differences across files in real time (dynaudnorm)"),
+            cfg.loudness_norm, HitId::ToggleLoudnessNorm, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "倍速時の音程補正", "Audio Pitch Correction"),
+            tr(lang, "再生速度を変えても声の高さが不自然にならないよう維持", "Preserve natural vocal pitch when changing playback speed"),
+            cfg.audio_pitch_correction, HitId::TogglePitchCorrection, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "WASAPI 排他モード（ビットパーフェクト）", "WASAPI Exclusive Mode (Bit-Perfect)"),
+            tr(lang, "Windowsミキサーを回避してDACへ直接出力（有効時は波形解析制限）", "Bypass Windows audio mixer for direct DAC output (limits loopback visualizer)"),
+            cfg.audio_exclusive, HitId::ToggleAudioExclusive, body, st,
+        );
+
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "音量", "Volume"), true, body);
+        y = self.draw_segmented_row(
+            2, x, row_w, y, tr(lang, "音量の刻み幅", "Volume Step"), cfg.volume_step.round() as u32,
+            &[(2, "2%", HitId::SetVolumeStep(2)), (5, "5%", HitId::SetVolumeStep(5)), (10, "10%", HitId::SetVolumeStep(10))],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            3, x, row_w, y, tr(lang, "最大音量", "Max Volume"), cfg.volume_max.round() as u32,
+            &[(100, "100%", HitId::SetVolMax(100)), (150, "150%", HitId::SetVolMax(150)), (200, "200%", HitId::SetVolMax(200))],
+            body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "前回の音量を記憶", "Remember Volume"),
+            tr(lang, "終了時の音量・ミュート状態を次回起動時に復元", "Restore last volume and mute state on startup"),
+            cfg.remember_volume, HitId::ToggleRememberVolume, body, st,
+        );
+
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "波形ビジュアライザ", "Audio Visualizer"), true, body);
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "波形ビジュアライザ", "Audio Visualizer"),
+            tr(lang, "音声再生時にスペクトル／波形を表示（クリックで種類切替）", "Show real-time spectrum/waveform in audio mode (click to cycle)"),
+            cfg.audio_visualizer, HitId::ToggleAudioVis, body, st,
+        );
+        y = self.draw_segmented_row(
+            16, x, row_w, y, tr(lang, "波形スタイル", "Visualizer Style"), cfg.audio_vis_style,
+            &[
+                (AudioVisStyle::Bars, AudioVisStyle::Bars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Bars)),
+                (AudioVisStyle::Spectrum, AudioVisStyle::Spectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Spectrum)),
+                (AudioVisStyle::Waveform, AudioVisStyle::Waveform.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Waveform)),
+                (AudioVisStyle::MirrorBars, AudioVisStyle::MirrorBars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorBars)),
+                (AudioVisStyle::MirrorSpectrum, AudioVisStyle::MirrorSpectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorSpectrum)),
+            ],
+            body, st,
+        );
+        let _ = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "アプリ音声のみ解析（プロセス単位ループバック）", "App-Only Audio Capture (Process Loopback)"),
+            tr(lang, "他アプリや通知音を除外し SimplePlayer の音声のみ波形で表示", "Capture only SimplePlayer audio so notifications/other apps are ignored"),
+            cfg.process_loopback, HitId::ToggleProcessLoopback, body, st,
+        );
+
         unsafe {
             self.rt.PopAxisAlignedClip();
         }
@@ -5560,7 +5998,8 @@ impl<'a> DrawCtx<'a> {
             tray_pad_y * 2.0 + tray_rows as f32 * chip_h + (tray_rows - 1) as f32 * chip_gap_y
         };
         let editor_h = 178.0 + tray_h;
-        let content_h = 92.0 + 8.0 * 42.0 + 8.0 * 50.0 + editor_h + 16.0;
+        // 3 headers (26+32+32=90) + 8 rows (7 seg + accent = 336) + 6 toggles (300) + editor + pad
+        let content_h = 92.0 + 8.0 * 42.0 + 6.0 * 50.0 + editor_h + 16.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5569,7 +6008,7 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "テーマ・背景", "Theme & Background"), false, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "テーマ・ウィンドウ", "Theme & Window"), false, body);
         y = self.draw_segmented_row(
             17, x, row_w, y, tr(lang, "表示言語 / Language", "Language"), cfg.ui_language,
             &[
@@ -5594,6 +6033,15 @@ impl<'a> DrawCtx<'a> {
                 (GlassStyle::Clear, GlassStyle::Clear.label(lang), HitId::SetGlassStyle(GlassStyle::Clear)),
                 (GlassStyle::Standard, GlassStyle::Standard.label(lang), HitId::SetGlassStyle(GlassStyle::Standard)),
                 (GlassStyle::Subtle, GlassStyle::Subtle.label(lang), HitId::SetGlassStyle(GlassStyle::Subtle)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row(
+            21, x, row_w, y, tr(lang, "ウィンドウの角丸", "Window Corners"), cfg.window_corner_style,
+            &[
+                (WindowCornerStyle::Standard, WindowCornerStyle::Standard.label(lang), HitId::SetWindowCornerStyle(WindowCornerStyle::Standard)),
+                (WindowCornerStyle::MatchUi, WindowCornerStyle::MatchUi.label(lang), HitId::SetWindowCornerStyle(WindowCornerStyle::MatchUi)),
+                (WindowCornerStyle::Square, WindowCornerStyle::Square.label(lang), HitId::SetWindowCornerStyle(WindowCornerStyle::Square)),
             ],
             body, st,
         );
@@ -5678,17 +6126,6 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            16, x, row_w, y, tr(lang, "波形スタイル", "Visualizer Style"), cfg.audio_vis_style,
-            &[
-                (AudioVisStyle::Bars, AudioVisStyle::Bars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Bars)),
-                (AudioVisStyle::Spectrum, AudioVisStyle::Spectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Spectrum)),
-                (AudioVisStyle::Waveform, AudioVisStyle::Waveform.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Waveform)),
-                (AudioVisStyle::MirrorBars, AudioVisStyle::MirrorBars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorBars)),
-                (AudioVisStyle::MirrorSpectrum, AudioVisStyle::MirrorSpectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::MirrorSpectrum)),
-            ],
-            body, st,
-        );
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "表示・最適化オプション", "Display & Optimization"), true, body);
         y = self.draw_toggle_row(
@@ -5708,18 +6145,6 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "サムネイルプレビュー", "Seek Thumbnail Preview"),
             tr(lang, "シークバー上のカーソル位置をプレビュー", "Preview video frame when hovering over the seekbar"),
             cfg.thumbnail_preview, HitId::ToggleThumbPreview, body, st,
-        );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "波形ビジュアライザ", "Audio Visualizer"),
-            tr(lang, "音声再生時にスペクトル／波形を表示（クリックで種類切替）", "Show real-time spectrum/waveform in audio mode (click to cycle)"),
-            cfg.audio_visualizer, HitId::ToggleAudioVis, body, st,
-        );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "アプリ音声のみ解析（プロセス単位ループバック）", "App-Only Audio Capture (Process Loopback)"),
-            tr(lang, "他アプリや通知音を除外し SimplePlayer の音声のみ波形で表示", "Capture only SimplePlayer audio so notifications/other apps are ignored"),
-            cfg.process_loopback, HitId::ToggleProcessLoopback, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
@@ -6173,7 +6598,7 @@ impl<'a> DrawCtx<'a> {
         let lang = cfg.ui_language;
         let total_ext = VIDEO_EXTENSIONS.len() + AUDIO_EXTENSIONS.len() + IMAGE_EXTENSIONS.len();
         let status_extra = if st.status_msg.is_empty() { 0.0 } else { 14.0 };
-        let content_h = 842.0 + status_extra;
+        let content_h = 792.0 + status_extra;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -6330,12 +6755,6 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "単一ウィンドウで開く", "Single Instance Mode"),
             tr(lang, "別ファイルを開いた時に既存ウィンドウで切り替える", "Reuse the existing window when opening files from Explorer"),
             cfg.single_instance, HitId::ToggleSingleInstance, body, st,
-        );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "前回の音量を記憶", "Remember Volume"),
-            tr(lang, "終了時の音量・ミュート状態を次回起動時に復元", "Restore last volume and mute state on startup"),
-            cfg.remember_volume, HitId::ToggleRememberVolume, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
@@ -8065,9 +8484,10 @@ mod ui_snapshot_tests {
             c.save(&out_dir.join("07_context_menu.png"));
         }
 
-        // 8-11. Independent Liquid Glass Settings Window (all 4 tabs, 640x560)
+        // 8-11b. Independent Liquid Glass Settings Window (all 5 tabs, 640x560)
         for (tab, fname) in [
             (SettingsTab::Playback, "08_settings_playback.png"),
+            (SettingsTab::Audio, "08b_settings_audio.png"),
             (SettingsTab::Appearance, "09_settings_appearance.png"),
             (SettingsTab::Keybinds, "10_settings_keybinds.png"),
             (SettingsTab::AppsAndFiles, "11_settings_apps_files.png"),
@@ -8079,6 +8499,10 @@ mod ui_snapshot_tests {
             st.tab = tab;
             st.is_registered = true;
             st.portable_mode = true;
+            st.audio_devices = vec![
+                AudioDeviceInfo { name: "auto".into(), description: "Autoselect device".into() },
+                AudioDeviceInfo { name: "wasapi/{1}".into(), description: "Headphones (DAC)".into() },
+            ];
             if tab == SettingsTab::Keybinds {
                 kb_cfg.keys.insert(Action::SeekBack, String::new());
                 kb_cfg.keys.insert(Action::Mute, "Ctrl+M".into());
@@ -8740,7 +9164,157 @@ mod ui_snapshot_tests {
             c.save(&out_dir.join("39_update_banner_subtle.png"));
         }
 
+        // 40. Minimum Audio mode (516x188) with long Japanese title — verifies full-width title below top bar!
+        {
+            let long_meta = AudioMeta {
+                title: "とても長い日本語の楽曲タイトルでもしっかり表示されることを確認するテスト".into(),
+                artist: "アーティスト名".into(),
+                album: "アルバム名".into(),
+                cover: audio_meta.cover.clone(),
+                ..Default::default()
+            };
+            let bgra = generate_audio_canvas_bgra(516, 188, long_meta.cover.as_ref(), cfg.ui_theme);
+            let mut c = OffscreenCanvas::new_opaque_layer0(UiResources::new().unwrap(), 516, 188, 1.0, bgra, cfg.ui_theme, cfg.glass_style);
+            let lay = compute_audio_layout(516.0, 188.0);
+            let (pl_rect, info_rect, _) = compute_audio_top_buttons(&lay, "12 / 99", &c.res);
+            let mut cards = vec![
+                InWindowGlassCard { rect_dip: (lay.chrome_pill.x, lay.chrome_pill.y, lay.chrome_pill.w, lay.chrome_pill.h), params: make_card_gp(lay.chrome_pill.h * 0.5, cfg.ui_theme, cfg.glass_style, None) },
+                InWindowGlassCard { rect_dip: (lay.dock_rect.x, lay.dock_rect.y, lay.dock_rect.w, lay.dock_rect.h), params: make_card_gp(lay.dock_radius, cfg.ui_theme, cfg.glass_style, None) },
+            ];
+            if let Some(r) = pl_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            if let Some(r) = info_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.duration = 240.0;
+            pb.time_pos = 88.0;
+            let mut ui = UiState::default();
+            c.render_opaque_with_cards(&cards, |ctx, w, h, cache| {
+                ctx.draw_audio_mini_player(w, h, "long_track.flac", "12 / 99", true, true, &pb, &long_meta, &vis_live, &vis_live, &[0.0; VIS_WAVE_SAMPLES], &cfg, false, false, &mut ui, cache);
+            });
+            c.save(&out_dir.join("40_audio_min_516x188_long_title.png"));
+        }
+
+        // 41. Medium Audio mode (660x260) — verifies smooth intermediate scaling
+        {
+            let bgra = generate_audio_canvas_bgra(660, 260, audio_meta.cover.as_ref(), cfg.ui_theme);
+            let mut c = OffscreenCanvas::new_opaque_layer0(UiResources::new().unwrap(), 660, 260, 1.0, bgra, cfg.ui_theme, cfg.glass_style);
+            let lay = compute_audio_layout(660.0, 260.0);
+            let (pl_rect, info_rect, _) = compute_audio_top_buttons(&lay, "2 / 10", &c.res);
+            let mut cards = vec![
+                InWindowGlassCard { rect_dip: (lay.chrome_pill.x, lay.chrome_pill.y, lay.chrome_pill.w, lay.chrome_pill.h), params: make_card_gp(lay.chrome_pill.h * 0.5, cfg.ui_theme, cfg.glass_style, None) },
+                InWindowGlassCard { rect_dip: (lay.dock_rect.x, lay.dock_rect.y, lay.dock_rect.w, lay.dock_rect.h), params: make_card_gp(lay.dock_radius, cfg.ui_theme, cfg.glass_style, None) },
+            ];
+            if let Some(r) = pl_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            if let Some(r) = info_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.duration = 218.0;
+            pb.time_pos = 74.0;
+            let mut ui = UiState::default();
+            c.render_opaque_with_cards(&cards, |ctx, w, h, cache| {
+                ctx.draw_audio_mini_player(w, h, "sample_audio.flac", "2 / 10", true, true, &pb, &audio_meta, &vis_live, &vis_live, &[0.0; VIS_WAVE_SAMPLES], &cfg, false, false, &mut ui, cache);
+            });
+            c.save(&out_dir.join("41_audio_medium_660x260.png"));
+        }
+
+        // 42. Settings Audio tab (scrolled to bottom showing Volume + Visualizer)
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut a_cfg = cfg.clone();
+            a_cfg.eq_preset = EqPreset::Vocal;
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::Audio;
+            st.scroll_y = 999.0;
+            st.scroll_target = 999.0;
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &a_cfg, cfg_path, &mut st);
+            });
+            c.save(&out_dir.join("42_settings_audio_scrolled.png"));
+        }
+
+        // 43. English Media Info window
+        {
+            let mut en_cfg = cfg.clone();
+            en_cfg.ui_language = UiLanguage::English;
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 600, 560, 1.0, SceneKind::VideoCity, en_cfg.ui_theme, en_cfg.glass_style);
+            let mut ist = MediaInfoPanelState::default();
+            ist.open = true;
+            ist.snapshot = MediaInfoSnapshot {
+                headline: "lossless_master.flac".into(),
+                subtitle: "FLAC · 96kHz · 24-bit · 2ch".into(),
+                sections: vec![
+                    MediaInfoSection {
+                        title: "File".into(),
+                        rows: vec![
+                            MediaInfoRow { label: "File Name".into(), value: "lossless_master.flac".into() },
+                            MediaInfoRow { label: "Container".into(), value: "FLAC".into() },
+                            MediaInfoRow { label: "Duration".into(), value: "04:12.5".into() },
+                        ],
+                    },
+                    MediaInfoSection {
+                        title: "Audio".into(),
+                        rows: vec![
+                            MediaInfoRow { label: "Audio Codec".into(), value: "FLAC".into() },
+                            MediaInfoRow { label: "Sample Rate".into(), value: "96 kHz (96000 Hz)".into() },
+                            MediaInfoRow { label: "Bit Depth / Format".into(), value: "24-bit (Output: 32-bit Float)".into() },
+                            MediaInfoRow { label: "Channels".into(), value: "2ch (Stereo)".into() },
+                        ],
+                    },
+                ],
+            };
+            c.blit_glass_window_opts(90.0, 40.0, 420.0, 480.0, 16.0, 2, false, None, |ctx, w, h, _| {
+                ctx.draw_info_window(w, h, &en_cfg, &mut ist);
+            });
+            c.save(&out_dir.join("43_media_info_english.png"));
+        }
+
         unsafe { CoUninitialize(); }
+    }
+
+    #[test]
+    fn audio_responsive_layout_preserves_wide_title_and_zero_overlap() {
+        for &(w, h) in &[(516.0_f32, 188.0_f32), (600.0, 220.0), (660.0, 260.0), (800.0, 480.0)] {
+            let lay = compute_audio_layout(w, h);
+            assert!(lay.dock_rect.bottom() <= h + 0.5, "dock bottom overflow at {}x{}", w, h);
+            assert!(lay.vis_rect.bottom() <= lay.dock_rect.y + 0.5, "vis overlaps dock at {}x{}", w, h);
+            if !lay.expanded {
+                assert!(lay.col_w >= 260.0, "right column should stay generous at {}x{}: {}", w, h, lay.col_w);
+                if w < 650.0 {
+                    assert!(lay.stacked_header, "narrow compact audio must stack title below top pills at {}x{}", w, h);
+                    assert!(lay.title_y >= lay.chrome_pill.bottom(), "stacked title must clear chrome pill at {}x{}", w, h);
+                }
+                assert!(lay.sub_y >= lay.title_y + 18.0, "subtitle must not overlap title at {}x{}", w, h);
+                assert!(lay.vis_rect.y >= lay.sub_y + 16.0, "visualizer must not overlap subtitle at {}x{}", w, h);
+            } else {
+                assert!(lay.art_rect.y >= lay.chrome_pill.bottom(), "expanded art must clear chrome pill at {}x{}", w, h);
+                assert!(lay.sub_y + 18.0 <= lay.vis_rect.y + 2.0, "expanded meta must clear vis at {}x{}", w, h);
+            }
+            // Verify both short and long Audio toasts never overlap transport dock
+            for &tw in &[110.0_f32, 260.0, 320.0] {
+                let tr = compute_audio_toast_rect(w, h, tw, 1.0);
+                assert!(
+                    tr.intersect(lay.dock_rect).is_none(),
+                    "Audio toast (tw={}) must not overlap dock at {}x{}: toast={:?} dock={:?}",
+                    tw,
+                    w,
+                    h,
+                    tr,
+                    lay.dock_rect
+                );
+                assert!(tr.x >= 0.0 && tr.right() <= w + 0.5, "Audio toast out of horizontal bounds at {}x{}", w, h);
+            }
+        }
     }
 
     #[test]
@@ -9293,7 +9867,7 @@ mod ui_snapshot_tests {
             let cfg = AppConfig::default();
             let mut hits = Vec::new();
             let mut surf_o = HwndSurface::new_opaque_hwnd(canvas_child);
-            assert!(surf_o.draw_opaque_canvas(&mut res, 1.0, &cards, Some(canvas_rc), None, |ctx, w, h, _| {
+            assert!(surf_o.draw_opaque_canvas(&mut res, 1.0, 0.0, &cards, Some(canvas_rc), None, |ctx, w, h, _| {
                 ctx.draw_empty_window(w, h, false, &cfg, None, &mut hits);
             }));
             let op_desc = surf_o.opaque.as_ref().expect("opaque").swapchain.GetDesc1().expect("op_desc");
@@ -9305,7 +9879,7 @@ mod ui_snapshot_tests {
 
             // Render 9 more consecutive frames (10 total) — zero feedback/compounding permitted!
             for _ in 0..9 {
-                assert!(surf_o.draw_opaque_canvas(&mut res, 1.0, &cards, Some(canvas_rc), None, |ctx, w, h, _| {
+                assert!(surf_o.draw_opaque_canvas(&mut res, 1.0, 0.0, &cards, Some(canvas_rc), None, |ctx, w, h, _| {
                     ctx.draw_empty_window(w, h, false, &cfg, None, &mut hits);
                 }));
             }

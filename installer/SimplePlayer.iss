@@ -3,7 +3,7 @@
 
 #define MyAppName "SimplePlayer"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.3.0"
 #endif
 #define MyAppPublisher "SimplePlayer"
 #define MyAppExeName "simpleplayer.exe"

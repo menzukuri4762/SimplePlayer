@@ -1,8 +1,10 @@
+use crate::config::WindowCornerStyle;
 use std::ffi::c_void;
 use windows::core::s;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED,
+    DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMSBT_NONE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
@@ -112,6 +114,34 @@ pub fn apply_acrylic_glass(hwnd: HWND, round_corners: bool) {
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop as *const _ as *const c_void,
             std::mem::size_of_val(&backdrop) as u32,
+        );
+    }
+}
+
+/// Applies Windows 11 DWM chrome for the main player window supporting Standard (8px),
+/// MatchUi (20px custom DirectComposition anti-aliased rounding), and Square (0px) corners.
+pub fn apply_main_window_chrome(
+    hwnd: HWND,
+    style: WindowCornerStyle,
+    fullscreen: bool,
+    maximized: bool,
+) {
+    let windowed = !fullscreen && !maximized;
+    let use_dwm_round = windowed && style == WindowCornerStyle::Standard;
+    apply_acrylic_glass(hwnd, use_dwm_round);
+    unsafe {
+        // When MatchUi (20px custom DComp clip) is active in windowed mode, disable rectangular
+        // DWM non-client frame/shadow rendering so no square shadow leaks outside the 20px corners.
+        let policy = if windowed && style == WindowCornerStyle::MatchUi {
+            DWMNCRP_DISABLED.0 as u32
+        } else {
+            DWMNCRP_USEWINDOWSTYLE.0 as u32
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as *const c_void,
+            std::mem::size_of_val(&policy) as u32,
         );
     }
 }

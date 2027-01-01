@@ -206,10 +206,17 @@ impl MpvApi {
         }
 
         let lib = loaded.ok_or_else(|| {
-            format!(
-                "libmpv-2.dll を読み込めませんでした。実行ファイルと同じフォルダに libmpv-2.dll を配置してください。\n詳細: {}",
-                last_err
-            )
+            if crate::config::UiLanguage::detect_system() == crate::config::UiLanguage::English {
+                format!(
+                    "Failed to load libmpv-2.dll. Please place libmpv-2.dll in the same folder as simpleplayer.exe.\nDetails: {}",
+                    last_err
+                )
+            } else {
+                format!(
+                    "libmpv-2.dll を読み込めませんでした。実行ファイルと同じフォルダに libmpv-2.dll を配置してください。\n詳細: {}",
+                    last_err
+                )
+            }
         })?;
 
         unsafe {
@@ -326,6 +333,11 @@ impl MpvApi {
     pub unsafe fn set_prop_f64(&self, h: *mut MpvHandle, name: &str, mut val: f64) -> c_int {
         let Ok(cn) = CString::new(name) else { return -1 };
         (self.set_property)(h, cn.as_ptr(), MPV_FORMAT_DOUBLE, &mut val as *mut f64 as *mut c_void)
+    }
+
+    pub unsafe fn set_prop_i64(&self, h: *mut MpvHandle, name: &str, mut val: i64) -> c_int {
+        let Ok(cn) = CString::new(name) else { return -1 };
+        (self.set_property)(h, cn.as_ptr(), MPV_FORMAT_INT64, &mut val as *mut i64 as *mut c_void)
     }
 
     pub unsafe fn get_prop_str(&self, h: *mut MpvHandle, name: &str) -> Option<String> {

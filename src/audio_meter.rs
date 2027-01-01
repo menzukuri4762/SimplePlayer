@@ -1,7 +1,7 @@
 use crate::config::AudioVisStyle;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
@@ -59,12 +59,13 @@ struct LoopbackBuffer {
 }
 
 struct LoopbackCapture {
+    pid: u32,
     buf: Arc<Mutex<LoopbackBuffer>>,
     active: Arc<(Mutex<bool>, Condvar)>,
     process_scoped: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LoopbackCapture {
@@ -78,15 +79,40 @@ impl LoopbackCapture {
         let active = Arc::new((Mutex::new(false), Condvar::new()));
         let process_scoped = Arc::new(AtomicBool::new(process_scoped_init));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = Arc::new((Mutex::new(true), Condvar::new()));
 
-        let buf_w = Arc::clone(&buf);
-        let active_w = Arc::clone(&active);
-        let proc_w = Arc::clone(&process_scoped);
-        let shut_w = Arc::clone(&shutdown);
-        let done_w = Arc::clone(&done);
+        Self {
+            pid,
+            buf,
+            active,
+            process_scoped,
+            shutdown,
+            done,
+            thread: Mutex::new(None),
+        }
+    }
 
-        let thread = std::thread::Builder::new()
+    fn ensure_thread_started(&self) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.thread.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        if let Ok(mut d) = self.done.0.lock() {
+            *d = false;
+        }
+        let buf_w = Arc::clone(&self.buf);
+        let active_w = Arc::clone(&self.active);
+        let proc_w = Arc::clone(&self.process_scoped);
+        let shut_w = Arc::clone(&self.shutdown);
+        let done_w = Arc::clone(&self.done);
+        let pid = self.pid;
+
+        *slot = std::thread::Builder::new()
             .name("sp-loopback".into())
             .spawn(move || {
                 let _done = DoneGuard(done_w);
@@ -128,14 +154,10 @@ impl LoopbackCapture {
                 }
             })
             .ok();
-
-        Self {
-            buf,
-            active,
-            process_scoped,
-            shutdown,
-            done,
-            thread,
+        if slot.is_none() {
+            if let Ok(mut d) = self.done.0.lock() {
+                *d = true;
+            }
         }
     }
 
@@ -144,6 +166,9 @@ impl LoopbackCapture {
     }
 
     fn set_active(&self, enable: bool) {
+        if enable {
+            self.ensure_thread_started();
+        }
         let (lk, cv) = &*self.active;
         if let Ok(mut on) = lk.lock() {
             if *on != enable {
@@ -155,12 +180,22 @@ impl LoopbackCapture {
 
     fn copy_recent(&self, out: &mut [f32; FFT_SIZE]) -> Option<(u32, bool)> {
         let g = self.buf.lock().ok()?;
-        if g.samples.len() < FFT_SIZE || g.last_write.elapsed().as_millis() > 250 {
+        let len = g.samples.len();
+        if len < FFT_SIZE || g.last_write.elapsed().as_millis() > 250 {
             return None;
         }
-        let start = g.samples.len() - FFT_SIZE;
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = g.samples[start + i];
+        let start = len - FFT_SIZE;
+        let (s1, s2) = g.samples.as_slices();
+        if start < s1.len() {
+            let from_s1 = (s1.len() - start).min(FFT_SIZE);
+            out[..from_s1].copy_from_slice(&s1[start..start + from_s1]);
+            let rem = FFT_SIZE - from_s1;
+            if rem > 0 {
+                out[from_s1..].copy_from_slice(&s2[..rem]);
+            }
+        } else {
+            let off2 = start - s1.len();
+            out.copy_from_slice(&s2[off2..off2 + FFT_SIZE]);
         }
         Some((g.sample_rate, g.is_process_scoped))
     }
@@ -176,9 +211,10 @@ impl LoopbackCapture {
                 cv.notify_all();
             }
         }
-        if self.thread.is_none() {
+        let handle = self.thread.lock().ok().and_then(|mut s| s.take());
+        let Some(t) = handle else {
             return;
-        }
+        };
         let finished = 'wait: {
             let (lk, cv) = &*self.done;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -199,10 +235,8 @@ impl LoopbackCapture {
                 Err(_) => false,
             }
         };
-        if let Some(t) = self.thread.take() {
-            if finished {
-                let _ = t.join();
-            }
+        if finished {
+            let _ = t.join();
         }
     }
 }
@@ -592,54 +626,92 @@ fn run_loopback_session(
     }
 }
 
-/// Dependency-free 256-point radix-2 Cooley-Tukey FFT magnitude spectrum (`bins 0..128`).
+/// Precomputed Hann window, bit-reversal permutation, and exact butterfly twiddle tables
+/// for the 2048-point radix-2 FFT (eliminates ~120,000 trig calls/sec during playback).
+struct FftPlan {
+    hann: [f32; FFT_SIZE],
+    bitrev: [u16; FFT_SIZE],
+    /// Flat per-stage twiddle arrays; for stage with `half`, offset is `half - 1` and length is `half`.
+    twiddle_re: Vec<f32>,
+    twiddle_im: Vec<f32>,
+}
+
+fn fft_plan() -> &'static FftPlan {
+    static PLAN: OnceLock<FftPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let mut hann = [0.0_f32; FFT_SIZE];
+        let denom = (FFT_SIZE - 1) as f32;
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
+        }
+
+        let mut bitrev = [0u16; FFT_SIZE];
+        let mut j = 0usize;
+        for i in 0..FFT_SIZE {
+            bitrev[i] = j as u16;
+            let mut bit = FFT_SIZE >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+        }
+
+        let mut twiddle_re = Vec::with_capacity(FFT_SIZE);
+        let mut twiddle_im = Vec::with_capacity(FFT_SIZE);
+        let mut len = 2usize;
+        while len <= FFT_SIZE {
+            let half = len >> 1;
+            let step = -std::f32::consts::TAU / len as f32;
+            for k in 0..half {
+                let ang = step * k as f32;
+                twiddle_re.push(ang.cos());
+                twiddle_im.push(ang.sin());
+            }
+            len <<= 1;
+        }
+
+        FftPlan {
+            hann,
+            bitrev,
+            twiddle_re,
+            twiddle_im,
+        }
+    })
+}
+
+/// Dependency-free 2048-point radix-2 Cooley-Tukey FFT magnitude spectrum (`bins 0..1024`)
+/// using precomputed Hann window, bit-reversal LUT, and exact twiddle factors.
 fn compute_fft_mag(samples: &[f32; FFT_SIZE], out_mag: &mut [f32; FFT_SIZE / 2]) {
+    let plan = fft_plan();
     let mut re = [0.0_f32; FFT_SIZE];
     let mut im = [0.0_f32; FFT_SIZE];
-    let denom = (FFT_SIZE - 1) as f32;
     for i in 0..FFT_SIZE {
-        let hann = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
-        re[i] = samples[i] * hann;
+        let rev = plan.bitrev[i] as usize;
+        re[rev] = samples[i] * plan.hann[i];
     }
 
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..FFT_SIZE {
-        let mut bit = FFT_SIZE >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    // Iterative butterflies
     let mut len = 2usize;
     while len <= FFT_SIZE {
-        let ang = -std::f32::consts::TAU / len as f32;
-        let wlen_r = ang.cos();
-        let wlen_i = ang.sin();
         let half = len >> 1;
+        let tw_off = half - 1;
+        let tw_r = &plan.twiddle_re[tw_off..tw_off + half];
+        let tw_i = &plan.twiddle_im[tw_off..tw_off + half];
         let mut i = 0usize;
         while i < FFT_SIZE {
-            let mut wr = 1.0_f32;
-            let mut wi = 0.0_f32;
             for k in 0..half {
-                let u_r = re[i + k];
-                let u_i = im[i + k];
-                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
-                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
-                re[i + k] = u_r + v_r;
-                im[i + k] = u_i + v_i;
-                re[i + k + half] = u_r - v_r;
-                im[i + k + half] = u_i - v_i;
-                let nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
+                let wr = tw_r[k];
+                let wi = tw_i[k];
+                let idx0 = i + k;
+                let idx1 = idx0 + half;
+                let u_r = re[idx0];
+                let u_i = im[idx0];
+                let v_r = re[idx1] * wr - im[idx1] * wi;
+                let v_i = re[idx1] * wi + im[idx1] * wr;
+                re[idx0] = u_r + v_r;
+                im[idx0] = u_i + v_i;
+                re[idx1] = u_r - v_r;
+                im[idx1] = u_i - v_i;
             }
             i += len;
         }
@@ -652,6 +724,55 @@ fn compute_fft_mag(samples: &[f32; FFT_SIZE], out_mag: &mut [f32; FFT_SIZE / 2])
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct BandSpec {
+    sub_bin: bool,
+    idx0: u16,
+    idx1: u16,
+    frac: f32,
+    tilt: f32,
+}
+
+fn build_band_specs(sample_rate: u32) -> [BandSpec; VIS_BAR_COUNT] {
+    let mut specs = [BandSpec::default(); VIS_BAR_COUNT];
+    let nyq = (sample_rate as f32 * 0.5).max(8_000.0);
+    let max_freq = nyq.min(15_500.0);
+    let min_freq = 45.0_f32;
+    let bin_hz = sample_rate as f32 / FFT_SIZE as f32;
+    let max_bin = (FFT_SIZE / 2 - 1) as f32;
+    let ratio = max_freq / min_freq;
+
+    for (i, slot) in specs.iter_mut().enumerate() {
+        let f0 = min_freq * ratio.powf(i as f32 / VIS_BAR_COUNT as f32);
+        let f1 = min_freq * ratio.powf((i + 1) as f32 / VIS_BAR_COUNT as f32);
+        let fc_hz = (f0 * f1).sqrt();
+        let tilt = (fc_hz / 250.0).max(0.5).powf(0.32).clamp(0.75, 2.6);
+        if f1 - f0 < bin_hz {
+            let fc = (fc_hz / bin_hz).clamp(1.0, max_bin);
+            let idx0 = fc.floor() as usize;
+            let idx1 = (idx0 + 1).min(FFT_SIZE / 2 - 1);
+            *slot = BandSpec {
+                sub_bin: true,
+                idx0: idx0 as u16,
+                idx1: idx1 as u16,
+                frac: fc - idx0 as f32,
+                tilt,
+            };
+        } else {
+            let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+            let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+            *slot = BandSpec {
+                sub_bin: false,
+                idx0: b0 as u16,
+                idx1: b1 as u16,
+                frac: 0.0,
+                tilt,
+            };
+        }
+    }
+    specs
+}
+
 pub struct AudioVisualizer {
     meter: Option<IAudioMeterInformation>,
     loopback: LoopbackCapture,
@@ -662,6 +783,8 @@ pub struct AudioVisualizer {
     pub bars: [f32; VIS_BAR_COUNT],
     pub spectrum: [f32; VIS_BAR_COUNT],
     pub waveform: [f32; VIS_WAVE_SAMPLES],
+    band_sr: u32,
+    band_specs: [BandSpec; VIS_BAR_COUNT],
     agc_peak: f32,
     spec_agc: f32,
     phase: f32,
@@ -680,6 +803,8 @@ impl AudioVisualizer {
             bars: [0.0; VIS_BAR_COUNT],
             spectrum: [0.0; VIS_BAR_COUNT],
             waveform: [0.0; VIS_WAVE_SAMPLES],
+            band_sr: 48_000,
+            band_specs: build_band_specs(48_000),
             agc_peak: 0.18,
             spec_agc: 0.08,
             phase: 0.0,
@@ -810,28 +935,23 @@ impl AudioVisualizer {
         let mut mag = [0.0_f32; FFT_SIZE / 2];
         compute_fft_mag(samples, &mut mag);
 
-        let nyq = (sample_rate as f32 * 0.5).max(8_000.0);
-        let max_freq = nyq.min(15_500.0);
-        let min_freq = 45.0_f32;
-        let bin_hz = sample_rate as f32 / FFT_SIZE as f32;
-        let max_bin = (FFT_SIZE / 2 - 1) as f32;
+        let sr = sample_rate.max(8_000);
+        if self.band_sr != sr {
+            self.band_sr = sr;
+            self.band_specs = build_band_specs(sr);
+        }
 
         let mut frame_max = 0.0_f32;
         let mut raw_bins = [0.0_f32; VIS_BAR_COUNT];
         for i in 0..VIS_BAR_COUNT {
-            let f0 = min_freq * (max_freq / min_freq).powf(i as f32 / VIS_BAR_COUNT as f32);
-            let f1 = min_freq * (max_freq / min_freq).powf((i + 1) as f32 / VIS_BAR_COUNT as f32);
-            let fc_hz = (f0 * f1).sqrt();
-            let val = if f1 - f0 < bin_hz {
-                // Sub-bin low frequency: interpolate fractional bin center so every low band separates cleanly
-                let fc = (fc_hz / bin_hz).clamp(1.0, max_bin);
-                let idx0 = fc.floor() as usize;
-                let idx1 = (idx0 + 1).min(FFT_SIZE / 2 - 1);
-                let frac = fc - idx0 as f32;
-                mag[idx0] * (1.0 - frac) + mag[idx1] * frac
+            let sp = self.band_specs[i];
+            let val = if sp.sub_bin {
+                let idx0 = sp.idx0 as usize;
+                let idx1 = sp.idx1 as usize;
+                mag[idx0] * (1.0 - sp.frac) + mag[idx1] * sp.frac
             } else {
-                let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
-                let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+                let b0 = sp.idx0 as usize;
+                let b1 = sp.idx1 as usize;
                 let mut sum_sq = 0.0_f32;
                 let mut peak_b = 0.0_f32;
                 let mut cnt = 0usize;
@@ -845,9 +965,7 @@ impl AudioVisualizer {
                 let rms = if cnt > 0 { (sum_sq / cnt as f32).sqrt() } else { 0.0 };
                 rms * 0.65 + peak_b * 0.35
             };
-            // Perceptual high-frequency tilt so mids & treble stay lively alongside bass
-            let tilt = (fc_hz / 250.0).max(0.5).powf(0.32).clamp(0.75, 2.6);
-            let tilted = val * tilt;
+            let tilted = val * sp.tilt;
             raw_bins[i] = tilted;
             if tilted > frame_max {
                 frame_max = tilted;

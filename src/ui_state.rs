@@ -1,8 +1,9 @@
 use crate::anim::UiAnimState;
 use crate::config::{
-    AccentColor, Action, AudioVisStyle, ControlBarItem, ControlBarPosition, ControlBarZone,
-    EmptyBgStyle, EndAction, GlassStyle, PlaylistSortBy, QualityProfile, ScreenshotFormat,
-    StartupSizeMode, UiLanguage, UiTheme,
+    AccentColor, Action, AudioQualityProfile, AudioVisStyle, ControlBarItem, ControlBarPosition,
+    ControlBarZone, EmptyBgStyle, EndAction, EqPreset, GlassStyle, PlaylistSortBy, QualityProfile,
+    ReplayGainMode, ScreenshotFormat, StartupSizeMode, UiLanguage, UiTheme, VideoColorParam,
+    WindowCornerStyle,
 };
 use crate::metadata::DecodedImage;
 use crate::updater::UpdateStatus;
@@ -98,6 +99,17 @@ pub enum HitId {
     ToggleHwdec,
     TogglePitchCorrection,
     ToggleLoudnessNorm,
+    SetAudioQuality(AudioQualityProfile),
+    ToggleGaplessAudio,
+    SetReplayGain(ReplayGainMode),
+    ToggleAudioExclusive,
+    AudioDevicePrev,
+    AudioDeviceNext,
+    AudioDeviceRefresh,
+    SetEqPreset(EqPreset),
+    VideoColorSlider(VideoColorParam),
+    VideoColorStep(VideoColorParam, i32),
+    VideoColorReset,
     ToggleHrSeek,
     ToggleSubAutoLoad,
     ToggleEdgeDblClickSeek,
@@ -107,6 +119,7 @@ pub enum HitId {
     SetControlBarPos(ControlBarPosition),
     SetUiTheme(UiTheme),
     SetGlassStyle(GlassStyle),
+    SetWindowCornerStyle(WindowCornerStyle),
     SetAccentColor(AccentColor),
     SetEmptyBg(EmptyBgStyle),
     SetAudioVisStyle(AudioVisStyle),
@@ -177,9 +190,16 @@ pub struct HitBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Playback,
+    Audio,
     Appearance,
     Keybinds,
     AppsAndFiles,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +216,10 @@ pub enum MenuCommand {
     ResetTransform,
     SetSpeed(f64),
     SelectAudio(i64),
+    SelectAudioDevice(String),
+    SetEqPreset(EqPreset),
+    AdjustVideoColor(VideoColorParam, i32),
+    ResetVideoColor,
     SelectSubtitle(Option<i64>),
     LoadExternalSubtitle,
     AudioDelayPlus,
@@ -224,6 +248,9 @@ pub enum MenuCommand {
 pub enum SubMenuKind {
     Speed,
     AudioTracks,
+    AudioDevices,
+    Equalizer,
+    VideoColor,
     SubTracks,
     Transform,
     Timing,
@@ -309,6 +336,9 @@ pub struct SettingsState {
     pub dragging_seg: Option<SegDragState>,
     pub toggle_tracks: Vec<(usize, HitId, RectF)>,
     pub dragging_toggle: Option<ToggleDragState>,
+    pub color_tracks: Vec<(VideoColorParam, RectF)>,
+    pub dragging_color: Option<(VideoColorParam, RectF)>,
+    pub audio_devices: Vec<AudioDeviceInfo>,
     pub cbar_edit_audio: bool,
     pub cbar_preview_rect: RectF,
     pub cbar_tray_rect: RectF,
@@ -351,6 +381,9 @@ impl Default for SettingsState {
             dragging_seg: None,
             toggle_tracks: Vec::new(),
             dragging_toggle: None,
+            color_tracks: Vec::new(),
+            dragging_color: None,
+            audio_devices: Vec::new(),
             cbar_edit_audio: false,
             cbar_preview_rect: RectF::default(),
             cbar_tray_rect: RectF::default(),

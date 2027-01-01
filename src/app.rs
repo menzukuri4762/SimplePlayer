@@ -39,10 +39,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
     MonitorFromRect, MonitorFromWindow, ValidateRect, HBRUSH, MONITORINFO,
@@ -293,6 +289,8 @@ struct App {
     info_surf: HwndSurface,
     // Declare `player` strictly before `res` so `mpv_render_context_free` runs before `d3d` drops on unwind!
     player: Option<Player>,
+    mpv_api: Arc<MpvApi>,
+    direct_main_surf: bool,
     smtc: Option<SmtcController>,
     updater: UpdateController,
     res: UiResources,
@@ -393,39 +391,53 @@ impl App {
         if self.smtc.is_none() {
             return;
         }
-        let pb = self.playback();
         let has_prev = self.playlist.has_prev() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
         let has_next = self.playlist.has_next() || (self.config.loop_mode == LoopMode::All && self.playlist.items.len() > 1);
         let is_audio = self.is_audio_mode();
-        let title = if is_audio && !self.audio_meta.title.is_empty() {
-            self.audio_meta.title.clone()
-        } else if !pb.media_title.is_empty() {
-            pb.media_title.clone()
+        let (loaded, is_still_image, paused, eof_reached, time_pos, duration, media_title_opt) = match self.player.as_ref() {
+            Some(p) => (
+                p.state.loaded,
+                p.state.is_still_image,
+                p.state.paused,
+                p.state.eof_reached,
+                p.state.time_pos,
+                p.state.duration,
+                (!p.state.media_title.is_empty()).then_some(p.state.media_title.as_str()),
+            ),
+            None => (false, false, false, false, 0.0, 0.0, None),
+        };
+        let fallback_name;
+        let title: &str = if is_audio && !self.audio_meta.title.is_empty() {
+            self.audio_meta.title.as_str()
+        } else if let Some(mt) = media_title_opt {
+            mt
         } else {
-            self.playlist
+            fallback_name = self
+                .playlist
                 .current()
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            fallback_name.as_str()
         };
         let Some(smtc) = self.smtc.as_mut() else {
             return;
         };
         smtc.update_playback(
-            pb.loaded,
-            pb.is_still_image,
-            pb.paused,
-            pb.eof_reached,
+            loaded,
+            is_still_image,
+            paused,
+            eof_reached,
             has_prev,
             has_next,
-            pb.time_pos,
-            pb.duration,
+            time_pos,
+            duration,
         );
-        if pb.loaded && !pb.is_still_image {
+        if loaded && !is_still_image {
             let artist = if is_audio { self.audio_meta.artist.as_str() } else { "" };
             let album = if is_audio { self.audio_meta.album.as_str() } else { "" };
             let cover = if is_audio { self.audio_meta.cover.as_ref() } else { None };
-            smtc.update_metadata(is_audio, &title, artist, album, cover);
+            smtc.update_metadata(is_audio, title, artist, album, cover);
         } else {
             smtc.clear();
         }
@@ -445,6 +457,13 @@ impl App {
             p.set_hwdec(self.config.hwdec_enabled);
             p.set_audio_pitch_correction(self.config.audio_pitch_correction);
             p.set_loudness_norm(self.config.loudness_norm);
+            p.set_audio_quality(self.config.audio_quality);
+            p.set_gapless_audio(self.config.gapless_audio);
+            p.set_replaygain(self.config.replaygain);
+            p.set_audio_exclusive(self.config.audio_exclusive);
+            p.set_audio_device(&self.config.audio_device);
+            p.set_eq_preset(self.config.eq_preset);
+            p.apply_video_color_all(&self.config);
             p.set_hr_seek(self.config.hr_seek);
             p.set_sub_scale(self.config.sub_scale);
             p.set_sub_auto_load(self.config.sub_auto_load);
@@ -470,6 +489,7 @@ impl App {
             self.draw_playlist_panel();
         }
         if self.ui.info_panel.open {
+            self.ui.info_panel.snapshot = self.build_media_info_snapshot();
             self.draw_info_panel();
         }
         if self.ui.settings.open {
@@ -873,10 +893,37 @@ impl App {
         }
     }
 
+    fn is_fallback_wid_video_active(&self) -> bool {
+        self.is_loaded() && !self.in_audio_layout() && !self.is_unified_video()
+    }
+
+    fn main_window_corner_radius_dip(&self) -> f32 {
+        if self.direct_main_surf
+            && !self.is_fullscreen()
+            && !self.is_maximized()
+            && !self.is_fallback_wid_video_active()
+            && self.config.window_corner_style == WindowCornerStyle::MatchUi
+        {
+            20.0
+        } else {
+            0.0
+        }
+    }
+
     fn apply_glass_style_all(&self) {
-        // Opaque main_hwnd uses native Windows 11 rounded corners in ALL modes (Empty/Audio/Video/Image)
-        let round_main = !self.is_fullscreen() && !self.is_maximized();
-        glass::apply_acrylic_glass(self.main_hwnd, round_main);
+        let effective_corner = if self.is_fallback_wid_video_active()
+            && self.config.window_corner_style == WindowCornerStyle::MatchUi
+        {
+            WindowCornerStyle::Standard
+        } else {
+            self.config.window_corner_style
+        };
+        glass::apply_main_window_chrome(
+            self.main_hwnd,
+            effective_corner,
+            self.is_fullscreen(),
+            self.is_maximized(),
+        );
         for h in [
             self.top_title_hwnd,
             self.top_chrome_hwnd,
@@ -1582,11 +1629,12 @@ impl App {
         let info_open = self.ui.info_panel.open;
         let slideshow_active = self.slideshow_active;
         let cfg = &self.config;
+        let corner_rad = self.main_window_corner_radius_dip();
         let anim_snap = self.ui.anim.clone();
         let res = &mut self.res;
         let ui = &mut self.ui;
 
-        let ok = self.main_surf.draw_opaque_canvas(res, s, &cards, None, Some(&anim_snap), |ctx, _w, _h, cache| {
+        let ok = self.main_surf.draw_opaque_canvas(res, s, corner_rad, &cards, None, Some(&anim_snap), |ctx, _w, _h, cache| {
             if let Some(r) = title_rect {
                 ctx.with_pill_transform(r, anim_snap.luma_title.value, oa, 1.0, |pctx| {
                     pctx.draw_top_title_pill(r.w, r.h, &title_str, "", style);
@@ -1958,8 +2006,12 @@ impl App {
         if !self.is_loaded() || self.in_audio_layout() {
             unsafe {
                 let _ = ShowWindow(self.video_hwnd, SW_HIDE);
-                let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
-                let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+                if self.direct_main_surf {
+                    let _ = ShowWindow(self.canvas_hwnd, SW_HIDE);
+                } else {
+                    let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
+                    let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+                }
             }
             if self.ui.toast_render_text().is_some() {
                 self.ui.anim.luma_toast.set_target(0.0);
@@ -1979,8 +2031,12 @@ impl App {
         if self.is_unified_video() {
             unsafe {
                 let _ = ShowWindow(self.video_hwnd, SW_HIDE);
-                let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
-                let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+                if self.direct_main_surf {
+                    let _ = ShowWindow(self.canvas_hwnd, SW_HIDE);
+                } else {
+                    let _ = MoveWindow(self.canvas_hwnd, 0, 0, cw, ch, false);
+                    let _ = ShowWindow(self.canvas_hwnd, SW_SHOW);
+                }
                 let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
             }
             self.hide_popup_bar_windows();
@@ -1999,6 +2055,11 @@ impl App {
             return;
         }
 
+        if self.direct_main_surf {
+            // Release main_hwnd's DComp visual when falling back to child `video_hwnd` (`wid` mode)
+            self.main_surf.invalidate();
+            self.apply_glass_style_all();
+        }
         unsafe {
             let _ = ShowWindow(self.canvas_hwnd, SW_HIDE);
             let _ = MoveWindow(self.video_hwnd, 0, 0, cw, ch, true);
@@ -2222,6 +2283,7 @@ impl App {
 
         let capture_rc = if self.ui.settings.open
             || self.ui.playlist_panel.open
+            || self.ui.info_panel.open
             || self.ui.context_menu.is_some()
         {
             Some(main_rc)
@@ -2229,6 +2291,7 @@ impl App {
             None
         };
         let is_fs = self.is_fullscreen();
+        let corner_rad = self.main_window_corner_radius_dip();
         let res = &mut self.res;
         let meta = &self.audio_meta;
         let vis_bars = &self.visualizer.bars;
@@ -2242,7 +2305,7 @@ impl App {
             let aot = cfg.always_on_top;
             let settings_open = ui.settings.open;
             let glass_style = cfg.glass_style;
-            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, _w, _h, _| {
+            self.main_surf.draw_opaque_canvas(res, s, corner_rad, &cards, capture_rc, Some(&anim_snap), |ctx, _w, _h, _| {
                 ui.hits_main.clear();
                 let mut local_hits = Vec::new();
                 ctx.with_pill_transform(lay.chrome_pill, 0.0, 1.0, 1.0, |pctx| {
@@ -2264,7 +2327,7 @@ impl App {
                 }
             })
         } else if !loaded {
-            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, _| {
+            self.main_surf.draw_opaque_canvas(res, s, corner_rad, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, _| {
                 ctx.draw_empty_window(w, h, maximized, cfg, ui.hovered_main.as_ref(), &mut ui.hits_main);
                 if let Some(br) = update_banner_rect {
                     let mut bh = Vec::new();
@@ -2284,7 +2347,7 @@ impl App {
             })
         } else if let Some(player) = self.player.as_ref() {
             let pb = &player.state;
-            self.main_surf.draw_opaque_canvas(res, s, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, cache| {
+            self.main_surf.draw_opaque_canvas(res, s, corner_rad, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, cache| {
                 ctx.draw_audio_mini_player(
                     w, h, &file_label, &pos_str, has_prev, has_next, pb, meta,
                     vis_bars, vis_spec, vis_wave, cfg, maximized, is_fs, ui, cache,
@@ -2849,7 +2912,7 @@ impl App {
                     p.add_subtitle(s);
                 }
             }
-            self.show_toast("外部字幕を読み込みました");
+            self.show_toast(self.t("外部字幕を読み込みました", "External subtitle loaded"));
             return;
         }
 
@@ -2880,7 +2943,7 @@ impl App {
                 if !self.is_loaded() {
                     self.sync_floating_geometry_and_draw();
                 }
-                self.show_toast("この形式は再生できません");
+                self.show_toast(self.t("この形式は再生できません", "Unsupported file format"));
                 return;
             }
             media
@@ -2967,9 +3030,10 @@ impl App {
                 title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio").to_string(),
                 ..Default::default()
             };
-            if let Some(mw) = self.meta_worker.as_ref() {
-                mw.request(self.meta_generation, path.to_path_buf());
-            }
+            let mw = self
+                .meta_worker
+                .get_or_insert_with(|| MetaWorker::new(self.main_hwnd));
+            mw.request(self.meta_generation, path.to_path_buf());
         } else {
             self.audio_meta = AudioMeta::default();
         }
@@ -3192,7 +3256,11 @@ impl App {
         WIN_FLAGS.with(|f| f.always_on_top.set(enable));
         self.sync_z_order_all();
         self.schedule_config_save();
-        self.show_toast(if enable { "最前面表示: オン" } else { "最前面表示: オフ" });
+        self.show_toast(if enable {
+            self.t("最前面表示: オン", "Always on Top: On")
+        } else {
+            self.t("最前面表示: オフ", "Always on Top: Off")
+        });
         self.sync_floating_geometry_and_draw();
     }
 
@@ -3260,11 +3328,11 @@ impl App {
         self.sync_floating_geometry_and_draw();
         if !silent {
             if fitted {
-                self.show_toast(format!("画面にフィット ({}×{})", tw, th));
+                self.show_toast(format!("{} ({}×{})", self.t("画面にフィット", "Fit to Screen"), tw, th));
             } else if min_clamped {
-                self.show_toast(format!("最小サイズに調整 ({}×{})", tw, th));
+                self.show_toast(format!("{} ({}×{})", self.t("最小サイズに調整", "Adjusted to Min Size"), tw, th));
             } else {
-                self.show_toast(format!("オリジナルサイズ ({}×{})", vw, vh));
+                self.show_toast(format!("{} ({}×{})", self.t("オリジナルサイズ", "Original Size"), vw, vh));
             }
         }
     }
@@ -3589,7 +3657,7 @@ impl App {
                 } else {
                     self.player
                         .as_ref()
-                        .map(|p| p.take_screenshot(&dir, fmt))
+                        .map(|p| p.take_screenshot(&dir, fmt, lang))
                         .unwrap_or_else(|| Err(self.t("映像がありません", "No video available").into()))
                 };
                 match res {
@@ -3600,7 +3668,7 @@ impl App {
             Action::CycleSubtitle => {
                 let msg = if let Some(p) = self.player.as_mut() {
                     p.refresh_tracks();
-                    p.cycle_subtitle()
+                    p.cycle_subtitle(lang)
                 } else {
                     String::new()
                 };
@@ -3611,7 +3679,7 @@ impl App {
             Action::CycleAudio => {
                 let msg = if let Some(p) = self.player.as_mut() {
                     p.refresh_tracks();
-                    p.cycle_audio()
+                    p.cycle_audio(lang)
                 } else {
                     String::new()
                 };
@@ -3657,7 +3725,7 @@ impl App {
         self.config.muted = muted;
         self.ui.anim.vol_display.set_target(vol as f32);
         self.schedule_config_save();
-        self.show_toast(format!("音量: {}%", vol.round() as i32));
+        self.show_toast(format!("{}: {}%", self.t("音量", "Volume"), vol.round() as i32));
         self.sync_floating_geometry_and_draw();
         self.ensure_anim_timer();
     }
@@ -3667,7 +3735,7 @@ impl App {
         if let Some(p) = self.playlist.move_prev_wrap(wrap).cloned() {
             self.load_current_file(&p);
         } else {
-            self.show_toast("最初のファイルです");
+            self.show_toast(self.t("最初のファイルです", "First file in folder"));
         }
     }
 
@@ -3676,7 +3744,7 @@ impl App {
         if let Some(p) = self.playlist.move_next_wrap(wrap).cloned() {
             self.load_current_file(&p);
         } else {
-            self.show_toast("最後のファイルです");
+            self.show_toast(self.t("最後のファイルです", "Last file in folder"));
         }
     }
 
@@ -3997,10 +4065,10 @@ impl App {
         };
         if ok {
             self.ui.info_panel.copied_until = Some(Instant::now() + Duration::from_millis(1600));
-            self.show_toast("メディア情報をコピーしました");
+            self.show_toast(self.t("メディア情報をコピーしました", "Media info copied"));
             self.draw_info_panel();
         } else {
-            self.show_toast("クリップボードへのコピーに失敗しました");
+            self.show_toast(self.t("クリップボードへのコピーに失敗しました", "Failed to copy to clipboard"));
         }
     }
 
@@ -4025,6 +4093,8 @@ impl App {
             return MediaInfoSnapshot::default();
         }
 
+        let lang = self.config.ui_language;
+        let en = is_en(lang);
         let pb = &player.state;
         let path_str = if let Some(img) = self.active_still_image.as_ref() {
             img.path.to_string_lossy().into_owned()
@@ -4066,7 +4136,7 @@ impl App {
 
         // 1. File section
         let mut file_rows = Vec::new();
-        push(&mut file_rows, "ファイル名", file_name.clone());
+        push(&mut file_rows, tr(lang, "ファイル名", "File Name"), file_name.clone());
         let format_label = if let Some(img) = self.active_still_image.as_ref() {
             img.container_format.clone()
         } else if is_audio && !self.audio_meta.file_type_label.is_empty() {
@@ -4079,18 +4149,18 @@ impl App {
                 .map(|e| e.to_ascii_uppercase())
                 .unwrap_or_default()
         };
-        push(&mut file_rows, "形式 / コンテナ", format_label.clone());
+        push(&mut file_rows, tr(lang, "形式 / コンテナ", "Container"), format_label.clone());
 
         let size_bytes = details.file_size.or(file_size_fs);
         if let Some(sz) = size_bytes {
-            push(&mut file_rows, "ファイルサイズ", format_file_size(sz));
+            push(&mut file_rows, tr(lang, "ファイルサイズ", "File Size"), format_file_size(sz));
         }
         let duration_opt = details
             .duration
             .or_else(|| self.audio_meta.duration_sec)
             .or_else(|| (pb.duration > 0.0).then_some(pb.duration));
         if let Some(dur) = duration_opt {
-            push(&mut file_rows, "再生時間", format_duration_detail(dur));
+            push(&mut file_rows, tr(lang, "再生時間", "Duration"), format_duration_detail(dur));
         }
         let overall_bps = if let Some(kbps) = self.audio_meta.overall_bitrate_kbps.filter(|&k| k > 0) {
             Some(kbps as f64 * 1_000.0)
@@ -4100,11 +4170,11 @@ impl App {
             None
         };
         if let Some(bps) = overall_bps {
-            push(&mut file_rows, "総ビットレート", format_bitrate_bps(bps));
+            push(&mut file_rows, tr(lang, "総ビットレート", "Overall Bitrate"), format_bitrate_bps(bps));
         }
-        push(&mut file_rows, "保存先", parent_dir);
+        push(&mut file_rows, tr(lang, "保存先", "Location"), parent_dir);
         sections.push(MediaInfoSection {
-            title: "ファイル".into(),
+            title: tr(lang, "ファイル", "File").into(),
             rows: file_rows,
         });
 
@@ -4112,33 +4182,47 @@ impl App {
         if let Some(img) = self.active_still_image.as_ref() {
             let mut vrows = Vec::new();
             let res_str = if img.orig_width != img.width || img.orig_height != img.height {
-                format!("{} × {} (表示: {} × {})", img.orig_width, img.orig_height, img.width, img.height)
+                if en {
+                    format!("{} × {} (Display: {} × {})", img.orig_width, img.orig_height, img.width, img.height)
+                } else {
+                    format!("{} × {} (表示: {} × {})", img.orig_width, img.orig_height, img.width, img.height)
+                }
             } else {
                 format!("{} × {}", img.orig_width, img.orig_height)
             };
-            push(&mut vrows, "解像度", res_str);
-            push(&mut vrows, "アスペクト比", format_aspect_ratio(img.orig_width as i32, img.orig_height as i32));
+            push(&mut vrows, tr(lang, "解像度", "Resolution"), res_str);
+            push(&mut vrows, tr(lang, "アスペクト比", "Aspect Ratio"), format_aspect_ratio(img.orig_width as i32, img.orig_height as i32));
             let mp = (img.orig_width as f64 * img.orig_height as f64) / 1_000_000.0;
-            push(&mut vrows, "画素数", format!("{:.2} MP", mp));
-            push(&mut vrows, "フォーマット", img.container_format.clone());
-            push(&mut vrows, "ピクセル形式", img.pixel_format_label.clone());
+            push(&mut vrows, tr(lang, "画素数", "Megapixels"), format!("{:.2} MP", mp));
+            push(&mut vrows, tr(lang, "フォーマット", "Format"), if img.container_format == "Image" && !en { "画像".into() } else { img.container_format.clone() });
+            let px_lbl = if en {
+                img.pixel_format_label.clone()
+            } else {
+                match img.pixel_format_label.as_str() {
+                    "8-bit Grayscale" => "8-bit グレースケール".into(),
+                    "16-bit Grayscale" => "16-bit グレースケール".into(),
+                    "8-bit Indexed" => "8-bit インデックスカラー".into(),
+                    other => other.to_string(),
+                }
+            };
+            push(&mut vrows, tr(lang, "ピクセル形式", "Pixel Format"), px_lbl.clone());
             push(
                 &mut vrows,
-                "カラープロファイル",
+                tr(lang, "カラープロファイル", "Color Profile"),
                 if img.has_icc_profile {
-                    "ICC プロファイル適用 (sRGB 変換)".into()
+                    tr(lang, "ICC プロファイル適用 (sRGB 変換)", "ICC Profile Applied (sRGB)").into()
                 } else {
                     "sRGB".into()
                 },
             );
             if img.exif_orientation != 1 {
-                push(&mut vrows, "EXIF 向き", format!("Orientation {}", img.exif_orientation));
+                push(&mut vrows, tr(lang, "EXIF 向き", "EXIF Orientation"), format!("Orientation {}", img.exif_orientation));
             }
-            sub_parts.push(img.container_format.clone());
+            sub_parts.push(if img.container_format == "Image" && !en { "画像".into() } else { img.container_format.clone() });
             sub_parts.push(format!("{}×{}", img.orig_width, img.orig_height));
-            sub_parts.push(img.pixel_format_label.clone());
+            sub_parts.push(px_lbl);
             sections.push(MediaInfoSection {
-                title: "画像".into(),
+                title: tr(lang, "画像", "Image").into(),
                 rows: vrows,
             });
         } else if !is_audio {
@@ -4149,22 +4233,30 @@ impl App {
             let dh = details.video_dh.unwrap_or(h as i64) as i32;
             if w > 0 && h > 0 {
                 let res_s = if dw > 0 && dh > 0 && (dw != w || dh != h) {
-                    format!("{} × {} (表示: {} × {})", w, h, dw, dh)
+                    if en {
+                        format!("{} × {} (Display: {} × {})", w, h, dw, dh)
+                    } else {
+                        format!("{} × {} (表示: {} × {})", w, h, dw, dh)
+                    }
                 } else {
                     format!("{} × {}", w, h)
                 };
-                push(&mut vrows, "解像度", res_s);
+                push(&mut vrows, tr(lang, "解像度", "Resolution"), res_s);
                 sub_parts.push(format!("{}×{}", w, h));
-                push(&mut vrows, "アスペクト比", format_aspect_ratio(dw.max(w), dh.max(h)));
+                push(&mut vrows, tr(lang, "アスペクト比", "Aspect Ratio"), format_aspect_ratio(dw.max(w), dh.max(h)));
             }
             let rot = ((details.rotate % 360) + 360) % 360;
             if rot != 0 {
-                push(&mut vrows, "回転", format!("{}°", rot));
+                push(&mut vrows, tr(lang, "回転", "Rotation"), format!("{}°", rot));
             }
             let fps_str = match (details.container_fps, details.estimated_vf_fps) {
                 (Some(cf), Some(ef)) if (cf - ef).abs() >= 0.25 && !pb.is_still_image => {
                     sub_parts.push(format!("{:.2} fps", cf));
-                    format!("{:.3} fps (実測 {:.2} fps)", cf, ef)
+                    if en {
+                        format!("{:.3} fps (actual {:.2} fps)", cf, ef)
+                    } else {
+                        format!("{:.3} fps (実測 {:.2} fps)", cf, ef)
+                    }
                 }
                 (Some(cf), _) => {
                     sub_parts.push(format!("{:.2} fps", cf));
@@ -4176,9 +4268,14 @@ impl App {
                 }
                 _ => String::new(),
             };
-            push(&mut vrows, "フレームレート", fps_str);
+            push(&mut vrows, tr(lang, "フレームレート", "Frame Rate"), fps_str);
             if let Some(fc) = details.estimated_frame_count {
-                push(&mut vrows, "総フレーム数", format!("{} フレーム", fc));
+                let ftxt = if en {
+                    format!("{} frames", fc)
+                } else {
+                    format!("{} フレーム", fc)
+                };
+                push(&mut vrows, tr(lang, "総フレーム数", "Total Frames"), ftxt);
             }
             let vcodec = if !details.video_codec.is_empty() {
                 details.video_codec.clone()
@@ -4187,10 +4284,10 @@ impl App {
             };
             if !vcodec.is_empty() {
                 sub_parts.push(vcodec.split(' ').next().unwrap_or(&vcodec).to_string());
-                push(&mut vrows, "映像コーデック", vcodec);
+                push(&mut vrows, tr(lang, "映像コーデック", "Video Codec"), vcodec);
             }
             if let Some(bps) = details.video_bitrate {
-                push(&mut vrows, "映像ビットレート", format_bitrate_bps(bps));
+                push(&mut vrows, tr(lang, "映像ビットレート", "Video Bitrate"), format_bitrate_bps(bps));
             }
             let active_pf = if !details.hw_pixelformat.is_empty() {
                 details.hw_pixelformat.as_str()
@@ -4202,7 +4299,7 @@ impl App {
                     Some(desc) => format!("{} ({})", active_pf, desc),
                     None => active_pf.to_string(),
                 };
-                push(&mut vrows, "ピクセル形式", pf_label);
+                push(&mut vrows, tr(lang, "ピクセル形式", "Pixel Format"), pf_label);
             }
             let mut color_parts = Vec::new();
             let hdr_label = describe_hdr_transfer(&details.gamma, &details.primaries);
@@ -4217,24 +4314,33 @@ impl App {
                 color_parts.push(details.colorlevels.clone());
             }
             if !color_parts.is_empty() {
-                push(&mut vrows, "色空間 / レンジ", color_parts.join(" · "));
+                push(&mut vrows, tr(lang, "色空間 / レンジ", "Color Space"), color_parts.join(" · "));
             }
             let hw = details.hwdec_current.trim();
             if !pb.is_still_image {
                 let dec_label = if !hw.is_empty() && hw != "no" {
-                    format!("ハードウェア ({})", hw)
+                    if en {
+                        format!("Hardware ({})", hw)
+                    } else {
+                        format!("ハードウェア ({})", hw)
+                    }
                 } else {
-                    "ソフトウェア".into()
+                    tr(lang, "ソフトウェア", "Software").into()
                 };
-                push(&mut vrows, "デコード方式", dec_label);
+                push(&mut vrows, tr(lang, "デコード方式", "Decoder"), dec_label);
             }
             let vtrack_count = pb.tracks.iter().filter(|t| t.kind == "video" && !t.albumart).count();
             if vtrack_count > 1 {
-                push(&mut vrows, "映像トラック数", format!("{} トラック", vtrack_count));
+                let ttxt = if en {
+                    format!("{} tracks", vtrack_count)
+                } else {
+                    format!("{} トラック", vtrack_count)
+                };
+                push(&mut vrows, tr(lang, "映像トラック数", "Video Tracks"), ttxt);
             }
             if !vrows.is_empty() {
                 sections.push(MediaInfoSection {
-                    title: "映像".into(),
+                    title: tr(lang, "映像", "Video").into(),
                     rows: vrows,
                 });
             }
@@ -4261,7 +4367,7 @@ impl App {
             } else if !details.audio_codec_name.is_empty() {
                 sub_parts.push(details.audio_codec_name.to_ascii_uppercase());
             }
-            push(&mut arows, "音声コーデック", acodec);
+            push(&mut arows, tr(lang, "音声コーデック", "Audio Codec"), acodec);
 
             let sr = self
                 .audio_meta
@@ -4282,16 +4388,20 @@ impl App {
                         format!("{:.1}kHz", khz)
                     });
                 }
-                push(&mut arows, "サンプリング周波数", sr_str);
+                push(&mut arows, tr(lang, "サンプリング周波数", "Sample Rate"), sr_str);
             }
 
-            let out_fmt = describe_audio_sample_fmt(&details.audio_format);
+            let out_fmt = describe_audio_sample_fmt(&details.audio_format, lang);
             let bd_str = match (self.audio_meta.bit_depth.filter(|&b| b > 0), out_fmt.is_empty()) {
                 (Some(bd), false) => {
                     if is_audio {
                         sub_parts.push(format!("{}-bit", bd));
                     }
-                    format!("{}-bit (出力: {})", bd, out_fmt)
+                    if en {
+                        format!("{}-bit (Output: {})", bd, out_fmt)
+                    } else {
+                        format!("{}-bit (出力: {})", bd, out_fmt)
+                    }
                 }
                 (Some(bd), true) => {
                     if is_audio {
@@ -4299,10 +4409,14 @@ impl App {
                     }
                     format!("{}-bit", bd)
                 }
-                (None, false) => format!("出力: {}", out_fmt),
+                (None, false) => if en {
+                    format!("Output: {}", out_fmt)
+                } else {
+                    format!("出力: {}", out_fmt)
+                },
                 (None, true) => String::new(),
             };
-            push(&mut arows, "量子化 / 出力形式", bd_str);
+            push(&mut arows, tr(lang, "量子化 / 出力形式", "Bit Depth / Format"), bd_str);
 
             let ch = self
                 .audio_meta
@@ -4310,17 +4424,17 @@ impl App {
                 .map(|c| c as u32)
                 .or_else(|| details.audio_channels.map(|c| c as u32))
                 .unwrap_or(0);
-            let ch_str = describe_channels(ch, &details.audio_hr_channels);
+            let ch_str = describe_channels(ch, &details.audio_hr_channels, lang);
             if is_audio && ch > 0 {
                 sub_parts.push(format!("{}ch", ch));
             }
-            push(&mut arows, "チャンネル構成", ch_str);
+            push(&mut arows, tr(lang, "チャンネル構成", "Channels"), ch_str);
 
             let abps = details
                 .audio_bitrate
                 .or_else(|| self.audio_meta.audio_bitrate_kbps.filter(|&k| k > 0).map(|k| k as f64 * 1000.0));
             if let Some(bps) = abps {
-                push(&mut arows, "音声ビットレート", format_bitrate_bps(bps));
+                push(&mut arows, tr(lang, "音声ビットレート", "Audio Bitrate"), format_bitrate_bps(bps));
             }
 
             let atracks: Vec<_> = pb.tracks.iter().filter(|t| t.kind == "audio").collect();
@@ -4328,18 +4442,20 @@ impl App {
                 let sel = atracks
                     .iter()
                     .find(|t| t.selected)
-                    .map(|t| t.display_label())
+                    .map(|t| t.display_label(lang))
                     .unwrap_or_default();
                 let txt = if sel.is_empty() {
-                    format!("{} トラック", atracks.len())
+                    if en { format!("{} tracks", atracks.len()) } else { format!("{} トラック", atracks.len()) }
+                } else if en {
+                    format!("{} ({} tracks)", sel, atracks.len())
                 } else {
                     format!("{} ({} トラック中)", sel, atracks.len())
                 };
-                push(&mut arows, "音声トラック", txt);
+                push(&mut arows, tr(lang, "音声トラック", "Audio Track"), txt);
             }
             if !arows.is_empty() {
                 sections.push(MediaInfoSection {
-                    title: "音声".into(),
+                    title: tr(lang, "音声", "Audio").into(),
                     rows: arows,
                 });
             }
@@ -4379,16 +4495,16 @@ impl App {
         } else {
             details.tag_genre.clone()
         };
-        push(&mut trows, "タイトル", t_title);
-        push(&mut trows, "アーティスト", t_artist);
-        push(&mut trows, "アルバム", t_album);
-        push(&mut trows, "年 / 日付", t_date);
-        push(&mut trows, "トラック", t_track);
-        push(&mut trows, "ジャンル", t_genre);
-        push(&mut trows, "エンコーダ", self.audio_meta.encoder.clone());
+        push(&mut trows, tr(lang, "タイトル", "Title"), t_title);
+        push(&mut trows, tr(lang, "アーティスト", "Artist"), t_artist);
+        push(&mut trows, tr(lang, "アルバム", "Album"), t_album);
+        push(&mut trows, tr(lang, "年 / 日付", "Year / Date"), t_date);
+        push(&mut trows, tr(lang, "トラック", "Track"), t_track);
+        push(&mut trows, tr(lang, "ジャンル", "Genre"), t_genre);
+        push(&mut trows, tr(lang, "エンコーダ", "Encoder"), self.audio_meta.encoder.clone());
         if !trows.is_empty() {
             sections.push(MediaInfoSection {
-                title: "タグ情報".into(),
+                title: tr(lang, "タグ情報", "Tags").into(),
                 rows: trows,
             });
         }
@@ -4435,9 +4551,14 @@ impl App {
             HitId::PlaylistReload => {
                 if self.playlist.reload_current_folder() {
                     let count = self.playlist.items.len();
-                    self.show_toast(format!("一覧を再読み込み ({}件)", count));
+                    let msg = if is_en(self.config.ui_language) {
+                        format!("Reloaded folder ({} items)", count)
+                    } else {
+                        format!("一覧を再読み込み ({}件)", count)
+                    };
+                    self.show_toast(msg);
                 } else {
-                    self.show_toast("再読み込みに失敗しました");
+                    self.show_toast(self.t("再読み込みに失敗しました", "Failed to reload folder"));
                 }
                 self.draw_playlist_panel();
                 if self.in_audio_layout() {
@@ -4602,7 +4723,31 @@ impl App {
                 enabled: true,
                 command: MenuCommand::SubMenu(SubMenuKind::AudioTracks),
             });
+            items.push(MenuEntry {
+                label: tr(lang, "出力デバイス", "Audio Device").into(),
+                shortcut: String::new(),
+                checked: !self.config.audio_device.is_empty() && self.config.audio_device != "auto",
+                has_submenu: true,
+                enabled: true,
+                command: MenuCommand::SubMenu(SubMenuKind::AudioDevices),
+            });
+            items.push(MenuEntry {
+                label: format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), self.config.eq_preset.label(lang)),
+                shortcut: String::new(),
+                checked: self.config.eq_preset != EqPreset::Flat,
+                has_submenu: true,
+                enabled: true,
+                command: MenuCommand::SubMenu(SubMenuKind::Equalizer),
+            });
             if !is_audio {
+                items.push(MenuEntry {
+                    label: tr(lang, "映像カラー調整", "Video Color").into(),
+                    shortcut: String::new(),
+                    checked: self.config.has_custom_video_color(),
+                    has_submenu: true,
+                    enabled: true,
+                    command: MenuCommand::SubMenu(SubMenuKind::VideoColor),
+                });
                 items.push(MenuEntry {
                     label: tr(lang, "字幕トラック", "Subtitle Track").into(),
                     shortcut: String::new(),
@@ -4803,7 +4948,7 @@ impl App {
                     .iter()
                     .filter(|t| t.kind == "audio")
                     .map(|t| MenuEntry {
-                        label: t.display_label(),
+                        label: t.display_label(lang),
                         shortcut: String::new(),
                         checked: t.selected,
                         has_submenu: false,
@@ -4823,6 +4968,80 @@ impl App {
                 }
                 v
             }
+            SubMenuKind::AudioDevices => {
+                let devs = self
+                    .player
+                    .as_ref()
+                    .map(|p| p.query_audio_devices())
+                    .unwrap_or_default();
+                self.ui.settings.audio_devices = devs.clone();
+                let cur = if self.config.audio_device.trim().is_empty() {
+                    "auto"
+                } else {
+                    self.config.audio_device.trim()
+                };
+                devs.into_iter()
+                    .map(|d| {
+                        let lbl = if d.name == "auto" {
+                            tr(lang, "システム既定 (自動)", "System Default (Auto)").to_string()
+                        } else {
+                            d.description
+                        };
+                        let checked = d.name == cur;
+                        MenuEntry {
+                            label: lbl,
+                            shortcut: String::new(),
+                            checked,
+                            has_submenu: false,
+                            enabled: true,
+                            command: MenuCommand::SelectAudioDevice(d.name),
+                        }
+                    })
+                    .collect()
+            }
+            SubMenuKind::Equalizer => EqPreset::ALL
+                .iter()
+                .map(|&preset| MenuEntry {
+                    label: preset.label(lang).into(),
+                    shortcut: String::new(),
+                    checked: self.config.eq_preset == preset,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::SetEqPreset(preset),
+                })
+                .collect(),
+            SubMenuKind::VideoColor => {
+                let mut v = Vec::new();
+                for &param in VideoColorParam::ALL {
+                    let val = self.config.video_color_value(param);
+                    v.push(MenuEntry {
+                        label: format!("{} +5 ({:+})", param.label(lang), val),
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: val < 100,
+                        command: MenuCommand::AdjustVideoColor(param, 5),
+                    });
+                    v.push(MenuEntry {
+                        label: format!("{} -5 ({:+})", param.label(lang), val),
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: val > -100,
+                        command: MenuCommand::AdjustVideoColor(param, -5),
+                    });
+                }
+                v.push(MenuEntry { label: String::new(), shortcut: String::new(), checked: false, has_submenu: false, enabled: false, command: MenuCommand::Separator });
+                v.push(MenuEntry {
+                    label: tr(lang, "カラー設定をリセット", "Reset Video Color").into(),
+                    shortcut: String::new(),
+                    checked: false,
+                    has_submenu: false,
+                    enabled: self.config.has_custom_video_color(),
+                    command: MenuCommand::ResetVideoColor,
+                });
+                v
+            }
             SubMenuKind::SubTracks => {
                 let any_sel = pb.tracks.iter().any(|t| t.kind == "sub" && t.selected);
                 let mut v = vec![MenuEntry {
@@ -4835,7 +5054,7 @@ impl App {
                 }];
                 for t in pb.tracks.iter().filter(|t| t.kind == "sub") {
                     v.push(MenuEntry {
-                        label: t.display_label(),
+                        label: t.display_label(lang),
                         shortcut: String::new(),
                         checked: t.selected,
                         has_submenu: false,
@@ -5075,18 +5294,50 @@ impl App {
                 self.sync_floating_geometry_and_draw();
             }
             MenuCommand::SelectAudio(id) => {
+                let lang = self.config.ui_language;
                 if let Some(p) = self.player.as_mut() {
                     p.select_audio(id);
                     p.refresh_tracks();
-                    let msg = p.current_track_description("audio");
+                    let msg = p.current_track_description("audio", lang);
                     self.show_toast(msg);
                 }
             }
+            MenuCommand::SelectAudioDevice(dev_name) => {
+                self.select_audio_device_by_name(dev_name, true);
+            }
+            MenuCommand::SetEqPreset(preset) => {
+                self.config.eq_preset = preset;
+                if let Some(p) = self.player.as_ref() {
+                    p.set_eq_preset(preset);
+                }
+                self.schedule_config_save();
+                let lang = self.config.ui_language;
+                self.show_toast(format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), preset.label(lang)));
+            }
+            MenuCommand::AdjustVideoColor(param, delta) => {
+                let cur = self.config.video_color_value(param);
+                let next = self.config.set_video_color_value(param, cur + delta);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_video_color(param, next);
+                }
+                self.schedule_config_save();
+                let lang = self.config.ui_language;
+                self.show_toast(format!("{}: {:+}", param.label(lang), next));
+            }
+            MenuCommand::ResetVideoColor => {
+                self.config.reset_video_color();
+                if let Some(p) = self.player.as_ref() {
+                    p.apply_video_color_all(&self.config);
+                }
+                self.schedule_config_save();
+                self.show_toast(self.t("映像カラー設定をリセットしました", "Video color reset"));
+            }
             MenuCommand::SelectSubtitle(id) => {
+                let lang = self.config.ui_language;
                 if let Some(p) = self.player.as_mut() {
                     p.select_subtitle(id);
                     p.refresh_tracks();
-                    let msg = p.current_track_description("sub");
+                    let msg = p.current_track_description("sub", lang);
                     self.show_toast(msg);
                 }
             }
@@ -5156,9 +5407,24 @@ impl App {
             10 => 3.0,
             _ => 4.0,
         };
+        let aqual_i = match self.config.audio_quality {
+            AudioQualityProfile::Standard => 0.0,
+            AudioQualityProfile::HighPrecision => 1.0,
+        };
+        let rg_i = match self.config.replaygain {
+            ReplayGainMode::Off => 0.0,
+            ReplayGainMode::Track => 1.0,
+            ReplayGainMode::Album => 2.0,
+        };
+        let corner_i = match self.config.window_corner_style {
+            WindowCornerStyle::Standard => 0.0,
+            WindowCornerStyle::MatchUi => 1.0,
+            WindowCornerStyle::Square => 2.0,
+        };
         self.ui.anim.seed_segments(&[
             seek_i, fine_i, vstep_i, vmax_i, end_i, start_i, qual_i, theme_i, glass_i, hide_i,
-            ss_i, empty_i, speed_i, sub_i, pos_i, edge_i, vis_i, lang_i, ss_int_i,
+            ss_i, empty_i, speed_i, sub_i, pos_i, edge_i, vis_i, lang_i, ss_int_i, aqual_i, rg_i,
+            corner_i,
         ]);
         self.ui.anim.seed_toggles(&[
             self.config.thumbnail_preview,
@@ -5180,6 +5446,8 @@ impl App {
             self.config.smtc_enabled,
             self.config.single_instance,
             self.config.auto_check_updates,
+            self.config.gapless_audio,
+            self.config.audio_exclusive,
         ]);
         self.ui.anim.settings_scroll_y.snap(self.ui.settings.scroll_y);
         self.ui.settings.scroll_target = self.ui.settings.scroll_y;
@@ -5206,26 +5474,96 @@ impl App {
             HitId::ToggleSmtc => self.config.smtc_enabled,
             HitId::ToggleSingleInstance => self.config.single_instance,
             HitId::ToggleAutoCheckUpdates => self.config.auto_check_updates,
+            HitId::ToggleGaplessAudio => self.config.gapless_audio,
+            HitId::ToggleAudioExclusive => self.config.audio_exclusive,
             _ => false,
         }
+    }
+
+    fn settings_tab_index(tab: SettingsTab) -> f32 {
+        match tab {
+            SettingsTab::Playback => 0.0,
+            SettingsTab::Audio => 1.0,
+            SettingsTab::Appearance => 2.0,
+            SettingsTab::Keybinds => 3.0,
+            SettingsTab::AppsAndFiles => 4.0,
+        }
+    }
+
+    fn settings_tab_from_index(idx: usize) -> SettingsTab {
+        match idx {
+            0 => SettingsTab::Playback,
+            1 => SettingsTab::Audio,
+            2 => SettingsTab::Appearance,
+            3 => SettingsTab::Keybinds,
+            _ => SettingsTab::AppsAndFiles,
+        }
+    }
+
+    fn refresh_audio_devices(&mut self) {
+        if let Some(p) = self.player.as_ref() {
+            self.ui.settings.audio_devices = p.query_audio_devices();
+        }
+    }
+
+    fn select_audio_device_by_name(&mut self, dev_name: String, toast: bool) {
+        let clean = if dev_name.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            dev_name.trim().to_string()
+        };
+        self.config.audio_device = clean.clone();
+        if let Some(p) = self.player.as_ref() {
+            p.set_audio_device(&clean);
+        }
+        self.schedule_config_save();
+        if toast {
+            if clean != "auto" && self.ui.settings.audio_devices.is_empty() {
+                self.refresh_audio_devices();
+            }
+            let lang = self.config.ui_language;
+            let disp = if clean == "auto" {
+                tr(lang, "システム既定 (自動)", "System Default (Auto)").to_string()
+            } else {
+                self.ui
+                    .settings
+                    .audio_devices
+                    .iter()
+                    .find(|d| d.name == clean)
+                    .map(|d| d.description.clone())
+                    .unwrap_or(clean)
+            };
+            self.show_toast(format!("{}: {}", tr(lang, "出力デバイス", "Audio Device"), disp));
+        }
+    }
+
+    fn update_video_color_from_x(&mut self, param: VideoColorParam, track: RectF, dx: f32) {
+        let frac = ((dx - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
+        let raw = ((frac * 200.0) - 100.0).round() as i32;
+        // Snap gently to 0 when within ±2 of center so returning to neutral is effortless
+        let snapped = if raw.abs() <= 2 { 0 } else { raw.clamp(-100, 100) };
+        if self.config.video_color_value(param) == snapped {
+            return;
+        }
+        self.config.set_video_color_value(param, snapped);
+        if let Some(p) = self.player.as_ref() {
+            p.set_video_color(param, snapped);
+        }
+        self.schedule_config_save();
+        if self.last_settings_draw.elapsed().as_millis() >= 12 {
+            self.draw_settings();
+        } else {
+            self.dirty_settings = true;
+        }
+        self.ensure_anim_timer();
     }
 
     fn switch_settings_tab(&mut self, tab: SettingsTab, animate_pill: bool) {
         if self.ui.settings.tab == tab {
             return;
         }
-        let old_idx = match self.ui.settings.tab {
-            SettingsTab::Playback => 0.0,
-            SettingsTab::Appearance => 1.0,
-            SettingsTab::Keybinds => 2.0,
-            SettingsTab::AppsAndFiles => 3.0,
-        };
-        let new_idx = match tab {
-            SettingsTab::Playback => 0.0,
-            SettingsTab::Appearance => 1.0,
-            SettingsTab::Keybinds => 2.0,
-            SettingsTab::AppsAndFiles => 3.0,
-        };
+        let old_idx = Self::settings_tab_index(self.ui.settings.tab);
+        let new_idx = Self::settings_tab_index(tab);
         self.ui.settings.tab = tab;
         self.ui.settings.capturing_action = None;
         self.ui.settings.confirm_reset_all = false;
@@ -5239,7 +5577,9 @@ impl App {
         if animate_pill {
             self.ui.anim.settings_tab_pos.set_target(new_idx);
         }
-        if tab == SettingsTab::AppsAndFiles {
+        if tab == SettingsTab::Audio {
+            self.refresh_audio_devices();
+        } else if tab == SettingsTab::AppsAndFiles {
             self.ui.settings.is_registered = file_assoc::is_registered_for_current_exe();
         }
     }
@@ -5249,6 +5589,7 @@ impl App {
             || self.ui.settings.dragging_tab
             || self.ui.settings.dragging_seg.is_some()
             || self.ui.settings.dragging_toggle.is_some()
+            || self.ui.settings.dragging_color.is_some()
             || self.ui.settings.dragging_cbar.is_some();
         self.ui.settings.dragging_scroll = false;
         self.ui.settings.dragging_tab = false;
@@ -5258,6 +5599,7 @@ impl App {
         self.ui.settings.tab_drag_last_t = None;
         self.ui.settings.dragging_seg = None;
         self.ui.settings.dragging_toggle = None;
+        self.ui.settings.dragging_color = None;
         self.ui.settings.dragging_cbar = None;
         self.ui.anim.settings_tab_press.snap(0.0);
         self.ui.anim.settings_tab_stretch.snap(0.0);
@@ -5292,13 +5634,9 @@ impl App {
         self.ui.settings.portable_mode = self.portable_mode;
         self.ui.settings.update_status = self.ui.update_status.clone();
         self.ui.settings.status_msg.clear();
+        self.refresh_audio_devices();
 
-        let tab_idx = match self.ui.settings.tab {
-            SettingsTab::Playback => 0.0,
-            SettingsTab::Appearance => 1.0,
-            SettingsTab::Keybinds => 2.0,
-            SettingsTab::AppsAndFiles => 3.0,
-        };
+        let tab_idx = Self::settings_tab_index(self.ui.settings.tab);
         self.ui.anim.settings_tab_pos.snap(tab_idx);
         self.ui.anim.settings_tab_press.snap(0.0);
         self.ui.anim.settings_tab_stretch.snap(0.0);
@@ -5406,8 +5744,17 @@ impl App {
         self.config.set_key_for(action, slot, String::new());
         self.ui.settings.capturing_action = None;
         self.ui.settings.selected_key_action = Some((action, slot));
-        let slot_label = if slot == 0 { "メイン" } else { "サブ" };
-        self.ui.settings.key_status_msg = format!("「{}」({})を未設定にしました", action.label_ja(), slot_label);
+        let lang = self.config.ui_language;
+        let slot_label = if slot == 0 {
+            tr(lang, "メイン", "Primary")
+        } else {
+            tr(lang, "サブ", "Secondary")
+        };
+        self.ui.settings.key_status_msg = if is_en(lang) {
+            format!("Cleared {} binding for \"{}\"", slot_label, action.label(lang))
+        } else {
+            format!("「{}」({})を未設定にしました", action.label(lang), slot_label)
+        };
         self.schedule_config_save();
         self.draw_settings();
     }
@@ -5512,6 +5859,7 @@ impl App {
                     self.draw_playlist_panel();
                 }
                 if self.ui.info_panel.open {
+                    self.ui.info_panel.snapshot = self.build_media_info_snapshot();
                     self.draw_info_panel();
                 }
                 self.draw_settings();
@@ -5540,6 +5888,123 @@ impl App {
                     p.set_loudness_norm(self.config.loudness_norm);
                 }
                 self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioQuality(prof) => {
+                self.config.audio_quality = prof;
+                self.ui.anim.seg_pos[19].set_target(match prof {
+                    AudioQualityProfile::Standard => 0.0,
+                    AudioQualityProfile::HighPrecision => 1.0,
+                });
+                if let Some(p) = self.player.as_ref() {
+                    p.set_audio_quality(prof);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleGaplessAudio => {
+                self.config.gapless_audio = !self.config.gapless_audio;
+                self.ui.anim.set_toggle_target(19, self.config.gapless_audio);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_gapless_audio(self.config.gapless_audio);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetReplayGain(mode) => {
+                self.config.replaygain = mode;
+                self.ui.anim.seg_pos[20].set_target(match mode {
+                    ReplayGainMode::Off => 0.0,
+                    ReplayGainMode::Track => 1.0,
+                    ReplayGainMode::Album => 2.0,
+                });
+                if let Some(p) = self.player.as_ref() {
+                    p.set_replaygain(mode);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleAudioExclusive => {
+                self.config.audio_exclusive = !self.config.audio_exclusive;
+                self.ui.anim.set_toggle_target(20, self.config.audio_exclusive);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_audio_exclusive(self.config.audio_exclusive);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::AudioDevicePrev | HitId::AudioDeviceNext => {
+                if self.ui.settings.audio_devices.is_empty() {
+                    self.refresh_audio_devices();
+                }
+                let devs = &self.ui.settings.audio_devices;
+                if !devs.is_empty() {
+                    let cur = if self.config.audio_device.trim().is_empty() {
+                        "auto"
+                    } else {
+                        self.config.audio_device.trim()
+                    };
+                    let idx = devs.iter().position(|d| d.name == cur).unwrap_or(0);
+                    let next_idx = if matches!(hit, HitId::AudioDeviceNext) {
+                        (idx + 1) % devs.len()
+                    } else if idx == 0 {
+                        devs.len() - 1
+                    } else {
+                        idx - 1
+                    };
+                    let chosen = devs[next_idx].name.clone();
+                    self.select_audio_device_by_name(chosen, false);
+                    self.draw_settings();
+                }
+            }
+            HitId::AudioDeviceRefresh => {
+                self.refresh_audio_devices();
+                self.draw_settings();
+            }
+            HitId::SetEqPreset(preset) => {
+                self.config.eq_preset = preset;
+                if let Some(p) = self.player.as_ref() {
+                    p.set_eq_preset(preset);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::VideoColorStep(param, delta) => {
+                let cur = self.config.video_color_value(param);
+                let next = self.config.set_video_color_value(param, cur + delta);
+                if let Some(p) = self.player.as_ref() {
+                    p.set_video_color(param, next);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::VideoColorReset => {
+                self.config.reset_video_color();
+                if let Some(p) = self.player.as_ref() {
+                    p.apply_video_color_all(&self.config);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SetWindowCornerStyle(style) => {
+                self.config.window_corner_style = style;
+                self.ui.anim.seg_pos[21].set_target(match style {
+                    WindowCornerStyle::Standard => 0.0,
+                    WindowCornerStyle::MatchUi => 1.0,
+                    WindowCornerStyle::Square => 2.0,
+                });
+                self.apply_glass_style_all();
+                self.schedule_config_save();
+                if self.in_audio_layout() || !self.is_loaded() {
+                    self.draw_main_window();
+                } else if self.is_unified_video() {
+                    self.draw_video_canvas(false);
+                }
                 self.draw_settings();
                 self.ensure_anim_timer();
             }
@@ -5931,6 +6396,7 @@ impl App {
                 self.draw_settings();
             }
             HitId::SettingsKeyReset(action) => {
+                let lang = self.config.ui_language;
                 let def0 = action.default_key().to_string();
                 let def1 = action.default_alt_key().to_string();
                 let mut cleared = Vec::new();
@@ -5938,16 +6404,16 @@ impl App {
                     for (&act, spec) in self.config.keys.iter_mut() {
                         if act != action && KeyChord::parse(spec) == Some(ch) {
                             spec.clear();
-                            if !cleared.contains(&act.label_ja()) {
-                                cleared.push(act.label_ja());
+                            if !cleared.contains(&act.label(lang)) {
+                                cleared.push(act.label(lang));
                             }
                         }
                     }
                     for (&act, spec) in self.config.keys_alt.iter_mut() {
                         if act != action && KeyChord::parse(spec) == Some(ch) {
                             spec.clear();
-                            if !cleared.contains(&act.label_ja()) {
-                                cleared.push(act.label_ja());
+                            if !cleared.contains(&act.label(lang)) {
+                                cleared.push(act.label(lang));
                             }
                         }
                     }
@@ -5960,12 +6426,18 @@ impl App {
                     (false, false) => format!("{} / {}", def0, def1),
                     (false, true) => def0,
                     (true, false) => def1,
-                    (true, true) => "未設定".to_string(),
+                    (true, true) => tr(lang, "未設定", "Unbound").to_string(),
                 };
-                self.ui.settings.key_status_msg = if cleared.is_empty() {
-                    format!("「{}」を「{}」に戻しました", action.label_ja(), disp)
+                self.ui.settings.key_status_msg = if is_en(lang) {
+                    if cleared.is_empty() {
+                        format!("Reset \"{}\" to \"{}\"", action.label(lang), disp)
+                    } else {
+                        format!("Reset \"{}\" to \"{}\"; unbound {}", action.label(lang), disp, cleared.join(", "))
+                    }
+                } else if cleared.is_empty() {
+                    format!("「{}」を「{}」に戻しました", action.label(lang), disp)
                 } else {
-                    format!("「{}」を「{}」に戻し、{}を解除しました", action.label_ja(), disp, cleared.join("・"))
+                    format!("「{}」を「{}」に戻し、{}を解除しました", action.label(lang), disp, cleared.join("・"))
                 };
                 self.schedule_config_save();
                 self.draw_settings();
@@ -5974,18 +6446,22 @@ impl App {
                 self.config.reset_keybinds();
                 self.ui.settings.capturing_action = None;
                 self.ui.settings.selected_key_action = None;
-                self.ui.settings.key_status_msg = "キーとマウス操作をデフォルトに戻しました".into();
+                self.ui.settings.key_status_msg = self
+                    .t("キーとマウス操作をデフォルトに戻しました", "Reset keyboard and mouse bindings to defaults")
+                    .into();
                 self.schedule_config_save();
                 self.draw_settings();
             }
             HitId::SettingsAssocRegister => match file_assoc::register_current_user() {
                 Ok(()) => {
                     self.ui.settings.is_registered = true;
-                    self.ui.settings.status_msg = "登録が完了しました。Windows の既定のアプリから選択できます。".into();
+                    self.ui.settings.status_msg = self
+                        .t("登録が完了しました。Windows の既定のアプリから選択できます。", "Registered. You can now choose SimplePlayer in Windows Default Apps.")
+                        .into();
                     self.draw_settings();
                 }
                 Err(e) => {
-                    self.ui.settings.status_msg = format!("登録エラー: {}", e);
+                    self.ui.settings.status_msg = format!("{}: {}", self.t("登録エラー", "Registration error"), e);
                     self.draw_settings();
                 }
             },
@@ -5993,11 +6469,13 @@ impl App {
             HitId::SettingsAssocUnregister => match file_assoc::unregister_current_user() {
                 Ok(()) => {
                     self.ui.settings.is_registered = false;
-                    self.ui.settings.status_msg = "関連付けの登録を解除しました。".into();
+                    self.ui.settings.status_msg = self
+                        .t("関連付けの登録を解除しました。", "File association registration removed.")
+                        .into();
                     self.draw_settings();
                 }
                 Err(e) => {
-                    self.ui.settings.status_msg = format!("解除エラー: {}", e);
+                    self.ui.settings.status_msg = format!("{}: {}", self.t("解除エラー", "Unregister error"), e);
                     self.draw_settings();
                 }
             },
@@ -6013,14 +6491,14 @@ impl App {
                 let dir = self.config.resolved_screenshot_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 if !file_assoc::open_directory_in_shell(&dir) {
-                    self.ui.settings.status_msg = "保存先フォルダを開けませんでした".into();
+                    self.ui.settings.status_msg = self.t("保存先フォルダを開けませんでした", "Could not open screenshot folder").into();
                     self.draw_settings();
                 }
             }
             HitId::SettingsOpenConfigFile => {
                 self.save_config_now();
                 if !file_assoc::open_config_file_in_shell(&self.config_path) {
-                    self.ui.settings.status_msg = "設定ファイルを開けませんでした".into();
+                    self.ui.settings.status_msg = self.t("設定ファイルを開けませんでした", "Could not open config file").into();
                     self.draw_settings();
                 }
             }
@@ -6188,7 +6666,8 @@ impl App {
                 self.config.audio_vis_style = next;
                 self.schedule_config_save();
                 self.update_vis_timer();
-                self.show_toast(format!("波形表示: {}", next.label_ja()));
+                let lang = self.config.ui_language;
+                self.show_toast(format!("{}: {}", tr(lang, "波形表示", "Visualizer"), next.label(lang)));
                 if self.in_audio_layout() {
                     self.draw_main_window();
                 }
@@ -6200,7 +6679,7 @@ impl App {
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(next);
                 }
-                self.show_toast(format!("再生速度: {:.2}x", next));
+                self.show_toast(format!("{}: {:.2}x", self.t("再生速度", "Speed"), next));
                 self.sync_floating_geometry_and_draw();
             }
             HitId::BtnMute => self.execute_action(Action::Mute),
@@ -6271,7 +6750,7 @@ impl App {
         }
         self.ui.anim.vol_display.snap(vol as f32);
         self.schedule_config_save();
-        self.show_toast(format!("音量: {}%", vol as i32));
+        self.show_toast(format!("{}: {}%", self.t("音量", "Volume"), vol as i32));
         if self.in_audio_layout() {
             self.draw_main_window();
         } else {
@@ -6321,8 +6800,11 @@ impl App {
         self.ui.anim.seek_hover_t.set_target(1.0);
 
         if self.config.thumbnail_preview && is_video_active {
-            if let (Some(cur), Some(thumbs)) = (self.playlist.current(), self.thumbs.as_ref()) {
-                self.ui.seek_hover.thumb = thumbs.get_or_request(cur, sec, dur, ew, eh);
+            if let Some(cur) = self.playlist.current().cloned() {
+                let thumbs = self
+                    .thumbs
+                    .get_or_insert_with(|| ThumbnailService::new(Arc::clone(&self.mpv_api), self.main_hwnd));
+                self.ui.seek_hover.thumb = thumbs.get_or_request(&cur, sec, dur, ew, eh);
             }
         } else {
             self.ui.seek_hover.thumb = None;
@@ -6352,7 +6834,7 @@ impl App {
             match self.config.mouse.image_wheel {
                 ImageWheelAction::Zoom => {
                     let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-                    self.show_toast(format!("ズーム: {}%", pct));
+                    self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
                     self.sync_floating_geometry_and_draw();
                 }
                 ImageWheelAction::PrevNext => {
@@ -6367,7 +6849,7 @@ impl App {
                 return;
             }
             let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-            self.show_toast(format!("ズーム: {}%", pct));
+            self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
             self.sync_floating_geometry_and_draw();
             return;
         }
@@ -6382,14 +6864,15 @@ impl App {
                 if let Some(p) = self.player.as_mut() {
                     p.seek_relative(steps * st);
                 }
-                self.show_toast(if steps > 0.0 { format!("+{}秒", st as i32) } else { format!("-{}秒", st as i32) });
+                let unit = self.t("秒", "s");
+                self.show_toast(if steps > 0.0 { format!("+{}{}", st as i32, unit) } else { format!("-{}{}", st as i32, unit) });
             }
             WheelAction::Zoom => {
                 if self.in_audio_layout() || !self.is_loaded() {
                     return;
                 }
                 let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-                self.show_toast(format!("ズーム: {}%", pct));
+                self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
                 self.sync_floating_geometry_and_draw();
             }
         }
@@ -6414,30 +6897,42 @@ impl App {
             if is_modifier_vk(vk) {
                 return;
             }
+            let lang = self.config.ui_language;
             let chord = KeyChord { ctrl, shift, alt, vk };
             let formatted = chord.format();
             let mut cleared = Vec::new();
             for (&act, spec) in self.config.keys.iter_mut() {
                 if !(act == target_action && target_slot == 0) && KeyChord::parse(spec) == Some(chord) {
                     spec.clear();
-                    cleared.push(act.label_ja());
+                    cleared.push(act.label(lang));
                 }
             }
             for (&act, spec) in self.config.keys_alt.iter_mut() {
                 if !(act == target_action && target_slot == 1) && KeyChord::parse(spec) == Some(chord) {
                     spec.clear();
-                    cleared.push(act.label_ja());
+                    cleared.push(act.label(lang));
                 }
             }
             self.config.set_key_for(target_action, target_slot, formatted.clone());
             self.ui.settings.capturing_action = None;
             self.ui.settings.selected_key_action = Some((target_action, target_slot));
-            self.ui.settings.key_status_msg = if cleared.is_empty() {
-                format!("「{}」に「{}」を割り当てました", target_action.label_ja(), formatted)
+            self.ui.settings.key_status_msg = if is_en(lang) {
+                if cleared.is_empty() {
+                    format!("Bound \"{}\" to \"{}\"", target_action.label(lang), formatted)
+                } else {
+                    format!(
+                        "Bound \"{}\" to \"{}\"; unbound {}",
+                        target_action.label(lang),
+                        formatted,
+                        cleared.join(", ")
+                    )
+                }
+            } else if cleared.is_empty() {
+                format!("「{}」に「{}」を割り当てました", target_action.label(lang), formatted)
             } else {
                 format!(
                     "「{}」に「{}」を割り当て、{}を解除しました",
-                    target_action.label_ja(),
+                    target_action.label(lang),
                     formatted,
                     cleared.join("・")
                 )
@@ -6571,9 +7066,10 @@ impl App {
                     if kind == MediaKind::Audio && self.audio_meta.title.is_empty() {
                         if let Some(p) = self.playlist.current().cloned() {
                             self.meta_generation += 1;
-                            if let Some(mw) = self.meta_worker.as_ref() {
-                                mw.request(self.meta_generation, p);
-                            }
+                            let mw = self
+                                .meta_worker
+                                .get_or_insert_with(|| MetaWorker::new(self.main_hwnd));
+                            mw.request(self.meta_generation, p);
                         }
                     }
                     self.apply_layout_for_kind(kind);
@@ -6648,9 +7144,9 @@ impl App {
                         need_bar_redraw = true;
                     }
                 }
-                PlayerNotification::Error(msg) => {
+                PlayerNotification::PlaybackFailed => {
                     self.loading_file = false;
-                    self.show_toast(msg);
+                    self.show_toast(self.t("このファイルを再生できませんでした", "Failed to play this file"));
                     if !self.is_loaded() {
                         self.sync_floating_geometry_and_draw();
                     }
@@ -7634,16 +8130,17 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let (cw, _) = a.client_size();
                         let fx = x as f32 / cw.max(1) as f32;
                         let step = a.config.edge_seek_sec;
+                        let unit = a.t("秒", "s");
                         if fx < 0.25 {
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(-step);
                             }
-                            a.show_toast(format!("-{}秒", step.round() as i32));
+                            a.show_toast(format!("-{}{}", step.round() as i32, unit));
                         } else if fx > 0.75 {
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(step);
                             }
-                            a.show_toast(format!("+{}秒", step.round() as i32));
+                            a.show_toast(format!("+{}{}", step.round() as i32, unit));
                         }
                     }
                     return;
@@ -7665,17 +8162,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let (cw, _) = a.client_size();
                     let fx = x as f32 / cw.max(1) as f32;
                     let step = a.config.edge_seek_sec;
+                    let unit = a.t("秒", "s");
                     if fx < 0.25 {
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(-step);
                         }
-                        a.show_toast(format!("-{}秒", step.round() as i32));
+                        a.show_toast(format!("-{}{}", step.round() as i32, unit));
                         return;
                     } else if fx > 0.75 {
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(step);
                         }
-                        a.show_toast(format!("+{}秒", step.round() as i32));
+                        a.show_toast(format!("+{}{}", step.round() as i32, unit));
                         return;
                     }
                 }
@@ -8652,14 +9150,16 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 }
                 if a.ui.settings.dragging_tab {
                     let tb = a.ui.settings.tab_bar_rect;
-                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    let tab_count = 5.0_f32;
+                    let max_idx = tab_count - 1.0;
+                    let seg_w = ((tb.w - 6.0) / tab_count).max(1.0);
                     if !a.ui.settings.tab_drag_moved && (dx - a.ui.settings.tab_drag_down_x).abs() > 3.5 {
                         a.ui.settings.tab_drag_moved = true;
                         a.ui.anim.settings_tab_press.set_target(1.0);
                     }
                     if a.ui.settings.tab_drag_on_active || a.ui.settings.tab_drag_moved {
                         let raw_pos = (dx - a.ui.settings.tab_drag_grab_off - (tb.x + 3.0 + seg_w * 0.5)) / seg_w;
-                        let pos = crate::anim::rubber_band(raw_pos, 0.0, 3.0);
+                        let pos = crate::anim::rubber_band(raw_pos, 0.0, max_idx);
                         let now = Instant::now();
                         if let Some(pt_t) = a.ui.settings.tab_drag_last_t {
                             let dt = now.duration_since(pt_t).as_secs_f32().max(0.004);
@@ -8671,12 +9171,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                         a.ui.settings.tab_drag_pos = pos;
                         if a.ui.settings.tab_drag_moved {
                             a.ui.anim.settings_tab_stretch.set_target((a.ui.settings.tab_drag_vel.abs() * 0.14).clamp(0.0, 1.0));
-                            let nearest = match pos.round().clamp(0.0, 3.0) as usize {
-                                0 => SettingsTab::Playback,
-                                1 => SettingsTab::Appearance,
-                                2 => SettingsTab::Keybinds,
-                                _ => SettingsTab::AppsAndFiles,
-                            };
+                            let nearest = App::settings_tab_from_index(pos.round().clamp(0.0, max_idx) as usize);
                             a.switch_settings_tab(nearest, false);
                         }
                         if a.last_settings_draw.elapsed().as_millis() >= 12 {
@@ -8686,6 +9181,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                         }
                         a.ensure_anim_timer();
                     }
+                    return false;
+                }
+                if let Some((param, track)) = a.ui.settings.dragging_color {
+                    a.update_video_color_from_x(param, track, dx);
                     return false;
                 }
                 if let Some(mut d) = a.ui.settings.dragging_seg.take() {
@@ -8805,10 +9304,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 let dx = x as f32 / s;
                 let dy = y as f32 / s;
 
-                // 1. Draggable Settings Tab Bar pill
+                // 1. Draggable Settings Tab Bar pill (5 tabs)
                 let tb = a.ui.settings.tab_bar_rect;
                 if tb.w > 1.0 && tb.contains(dx, dy) {
-                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    let seg_w = ((tb.w - 6.0) / 5.0).max(1.0);
                     let cur_pos = a.ui.anim.settings_tab_pos.value;
                     let pill_x = tb.x + 3.0 + cur_pos * seg_w;
                     let on_active = dx >= pill_x && dx <= pill_x + seg_w;
@@ -8890,6 +9389,21 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                     return;
                 }
 
+                // 3b. Draggable Video Color Sliders
+                if let Some((param, track)) = a
+                    .ui
+                    .settings
+                    .color_tracks
+                    .iter()
+                    .find(|(_, r)| r.contains(dx, dy))
+                    .copied()
+                {
+                    a.ui.settings.dragging_color = Some((param, track));
+                    a.update_video_color_from_x(param, track, dx);
+                    SetCapture(hwnd);
+                    return;
+                }
+
                 if let Some(hit) = a.ui.settings.hit_test(dx, dy) {
                     if let HitId::ControlBarPreviewItem(idx) | HitId::ControlBarTrayItem(idx) = hit {
                         let from_tray = matches!(hit, HitId::ControlBarTrayItem(_));
@@ -8941,23 +9455,24 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 if a.ui.settings.dragging_scroll {
                     a.ui.settings.dragging_scroll = false;
                 }
+                if a.ui.settings.dragging_color.is_some() {
+                    a.ui.settings.dragging_color = None;
+                    a.draw_settings();
+                }
                 if a.ui.settings.dragging_tab {
                     a.ui.settings.dragging_tab = false;
                     let moved = a.ui.settings.tab_drag_moved;
                     let on_active = a.ui.settings.tab_drag_on_active;
                     let tb = a.ui.settings.tab_bar_rect;
-                    let seg_w = ((tb.w - 6.0) / 4.0).max(1.0);
+                    let tab_count = 5.0_f32;
+                    let max_idx = tab_count - 1.0;
+                    let seg_w = ((tb.w - 6.0) / tab_count).max(1.0);
                     let target_f = if !moved {
-                        ((dx - (tb.x + 3.0)) / seg_w).floor().clamp(0.0, 3.0)
+                        ((dx - (tb.x + 3.0)) / seg_w).floor().clamp(0.0, max_idx)
                     } else {
-                        (a.ui.settings.tab_drag_pos + a.ui.settings.tab_drag_vel * 0.12).round().clamp(0.0, 3.0)
+                        (a.ui.settings.tab_drag_pos + a.ui.settings.tab_drag_vel * 0.12).round().clamp(0.0, max_idx)
                     };
-                    let target_tab = match target_f as usize {
-                        0 => SettingsTab::Playback,
-                        1 => SettingsTab::Appearance,
-                        2 => SettingsTab::Keybinds,
-                        _ => SettingsTab::AppsAndFiles,
-                    };
+                    let target_tab = App::settings_tab_from_index(target_f as usize);
                     if moved || on_active {
                         a.ui.anim.settings_tab_pos.snap(a.ui.settings.tab_drag_pos);
                         if moved {
@@ -9624,7 +10139,10 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         f.always_on_top.set(config.always_on_top);
     });
 
-    let ex_main = WS_EX_APPWINDOW | if config.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+    let direct_main_surf = res.dcomp.is_some() && res.d3d.is_some();
+    let ex_main = WS_EX_APPWINDOW
+        | if direct_main_surf { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) }
+        | if config.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
     let main_hwnd = unsafe {
         CreateWindowExW(
             ex_main,
@@ -9648,11 +10166,8 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
     // Disable Japanese IME on player windows so shortcuts always work even with IME turned on!
     unsafe {
         let _ = ImmAssociateContext(main_hwnd, HIMC::default());
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(main_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(main_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
     }
+    glass::apply_main_window_chrome(main_hwnd, config.window_corner_style, false, false);
 
     let canvas_hwnd = unsafe {
         CreateWindowExW(
@@ -9712,9 +10227,10 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
     }
 
     let player = Player::new(Arc::clone(&api), video_hwnd, main_hwnd, &config, res.d3d.as_ref())?;
-    let thumbs = ThumbnailService::new(Arc::clone(&api), main_hwnd);
     let image_cache = ImageCacheService::new(main_hwnd);
-    let meta_worker = MetaWorker::new(main_hwnd);
+    // Lazily spawn ThumbnailService (second libmpv instance) & MetaWorker only on first demand
+    // to shave cold-start latency and baseline memory usage.
+    let main_surf_hwnd = if direct_main_surf { main_hwnd } else { canvas_hwnd };
 
     let saved_video_rect = RECT {
         left: config.window_x.unwrap_or(160),
@@ -9747,7 +10263,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         settings_hwnd,
         playlist_hwnd,
         info_hwnd,
-        main_surf: HwndSurface::new_opaque_hwnd(canvas_hwnd),
+        main_surf: HwndSurface::new_opaque_hwnd(main_surf_hwnd),
         top_title_surf: HwndSurface::new_composition(top_title_hwnd),
         top_chrome_surf: HwndSurface::new_composition(top_chrome_hwnd),
         bottom_surf: HwndSurface::new_composition(bottom_hwnd),
@@ -9767,12 +10283,14 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         portable_mode,
         playlist: init_playlist,
         player: Some(player),
-        thumbs: Some(thumbs),
+        mpv_api: Arc::clone(&api),
+        direct_main_surf,
+        thumbs: None,
         image_cache: Some(image_cache),
         active_still_image: None,
         image_gen: 0,
         audio_meta: AudioMeta::default(),
-        meta_worker: Some(meta_worker),
+        meta_worker: None,
         meta_generation: 0,
         ui,
         pre_fs_rect: saved_video_rect,
@@ -9866,20 +10384,24 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 }
             }
             if !a.is_loaded() {
-                let (cw, ch) = a.client_size();
-                unsafe {
-                    let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
-                    let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+                if !a.direct_main_surf {
+                    let (cw, ch) = a.client_size();
+                    unsafe {
+                        let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
+                        let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+                    }
                 }
                 a.draw_main_window();
             }
         });
     } else {
         with_app(|a| {
-            let (cw, ch) = a.client_size();
-            unsafe {
-                let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
-                let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+            if !a.direct_main_surf {
+                let (cw, ch) = a.client_size();
+                unsafe {
+                    let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
+                    let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+                }
             }
             a.draw_main_window();
         });

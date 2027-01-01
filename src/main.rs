@@ -167,13 +167,19 @@ fn main() {
         updater::cleanup_old_update_files(&config::exe_dir());
     }
 
+    let sys_en = config::UiLanguage::detect_system() == config::UiLanguage::English;
+
     if do_register {
         let code = match file_assoc::register_current_user() {
             Ok(()) => {
                 if !silent {
                     show_msg_box(
                         "SimplePlayer",
-                        "Windows の「既定のアプリ」および「プログラムから開く」へ登録しました。",
+                        if sys_en {
+                            "Registered SimplePlayer in Windows Default Apps and \"Open With\"."
+                        } else {
+                            "Windows の「既定のアプリ」および「プログラムから開く」へ登録しました。"
+                        },
                         false,
                     );
                 }
@@ -181,7 +187,11 @@ fn main() {
             }
             Err(e) => {
                 if !silent {
-                    show_msg_box("SimplePlayer - 登録エラー", &e, true);
+                    show_msg_box(
+                        if sys_en { "SimplePlayer - Registration Error" } else { "SimplePlayer - 登録エラー" },
+                        &e,
+                        true,
+                    );
                 }
                 1
             }
@@ -194,13 +204,25 @@ fn main() {
         let code = match file_assoc::unregister_current_user() {
             Ok(()) => {
                 if !silent {
-                    show_msg_box("SimplePlayer", "Windows の関連付け登録を解除しました。", false);
+                    show_msg_box(
+                        "SimplePlayer",
+                        if sys_en {
+                            "Removed SimplePlayer Windows file associations."
+                        } else {
+                            "Windows の関連付け登録を解除しました。"
+                        },
+                        false,
+                    );
                 }
                 0
             }
             Err(e) => {
                 if !silent {
-                    show_msg_box("SimplePlayer - 解除エラー", &e, true);
+                    show_msg_box(
+                        if sys_en { "SimplePlayer - Unregister Error" } else { "SimplePlayer - 解除エラー" },
+                        &e,
+                        true,
+                    );
                 }
                 1
             }
@@ -218,7 +240,11 @@ fn main() {
     }
 
     if let Err(err) = app::run(open_files) {
-        show_msg_box("SimplePlayer - 起動エラー", &err, true);
+        show_msg_box(
+            if sys_en { "SimplePlayer - Startup Error" } else { "SimplePlayer - 起動エラー" },
+            &err,
+            true,
+        );
     }
 
     cleanup_apartment();

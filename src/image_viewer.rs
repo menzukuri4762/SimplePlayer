@@ -71,7 +71,7 @@ fn wic_container_label(guid: windows::core::GUID, path: &Path) -> String {
             Some("avif") => "AVIF".into(),
             Some("jxl") => "JPEG XL".into(),
             Some(ext) if !ext.is_empty() => ext.to_ascii_uppercase(),
-            _ => "画像".into(),
+            _ => "Image".into(),
         }
     }
 }
@@ -89,13 +89,13 @@ fn wic_pixel_format_label(guid: windows::core::GUID) -> String {
     } else if guid == GUID_WICPixelFormat64bppRGBA {
         "64-bit RGBA (16-bit/ch)".into()
     } else if guid == GUID_WICPixelFormat8bppGray {
-        "8-bit グレースケール".into()
+        "8-bit Grayscale".into()
     } else if guid == GUID_WICPixelFormat16bppGray {
-        "16-bit グレースケール".into()
+        "16-bit Grayscale".into()
     } else if guid == GUID_WICPixelFormat32bppCMYK {
         "32-bit CMYK".into()
     } else if guid == GUID_WICPixelFormat8bppIndexed {
-        "8-bit インデックスカラー".into()
+        "8-bit Indexed".into()
     } else {
         "32-bit RGBA".into()
     }

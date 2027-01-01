@@ -1,6 +1,6 @@
 [package]
 name = "simpleplayer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Fast, lightweight Rust media player for Windows inspired by Apple Liquid Glass and Android Material"
@@ -26,6 +26,7 @@ features = [
     "Media",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
