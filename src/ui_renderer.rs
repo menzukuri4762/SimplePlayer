@@ -12858,6 +12858,7 @@ mod ui_snapshot_tests {
     #[test]
     fn replaygain_row_disabled_when_loudness_norm_active_and_restored_when_off() {
         let mut cfg = AppConfig::default();
+        cfg.ui_language = UiLanguage::Japanese;
         cfg.bit_perfect_mode = BitPerfectMode::Off;
         cfg.replaygain = ReplayGainMode::Track;
         cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
