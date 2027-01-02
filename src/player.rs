@@ -1,7 +1,7 @@
 use crate::config::{
     build_sox_swresample_opt, compute_upsample_target_hz, AppConfig, AudioQualityProfile,
     AudioUpsampleMode, BitPerfectMode, DsdOutputMode, LoudnessNormMode, QualityProfile,
-    ScreenshotFormat, UiLanguage, VideoColorParam, VolumeCurve,
+    ReplayGainMode, ScreenshotFormat, UiLanguage, VideoColorParam, VolumeCurve,
 };
 use crate::mpv_ffi::*;
 use crate::playlist::{classify_path, is_animated_image_ext, MediaKind};
@@ -227,6 +227,47 @@ pub struct EffectiveAudioPlan {
     pub lock_speed_1x: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AoReloadPolicy {
+    /// Pre-load configuration before `loadfile`: writes `af` property directly (never `af-command`)
+    /// so the upcoming track instantiates its filter graph with exact initial gain from sample 0.
+    PreLoad,
+    /// Live update without triggering `ao-reload` / `audio-reload` (uses in-place `af-command`
+    /// for `@norm` gain changes when filter topology is unchanged).
+    NoReload,
+    /// Reload AO if hardware/rate/format params changed, without rewinding playback position
+    /// (used for live user setting changes, fallbacks, or device switches).
+    ReloadKeepPosition,
+    /// Reload AO on initial track format discovery (`FileLoaded` / `AudioReconfig`), and if
+    /// playback had just passed `effective_start` within `(effective_start + 0.01, effective_start + 0.35)`,
+    /// rewind cleanly to `effective_start` (never back into skipped leading silence).
+    ReloadInitialStart { effective_start: f64 },
+}
+
+pub fn should_rewind_after_initial_ao_reload(time_pos: f64, effective_start: f64) -> bool {
+    if !time_pos.is_finite() {
+        return false;
+    }
+    let start = if effective_start.is_finite() && effective_start > 0.0 {
+        effective_start
+    } else {
+        0.0
+    };
+    let delta = time_pos - start;
+    delta > 0.01 && delta < 0.35
+}
+
+pub fn clamp_seek_target(seconds: f64, duration: f64) -> f64 {
+    if !seconds.is_finite() {
+        return 0.0;
+    }
+    if duration.is_finite() && duration > 0.0 {
+        seconds.clamp(0.0, duration)
+    } else {
+        seconds.max(0.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSyncOutcome {
     pub active_mode: ActiveAudioMode,
@@ -333,6 +374,12 @@ pub fn compute_effective_audio_plan(
     } else {
         "0.94"
     };
+    // Prevent double normalization: suppress native ReplayGain whenever Loudness Norm (TrackLufs / Dynamic) is active.
+    let replaygain = if cfg.effective_loudness_norm_mode() != LoudnessNormMode::Off {
+        "no"
+    } else {
+        cfg.replaygain.mpv_value()
+    };
     EffectiveAudioPlan {
         active_mode: if upsampling_active {
             ActiveAudioMode::Upsampling
@@ -347,7 +394,7 @@ pub fn compute_effective_audio_plan(
         audio_normalize_downmix: true,
         swresample_o: swr,
         resample_cutoff: cutoff,
-        replaygain: cfg.replaygain.mpv_value(),
+        replaygain,
         allow_dsp_filters: true,
         lock_volume_100: false,
         lock_speed_1x: false,
@@ -434,9 +481,34 @@ pub struct Player {
     applied_gapless: Option<bool>,
     applied_volume_gain_db: f64,
     applied_af_spec: String,
+    applied_af_option_spec: String,
+    applied_af_shell: String,
+    applied_audio_wait_open: &'static str,
+    initial_ao_reload_rewind_armed: bool,
+    file_loaded_ready: bool,
 }
 
 impl Player {
+    pub const AUDIO_WAIT_OPEN_COLD: &'static str = "0.15";
+    pub const AUDIO_WAIT_OPEN_WARM: &'static str = "0.0";
+
+    /// Returns `"0.0"` for warm continuous transitions (device already open & playing, or immediate
+    /// auto-advance at track end) and `"0.15"` for cold starts (idle, stopped, paused, or still image).
+    pub fn compute_audio_wait_open_for_load(
+        was_loaded: bool,
+        was_still_image: bool,
+        was_paused: bool,
+        was_eof: bool,
+        continuous_auto_advance: bool,
+    ) -> &'static str {
+        if continuous_auto_advance
+            || (was_loaded && !was_still_image && !was_paused && !was_eof)
+        {
+            Self::AUDIO_WAIT_OPEN_WARM
+        } else {
+            Self::AUDIO_WAIT_OPEN_COLD
+        }
+    }
     fn create_instance(
         api: &Arc<MpvApi>,
         video_hwnd: HWND,
@@ -506,7 +578,7 @@ impl Player {
             // Feed 150ms of clean digital silence when opening a cold audio device so WASAPI /
             // USB DACs / HDMI wake up cleanly without clicking or chopping off the first note
             // (gapless track transitions keep the device open and incur zero extra pause).
-            api.set_opt_str(handle, "audio-wait-open", "0.15");
+            api.set_opt_str(handle, "audio-wait-open", Self::AUDIO_WAIT_OPEN_COLD);
             api.set_opt_str(handle, "replaygain", init_plan.replaygain);
             api.set_opt_str(handle, "replaygain-clip", "no");
             api.set_opt_str(handle, "audio-exclusive", if init_plan.audio_exclusive { "yes" } else { "no" });
@@ -719,6 +791,12 @@ impl Player {
             init_eq.as_deref(),
             init_plan.af_format,
         );
+        let init_af_shell = compose_af_shell(
+            init_norm,
+            init_lim,
+            init_eq.as_deref(),
+            init_plan.af_format,
+        );
         let mut state = PlaybackState::default();
         state.volume = if init_plan.lock_volume_100 {
             100.0
@@ -763,7 +841,12 @@ impl Player {
             applied_plan: Some(init_plan),
             applied_gapless: Some(cfg.gapless_audio),
             applied_volume_gain_db: 0.0,
-            applied_af_spec: init_af,
+            applied_af_spec: init_af.clone(),
+            applied_af_option_spec: init_af,
+            applied_af_shell: init_af_shell,
+            applied_audio_wait_open: Self::AUDIO_WAIT_OPEN_COLD,
+            initial_ao_reload_rewind_armed: false,
+            file_loaded_ready: false,
         })
     }
 
@@ -929,6 +1012,19 @@ impl Player {
         }
     }
 
+    pub fn set_audio_wait_open(&mut self, val: &'static str) {
+        if self.applied_audio_wait_open != val {
+            self.applied_audio_wait_open = val;
+            unsafe {
+                self.api.set_prop_str(self.handle, "audio-wait-open", val);
+            }
+        }
+    }
+
+    pub fn disarm_initial_ao_reload_rewind(&mut self) {
+        self.initial_ao_reload_rewind_armed = false;
+    }
+
     pub fn prepare_audio_for_file(
         &mut self,
         path: &Path,
@@ -945,7 +1041,7 @@ impl Player {
             .map(|g| g.clamp(-18.0, 12.0));
         // Apply pre-load options (notably `audio-spdif=dsd`, IntegerMultiple `audio-samplerate`,
         // and initial Track-LUFS `@norm`) BEFORE `loadfile` so zero mid-playback `ao-reload` occurs.
-        self.sync_audio_pipeline(cfg, false)
+        self.sync_audio_pipeline(cfg, AoReloadPolicy::PreLoad)
     }
 
     pub fn set_track_lufs_gain_db(&mut self, gain_db: Option<f64>, cfg: &AppConfig) {
@@ -957,7 +1053,7 @@ impl Player {
         };
         self.track_lufs_gain_db = clean;
         if changed {
-            self.sync_audio_pipeline(cfg, false);
+            self.sync_audio_pipeline(cfg, AoReloadPolicy::NoReload);
         }
     }
 
@@ -974,7 +1070,16 @@ impl Player {
         cfg: &AppConfig,
         initial_lufs_gain_db: Option<f64>,
         initial_src_samplerate: Option<i64>,
+        continuous_auto_advance: bool,
     ) -> AudioSyncOutcome {
+        let wait_open = Self::compute_audio_wait_open_for_load(
+            self.state.loaded,
+            self.state.is_still_image,
+            self.state.paused,
+            self.state.eof_reached,
+            continuous_auto_advance,
+        );
+        self.set_audio_wait_open(wait_open);
         let outcome =
             self.prepare_audio_for_file(path, cfg, initial_lufs_gain_db, initial_src_samplerate);
         self.load_file(path);
@@ -985,6 +1090,8 @@ impl Player {
         self.clear_vsr();
         self.vsr_failed_for_file = false;
         self.vsr_pending_sync_at = None;
+        self.initial_ao_reload_rewind_armed = true;
+        self.file_loaded_ready = false;
         self.reset_zoom_pan();
 
         self.state.loaded = true;
@@ -1051,6 +1158,9 @@ impl Player {
         if !self.state.loaded || self.state.is_still_image {
             return;
         }
+        if paused {
+            self.set_audio_wait_open(Self::AUDIO_WAIT_OPEN_COLD);
+        }
         self.state.paused = paused;
         unsafe {
             self.api.set_prop_flag(self.handle, "pause", paused);
@@ -1067,6 +1177,9 @@ impl Player {
                 self.api.set_prop_flag(self.handle, "pause", false);
             } else {
                 let next = !self.state.paused;
+                if next {
+                    self.set_audio_wait_open(Self::AUDIO_WAIT_OPEN_COLD);
+                }
                 self.api.set_prop_flag(self.handle, "pause", next);
             }
         }
@@ -1096,7 +1209,7 @@ impl Player {
         if !self.state.loaded || self.state.is_still_image {
             return;
         }
-        let clamped = seconds.clamp(0.0, self.state.duration.max(0.0));
+        let clamped = clamp_seek_target(seconds, self.state.duration);
         let s = format!("{:.3}", clamped);
         unsafe {
             self.api
@@ -1180,6 +1293,9 @@ impl Player {
         self.clear_vsr();
         self.vsr_failed_for_file = false;
         self.vsr_pending_sync_at = None;
+        self.initial_ao_reload_rewind_armed = false;
+        self.file_loaded_ready = false;
+        self.set_audio_wait_open(Self::AUDIO_WAIT_OPEN_COLD);
         unsafe {
             self.api.cmd_async(self.handle, &["stop"]);
         }
@@ -1314,7 +1430,7 @@ impl Player {
     pub fn sync_audio_pipeline(
         &mut self,
         cfg: &AppConfig,
-        allow_ao_reload: bool,
+        reload_policy: AoReloadPolicy,
     ) -> AudioSyncOutcome {
         let plan = compute_effective_audio_plan(
             cfg,
@@ -1341,14 +1457,15 @@ impl Player {
         };
         // When Peak Limiter is OFF, apply Track-LUFS via mpv's native `volume-gain` dB property:
         // zero lavfi graph rebuild, zero audio flush/click on late arrival, and 100% seamless gapless transitions.
-        // When Peak Limiter is ON, keep Track-LUFS in `@norm` BEFORE `@lim` so boosted peaks hit the limiter.
+        // When Peak Limiter is ON, keep Track-LUFS in `@norm` BEFORE `@lim` so boosted peaks hit the limiter
+        // and update its gain in-place via `af-command` when only the gain value changes.
         let (af_lufs_gain, target_volume_gain_db) = if norm_mode == LoudnessNormMode::TrackLufs {
             let g = self
                 .track_lufs_gain_db
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-18.0, 12.0));
             if limiter_limit.is_some() {
-                (g, 0.0)
+                (Some(g.unwrap_or(0.0)), 0.0)
             } else {
                 (None, g.unwrap_or(0.0))
             }
@@ -1358,6 +1475,12 @@ impl Player {
         let af_spec = compose_initial_af(
             norm_mode,
             af_lufs_gain,
+            limiter_limit,
+            eq_graph.as_deref(),
+            plan.af_format,
+        );
+        let af_shell = compose_af_shell(
+            norm_mode,
             limiter_limit,
             eq_graph.as_deref(),
             plan.af_format,
@@ -1441,9 +1564,39 @@ impl Player {
                 self.applied_volume_gain_db = target_volume_gain_db;
             }
 
-            if af_spec != self.applied_af_spec {
-                self.api.set_prop_str(self.handle, "af", &af_spec);
+            if matches!(reload_policy, AoReloadPolicy::PreLoad) {
+                if af_spec != self.applied_af_option_spec
+                    || self.applied_af_spec != self.applied_af_option_spec
+                {
+                    self.api.set_prop_str(self.handle, "af", &af_spec);
+                    self.applied_af_option_spec = af_spec.clone();
+                }
                 self.applied_af_spec = af_spec;
+                self.applied_af_shell = af_shell;
+            } else if af_spec != self.applied_af_spec {
+                let mut updated_in_place = false;
+                if af_shell == self.applied_af_shell
+                    && self.file_loaded_ready
+                    && self.state.loaded
+                    && !self.state.is_still_image
+                {
+                    if let Some(gain) = af_lufs_gain {
+                        let arg = format!("{:.2}dB", gain.clamp(-18.0, 12.0));
+                        if self.api.cmd(
+                            self.handle,
+                            &["af-command", "norm", "volume", &arg, "volume@spnorm"],
+                        ) >= 0
+                        {
+                            updated_in_place = true;
+                        }
+                    }
+                }
+                if !updated_in_place {
+                    self.api.set_prop_str(self.handle, "af", &af_spec);
+                    self.applied_af_option_spec = af_spec.clone();
+                }
+                self.applied_af_spec = af_spec;
+                self.applied_af_shell = af_shell;
             }
         }
 
@@ -1452,6 +1605,7 @@ impl Player {
         }
 
         let mut reloaded_ao = false;
+        let allow_ao_reload = !matches!(reload_policy, AoReloadPolicy::PreLoad | AoReloadPolicy::NoReload);
         if allow_ao_reload && self.state.loaded && !self.state.is_still_image {
             if need_audio_reload {
                 unsafe {
@@ -1464,10 +1618,25 @@ impl Player {
                 }
                 reloaded_ao = true;
             }
-            // If an unavoidable post-load AO reload occurred right at track start (e.g., container whose
-            // sample rate could not be pre-probed before loadfile), rewind cleanly to 0.0s so the first note isn't clipped.
-            if reloaded_ao && self.state.time_pos > 0.01 && self.state.time_pos < 0.35 {
-                self.seek_absolute(0.0);
+            // Only rewind on initial track format discovery (`FileLoaded` / `AudioReconfig`),
+            // never on live user setting changes, and always relative to `effective_start`
+            // so leading-silence skip is never pulled back to 0.0s.
+            if let AoReloadPolicy::ReloadInitialStart { effective_start } = reload_policy {
+                let start = if effective_start.is_finite() && effective_start > 0.0 {
+                    effective_start
+                } else {
+                    0.0
+                };
+                if reloaded_ao {
+                    if self.initial_ao_reload_rewind_armed
+                        && should_rewind_after_initial_ao_reload(self.state.time_pos, start)
+                    {
+                        self.seek_absolute(start);
+                    }
+                    self.initial_ao_reload_rewind_armed = false;
+                } else if self.state.time_pos >= start + 0.35 {
+                    self.initial_ao_reload_rewind_armed = false;
+                }
             }
         }
 
@@ -1725,7 +1894,19 @@ impl Player {
                 LoudnessNormMode::Dynamic => {
                     tags.push(if en { "Dynamic Norm" } else { "動的正規化" }.into());
                 }
-                LoudnessNormMode::Off => {}
+                LoudnessNormMode::Off => {
+                    if plan.replaygain != "no" {
+                        match cfg.replaygain {
+                            ReplayGainMode::Track => {
+                                tags.push(if en { "ReplayGain (Track)" } else { "ReplayGain (トラック)" }.into());
+                            }
+                            ReplayGainMode::Album => {
+                                tags.push(if en { "ReplayGain (Album)" } else { "ReplayGain (アルバム)" }.into());
+                            }
+                            ReplayGainMode::Off => {}
+                        }
+                    }
+                }
             }
             if cfg.audio_limiter_enabled {
                 tags.push(format!("Limiter {:.1} dB", cfg.audio_limiter_ceiling_db));
@@ -1744,12 +1925,14 @@ impl Player {
         }
     }
 
-    pub fn set_audio_device(&self, dev_name: &str) {
+    pub fn set_audio_device(&mut self, dev_name: &str) {
         let name = if dev_name.trim().is_empty() {
             "auto"
         } else {
             dev_name.trim()
         };
+        // Re-arm 150ms wakeup pad when switching physical audio devices
+        self.set_audio_wait_open(Self::AUDIO_WAIT_OPEN_COLD);
         unsafe {
             self.api.set_prop_str(self.handle, "audio-device", name);
         }
@@ -2179,7 +2362,13 @@ impl Player {
                     }
                 }
                 MPV_EVENT_FILE_LOADED => {
+                    self.file_loaded_ready = true;
                     self.refresh_tracks();
+                    let loaded_dur = unsafe { self.api.get_prop_f64(self.handle, "duration") }
+                        .filter(|d| d.is_finite() && *d > 0.0);
+                    if let Some(dur) = loaded_dur {
+                        self.state.duration = dur;
+                    }
                     unsafe {
                         if let Some(sr) = self.api.get_prop_i64(self.handle, "audio-params/samplerate").filter(|&v| v > 0) {
                             self.src_audio_samplerate = Some(sr);
@@ -2201,7 +2390,7 @@ impl Player {
                         self.state.is_still_image = false;
                         self.state.is_animated_image = false;
                     } else if self.state.media_kind == MediaKind::Image {
-                        let dur = unsafe { self.api.get_prop_f64(self.handle, "duration") }.unwrap_or(0.0);
+                        let dur = loaded_dur.unwrap_or(0.0);
                         let frames = unsafe { self.api.get_prop_i64(self.handle, "estimated-frame-count") };
                         let is_anim = match frames {
                             Some(f) => f > 1 && dur > 0.05,
@@ -2287,6 +2476,7 @@ impl Player {
                     out.push(PlayerNotification::AudioReconfig);
                 }
                 MPV_EVENT_END_FILE => {
+                    self.file_loaded_ready = false;
                     if !ev.data.is_null() {
                         let ef = unsafe { &*(ev.data as *const MpvEventEndFile) };
                         if ef.reason == MPV_END_FILE_REASON_ERROR {
@@ -2310,6 +2500,9 @@ impl Player {
                             }
                             OBS_PAUSE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
                                 self.state.paused = unsafe { *(prop.data as *const i32) } != 0;
+                                if self.state.paused {
+                                    self.set_audio_wait_open(Self::AUDIO_WAIT_OPEN_COLD);
+                                }
                                 out.push(PlayerNotification::PauseChanged);
                             }
                             OBS_VOLUME if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
@@ -2472,9 +2665,21 @@ fn compose_initial_af(
     }
     match norm_mode {
         LoudnessNormMode::TrackLufs => {
-            if let Some(gain) = track_lufs_gain_db.filter(|g| g.is_finite() && g.abs() >= 0.05) {
+            if limiter_limit.is_some() {
+                // Keep `@norm` permanently present before `@lim` when Track-LUFS + Limiter are active
+                // so late-arriving LUFS gains update in-place via `af-command norm volume <dB> volume@spnorm`
+                // without rebuilding `af` or touching `@eq`'s preamp filter.
+                let gain = track_lufs_gain_db
+                    .filter(|g| g.is_finite())
+                    .map(|g| g.clamp(-18.0, 12.0))
+                    .unwrap_or(0.0);
                 parts.push(format!(
-                    "@norm:lavfi=[volume=volume={:.2}dB:precision=float]",
+                    "@norm:lavfi=[volume@spnorm=volume={:.2}dB:precision=float]",
+                    gain
+                ));
+            } else if let Some(gain) = track_lufs_gain_db.filter(|g| g.is_finite() && g.abs() >= 0.05) {
+                parts.push(format!(
+                    "@norm:lavfi=[volume@spnorm=volume={:.2}dB:precision=float]",
                     gain.clamp(-18.0, 12.0)
                 ));
             }
@@ -2497,6 +2702,18 @@ fn compose_initial_af(
         parts.push(format!("@fmt:format={}", fmt));
     }
     parts.join(",")
+}
+
+/// Canonical `af` topology signature where the numeric `@norm` volume gain is normalized to a
+/// placeholder. Used to detect when only the Track-LUFS gain changed (allowing click-free in-place
+/// `af-command` updates instead of rebuilding the entire filter graph).
+fn compose_af_shell(
+    norm_mode: LoudnessNormMode,
+    limiter_limit: Option<f64>,
+    eq_graph: Option<&str>,
+    af_format: Option<&'static str>,
+) -> String {
+    compose_initial_af(norm_mode, Some(0.0), limiter_limit, eq_graph, af_format)
 }
 
 unsafe fn apply_quality_profile_opts(api: &MpvApi, h: *mut MpvHandle, p: QualityProfile) {
@@ -3261,18 +3478,77 @@ mod e2e_tests {
         assert!(!bp.lock_speed_1x);
 
         // 5. Normal + Upsampling enables SoX Ultra33, integer multiple, format filter, and DSP
+        // While Loudness Norm is active, ReplayGain MUST be suppressed ("no") to prevent double normalization.
         cfg.bit_perfect_mode = BitPerfectMode::Off;
+        cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
         let up = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
         assert_eq!(up.active_mode, ActiveAudioMode::Upsampling);
         assert_eq!(up.audio_samplerate, 352_800);
         assert_eq!(up.af_format, Some("s32"));
         assert_eq!(up.swresample_o, "resampler=soxr,precision=33,cheby=1");
         assert!(up.allow_dsp_filters);
+        assert_eq!(up.replaygain, "no", "TrackLufs must suppress native ReplayGain");
+
+        // Dynamic loudness norm must also suppress native ReplayGain
+        cfg.set_loudness_norm_mode(LoudnessNormMode::Dynamic);
+        let dyn_plan = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(dyn_plan.replaygain, "no", "Dynamic Loudness Norm must suppress native ReplayGain");
+
+        // When Loudness Norm is Off, configured ReplayGain (Track / Album) resumes
+        cfg.set_loudness_norm_mode(LoudnessNormMode::Off);
+        cfg.replaygain = ReplayGainMode::Track;
+        let rg_track = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(rg_track.replaygain, "track");
+        cfg.replaygain = ReplayGainMode::Album;
+        let rg_album = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(rg_album.replaygain, "album");
 
         // 6. Upsample fallback returns to native rate
         let up_fb = compute_effective_audio_plan(&cfg, false, false, true, Some(44_100));
         assert_eq!(up_fb.active_mode, ActiveAudioMode::Normal);
         assert_eq!(up_fb.audio_samplerate, 0);
+
+        // 7. Rewind & seek clamping & warm/cold audio-wait-open helpers
+        assert!(should_rewind_after_initial_ao_reload(0.08, 0.0));
+        assert!(!should_rewind_after_initial_ao_reload(0.005, 0.0));
+        assert!(!should_rewind_after_initial_ao_reload(0.40, 0.0));
+        // When leading silence skip moved start to 0.25s, never rewind at 0.20s or 0.25s, only in (0.26, 0.60)
+        assert!(!should_rewind_after_initial_ao_reload(0.20, 0.25));
+        assert!(!should_rewind_after_initial_ao_reload(0.25, 0.25));
+        assert!(should_rewind_after_initial_ao_reload(0.30, 0.25));
+        assert!(!should_rewind_after_initial_ao_reload(0.65, 0.25));
+
+        assert_eq!(clamp_seek_target(2.5, 0.0), 2.5, "unknown duration must not clamp seek to 0.0");
+        assert_eq!(clamp_seek_target(-1.0, 0.0), 0.0);
+        assert_eq!(clamp_seek_target(f64::NAN, 10.0), 0.0);
+        assert_eq!(clamp_seek_target(2.5, 10.0), 2.5);
+        assert_eq!(clamp_seek_target(15.0, 10.0), 10.0);
+
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(false, false, false, false, false),
+            Player::AUDIO_WAIT_OPEN_COLD
+        );
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(true, false, true, false, false),
+            Player::AUDIO_WAIT_OPEN_COLD
+        );
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(true, false, false, true, false),
+            Player::AUDIO_WAIT_OPEN_COLD
+        );
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(true, true, false, false, false),
+            Player::AUDIO_WAIT_OPEN_COLD
+        );
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(true, false, false, false, false),
+            Player::AUDIO_WAIT_OPEN_WARM
+        );
+        assert_eq!(
+            Player::compute_audio_wait_open_for_load(true, false, true, true, true),
+            Player::AUDIO_WAIT_OPEN_WARM,
+            "continuous auto-advance at EOF must use warm 0.0 audio-wait-open"
+        );
 
         // DSD path & codec helpers
         assert!(is_dsd_path(Path::new("track.dsf")));
@@ -3281,6 +3557,165 @@ mod e2e_tests {
         assert!(is_dsd_codec_name("dsd_lsbf_planar"));
         assert!(is_dsd_codec_name("dsd_msbf"));
         assert!(!is_dsd_codec_name("flac"));
+    }
+
+    #[test]
+    fn live_libmpv_file_loaded_duration_and_inplace_norm_af_command() {
+        let Ok(api) = MpvApi::load() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("sp_v045_fixes_e2e_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav = dir.join("tone_2s.wav");
+        let sr: u32 = 48_000;
+        let frames: u32 = sr * 2;
+        let data_bytes: u32 = frames * 4;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 12_000.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav, &buf).unwrap();
+
+        // 1. Verify Player populates `state.duration` synchronously on `MPV_EVENT_FILE_LOADED`,
+        // supports warm/cold `audio-wait-open`, and supports TrackLufs+Limiter initial `@norm` + `af-command`.
+        let mut cfg = AppConfig::default();
+        cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
+        cfg.audio_limiter_enabled = true;
+        cfg.replaygain = ReplayGainMode::Track;
+
+        let init_af = compose_initial_af(LoudnessNormMode::TrackLufs, None, Some(0.89125), None, None);
+        assert!(
+            init_af.contains("@norm:lavfi=[volume@spnorm=volume=0.00dB:precision=float]"),
+            "TrackLufs + Limiter initial af must pre-populate @norm=0.00dB, got {}",
+            init_af
+        );
+        assert!(
+            init_af.contains("@lim:lavfi=[alimiter="),
+            "TrackLufs + Limiter initial af must contain @lim, got {}",
+            init_af
+        );
+
+        unsafe {
+            let h = (api.create)();
+            assert!(!h.is_null());
+            assert_eq!(api.set_opt_str(h, "ao", "null"), 0);
+            assert_eq!(api.set_opt_str(h, "vo", "null"), 0);
+            assert_eq!(api.set_opt_str(h, "keep-open", "yes"), 0);
+            assert_eq!(api.set_opt_str(h, "audio-wait-open", Player::AUDIO_WAIT_OPEN_COLD), 0);
+            assert_eq!(api.set_opt_str(h, "af", &init_af), 0);
+            assert_eq!((api.initialize)(h), 0);
+
+            // Dynamic audio-wait-open switching between 0.15 and 0.0
+            assert_eq!(api.set_prop_str(h, "audio-wait-open", Player::AUDIO_WAIT_OPEN_WARM), 0);
+            let warm_v = api.get_prop_f64(h, "audio-wait-open").unwrap_or(-1.0);
+            assert!(warm_v.abs() < 0.001, "expected 0.0, got {}", warm_v);
+            assert_eq!(api.set_prop_str(h, "audio-wait-open", Player::AUDIO_WAIT_OPEN_COLD), 0);
+            let cold_v = api.get_prop_f64(h, "audio-wait-open").unwrap_or(-1.0);
+            assert!((cold_v - 0.15).abs() < 0.001, "expected 0.15, got {}", cold_v);
+
+            let p = wav.to_string_lossy().replace('\\', "/");
+            assert!(api.cmd(h, &["loadfile", &p, "replace"]) >= 0);
+
+            let mut file_loaded_dur: Option<f64> = None;
+            let mut playback_restarted = false;
+            for _ in 0..150 {
+                let ev = (api.wait_event)(h, 0.02);
+                if ev.is_null() {
+                    continue;
+                }
+                match (*ev).event_id {
+                    MPV_EVENT_FILE_LOADED => {
+                        file_loaded_dur = api.get_prop_f64(h, "duration");
+                    }
+                    MPV_EVENT_PLAYBACK_RESTART => {
+                        playback_restarted = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(playback_restarted, "playback should start");
+            let dur = file_loaded_dur.expect("duration must be synchronously readable on MPV_EVENT_FILE_LOADED");
+            assert!((dur - 2.0).abs() < 0.05, "expected ~2.0s duration on FILE_LOADED, got {}", dur);
+
+            // 2. Verify in-place `af-command norm volume -12.00dB volume@spnorm` attenuates ONLY `@norm`
+            // while leaving `@eq`'s preamp (`-2.00dB`) completely untouched -> expected total -14.0 dB (~2394 peak).
+            let pcm_out = dir.join("af_cmd_check.raw");
+            let af_pcm = compose_initial_af(
+                LoudnessNormMode::TrackLufs,
+                None,
+                Some(0.89125),
+                Some("volume=volume=-2.00dB:precision=float"),
+                None,
+            );
+            let h2 = (api.create)();
+            assert!(!h2.is_null());
+            let pcm_str = pcm_out.to_string_lossy().into_owned();
+            api.set_opt_str(h2, "ao", "pcm");
+            api.set_opt_str(h2, "ao-pcm-waveheader", "no");
+            api.set_opt_str(h2, "ao-pcm-file", &pcm_str);
+            api.set_opt_str(h2, "vo", "null");
+            api.set_opt_str(h2, "vid", "no");
+            api.set_opt_str(h2, "pause", "yes");
+            api.set_opt_str(h2, "audio-samplerate", "48000");
+            api.set_opt_str(h2, "audio-channels", "stereo");
+            api.set_opt_str(h2, "audio-format", "s16");
+            api.set_opt_str(h2, "af", &af_pcm);
+            assert_eq!((api.initialize)(h2), 0);
+
+            let p2 = wav.to_string_lossy().replace('\\', "/");
+            assert!(api.cmd(h2, &["loadfile", &p2, "replace"]) >= 0);
+            let mut sent_cmd = false;
+            for _ in 0..300 {
+                let ev = (api.wait_event)(h2, 0.01);
+                if ev.is_null() {
+                    continue;
+                }
+                if !sent_cmd && (*ev).event_id == MPV_EVENT_PLAYBACK_RESTART {
+                    let rc = api.cmd(h2, &["af-command", "norm", "volume", "-12.00dB", "volume@spnorm"]);
+                    assert!(rc >= 0, "af-command norm volume -12.00dB volume@spnorm failed: rc={}", rc);
+                    api.set_prop_flag(h2, "pause", false);
+                    sent_cmd = true;
+                }
+                if (*ev).event_id == MPV_EVENT_END_FILE {
+                    break;
+                }
+            }
+            assert!(sent_cmd, "should have applied in-place af-command");
+            (api.terminate_destroy)(h2);
+            (api.terminate_destroy)(h);
+        }
+
+        let raw = std::fs::read(&dir.join("af_cmd_check.raw")).expect("ao=pcm output");
+        assert!(raw.len() > 48_000 * 4, "expected decoded PCM output");
+        let tail_start = raw.len().saturating_sub(24_000 * 4);
+        let tail_peak = raw[tail_start..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        // 12000 * 10^((-2 - 12)/20) ~= 2394 (proves @norm became -12dB and @eq stayed at -2dB, NOT -12dB!)
+        assert!(
+            tail_peak > 2000 && tail_peak < 2800,
+            "af-command norm volume must apply -12dB ONLY to @norm while keeping @eq=-2dB (expected ~2394, got {})",
+            tail_peak
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3372,7 +3807,7 @@ mod e2e_tests {
                 None,
             );
             assert!(peq_af.contains("@eq:lavfi=["), "peq_af={}", peq_af);
-            assert!(peq_af.contains("@norm:lavfi=[volume=volume=3.50dB:precision=float]"), "peq_af={}", peq_af);
+            assert!(peq_af.contains("@norm:lavfi=[volume@spnorm=volume=3.50dB:precision=float]"), "peq_af={}", peq_af);
             assert!(peq_af.contains("@lim:lavfi=[alimiter=limit=0.89125"), "peq_af={}", peq_af);
             assert_eq!(api.set_prop_str(h, "af", &peq_af), 0);
             for _ in 0..20 {

@@ -3,6 +3,8 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{w, Interface, PCWSTR, PROPVARIANT};
@@ -36,31 +38,602 @@ pub struct AudioPreloadInfo {
     pub replaygain_lufs: Option<(f64, Option<f64>)>,
 }
 
+const MAX_LOFTY_VIDEO_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+const MKV_HEADER_PROBE_BYTES: usize = 64 * 1024;
+const MIN_AUDIO_SR_HZ: i64 = 8_000;
+const MAX_AUDIO_SR_HZ: i64 = 768_000;
+
+fn is_valid_audio_sr(sr: i64) -> bool {
+    (MIN_AUDIO_SR_HZ..=MAX_AUDIO_SR_HZ).contains(&sr)
+}
+
+fn read_mp4_box_header(file: &mut File, pos: u64, limit: u64) -> Option<(u64, u64, [u8; 4])> {
+    if pos.checked_add(8)? > limit {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut h = [0u8; 8];
+    file.read_exact(&mut h).ok()?;
+    let size32 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+    let fourcc = [h[4], h[5], h[6], h[7]];
+    let (box_size, header_len) = if size32 == 1 {
+        if pos.checked_add(16)? > limit {
+            return None;
+        }
+        let mut ext = [0u8; 8];
+        file.read_exact(&mut ext).ok()?;
+        (u64::from_be_bytes(ext), 16u64)
+    } else if size32 == 0 {
+        (limit - pos, 8u64)
+    } else {
+        (size32 as u64, 8u64)
+    };
+    if box_size < header_len || pos.checked_add(box_size)? > limit {
+        return None;
+    }
+    Some((pos + header_len, pos + box_size, fourcc))
+}
+
+fn parse_mp4_stsd_audio_sr(
+    file: &mut File,
+    payload_start: u64,
+    payload_end: u64,
+    mdhd_timescale: Option<i64>,
+) -> Option<i64> {
+    if payload_end.saturating_sub(payload_start) < 16 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(payload_start)).ok()?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr).ok()?;
+    let entry_count = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if entry_count == 0 {
+        return None;
+    }
+
+    let (entry_payload_start, entry_end, entry_fourcc) =
+        read_mp4_box_header(file, payload_start + 8, payload_end)?;
+    if entry_fourcc == *b"Opus" {
+        return Some(48_000);
+    }
+
+    let entry_payload_len = entry_end.saturating_sub(entry_payload_start);
+    let head_len = (entry_payload_len as usize).min(64);
+    let mut head = [0u8; 64];
+    file.seek(SeekFrom::Start(entry_payload_start)).ok()?;
+    file.read_exact(&mut head[..head_len]).ok()?;
+
+    let qt_ver = if head_len >= 10 {
+        u16::from_be_bytes([head[8], head[9]])
+    } else {
+        0
+    };
+
+    // QuickTime Sound Sample Description v2 stores an IEEE-754 f64 sample rate at payload offset 32..40
+    if qt_ver == 2 && head_len >= 40 {
+        let sr_f64 = f64::from_be_bytes([
+            head[32], head[33], head[34], head[35], head[36], head[37], head[38], head[39],
+        ]);
+        if sr_f64.is_finite() {
+            let sr = sr_f64.round() as i64;
+            if is_valid_audio_sr(sr) {
+                return Some(sr);
+            }
+        }
+    }
+
+    let stsd_sr = if head_len >= 28 {
+        (u32::from_be_bytes([head[24], head[25], head[26], head[27]]) >> 16) as i64
+    } else {
+        0
+    };
+
+    // Inspect codec-specific child atoms inside AudioSampleEntry for high-rate codecs (FLAC `dfLa` / ALAC `alac`)
+    if entry_fourcc == *b"fLaC" || entry_fourcc == *b"alac" {
+        let child_off: u64 = match qt_ver {
+            1 => 44,
+            2 => {
+                if head_len >= 32 {
+                    u32::from_be_bytes([head[28], head[29], head[30], head[31]])
+                        .saturating_sub(8)
+                        .max(64) as u64
+                } else {
+                    64
+                }
+            }
+            _ => 28,
+        };
+        let mut cpos = entry_payload_start.saturating_add(child_off);
+        for _ in 0..16 {
+            let Some((cp_start, c_end, c_fourcc)) = read_mp4_box_header(file, cpos, entry_end) else {
+                break;
+            };
+            if c_fourcc == *b"dfLa" && c_end.saturating_sub(cp_start) >= 24 {
+                // FullBox (4B) + METADATA_BLOCK_HEADER (4B) + STREAMINFO bytes 10..13 (20-bit sample rate)
+                let mut dfla = [0u8; 24];
+                if file.seek(SeekFrom::Start(cp_start)).is_ok() && file.read_exact(&mut dfla).is_ok() {
+                    if (dfla[4] & 0x7F) == 0 {
+                        let sr = (((dfla[18] as u32) << 12)
+                            | ((dfla[19] as u32) << 4)
+                            | ((dfla[20] as u32) >> 4)) as i64;
+                        if is_valid_audio_sr(sr) {
+                            return Some(sr);
+                        }
+                    }
+                }
+            } else if c_fourcc == *b"alac" && c_end.saturating_sub(cp_start) >= 28 {
+                // FullBox (4B) + 24B ALACSpecificConfig (sampleRate u32 BE at offset 24..28)
+                let mut alac = [0u8; 28];
+                if file.seek(SeekFrom::Start(cp_start)).is_ok() && file.read_exact(&mut alac).is_ok() {
+                    let sr = u32::from_be_bytes([alac[24], alac[25], alac[26], alac[27]]) as i64;
+                    if is_valid_audio_sr(sr) {
+                        return Some(sr);
+                    }
+                }
+            }
+            if c_end <= cpos {
+                break;
+            }
+            cpos = c_end;
+        }
+    }
+
+    // 16.16 fixed-point wraps for sample rates > 65535 Hz (e.g. 88.2k / 96k / 192k); recover from mdhd.timescale
+    if let Some(ts) = mdhd_timescale.filter(|&v| v > 65_535 && v <= MAX_AUDIO_SR_HZ) {
+        if stsd_sr == 0 || (ts & 0xFFFF) == stsd_sr {
+            return Some(ts);
+        }
+    }
+    if is_valid_audio_sr(stsd_sr) {
+        return Some(stsd_sr);
+    }
+    mdhd_timescale.filter(|&ts| is_valid_audio_sr(ts) && ts != 90_000)
+}
+
+fn parse_mp4_trak_audio_sr(
+    file: &mut File,
+    trak_start: u64,
+    trak_end: u64,
+    budget: &mut usize,
+) -> Option<i64> {
+    let mut pos = trak_start;
+    while pos < trak_end && *budget > 0 {
+        *budget -= 1;
+        let (p_start, b_end, fourcc) = read_mp4_box_header(file, pos, trak_end)?;
+        if fourcc == *b"mdia" {
+            let mut is_sound = false;
+            let mut mdhd_ts: Option<i64> = None;
+            let mut stsd_span: Option<(u64, u64)> = None;
+            let mut mpos = p_start;
+            while mpos < b_end && *budget > 0 {
+                *budget -= 1;
+                let Some((mp_start, mb_end, m_fourcc)) = read_mp4_box_header(file, mpos, b_end) else {
+                    break;
+                };
+                match &m_fourcc {
+                    b"hdlr" => {
+                        if mb_end.saturating_sub(mp_start) >= 12 {
+                            let mut hdlr = [0u8; 12];
+                            if file.seek(SeekFrom::Start(mp_start)).is_ok()
+                                && file.read_exact(&mut hdlr).is_ok()
+                            {
+                                is_sound = &hdlr[8..12] == b"soun";
+                            }
+                        }
+                    }
+                    b"mdhd" => {
+                        let len = mb_end.saturating_sub(mp_start);
+                        if len >= 16 {
+                            let mut mdhd = [0u8; 24];
+                            let n = (len as usize).min(24);
+                            if file.seek(SeekFrom::Start(mp_start)).is_ok()
+                                && file.read_exact(&mut mdhd[..n]).is_ok()
+                            {
+                                let ver = mdhd[0];
+                                let ts = if ver == 1 && n >= 24 {
+                                    u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]) as i64
+                                } else {
+                                    u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]) as i64
+                                };
+                                if ts > 0 {
+                                    mdhd_ts = Some(ts);
+                                }
+                            }
+                        }
+                    }
+                    b"minf" => {
+                        let mut ipos = mp_start;
+                        while ipos < mb_end && *budget > 0 && stsd_span.is_none() {
+                            *budget -= 1;
+                            let Some((ip_start, ib_end, i_fourcc)) =
+                                read_mp4_box_header(file, ipos, mb_end)
+                            else {
+                                break;
+                            };
+                            if &i_fourcc == b"stbl" {
+                                let mut spos = ip_start;
+                                while spos < ib_end && *budget > 0 {
+                                    *budget -= 1;
+                                    let Some((sp_start, sb_end, s_fourcc)) =
+                                        read_mp4_box_header(file, spos, ib_end)
+                                    else {
+                                        break;
+                                    };
+                                    if &s_fourcc == b"stsd" {
+                                        stsd_span = Some((sp_start, sb_end));
+                                        break;
+                                    }
+                                    if sb_end <= spos {
+                                        break;
+                                    }
+                                    spos = sb_end;
+                                }
+                            }
+                            if ib_end <= ipos {
+                                break;
+                            }
+                            ipos = ib_end;
+                        }
+                    }
+                    _ => {}
+                }
+                if mb_end <= mpos {
+                    break;
+                }
+                mpos = mb_end;
+            }
+            if is_sound {
+                if let Some((ss, se)) = stsd_span {
+                    if let Some(sr) = parse_mp4_stsd_audio_sr(file, ss, se, mdhd_ts) {
+                        return Some(sr);
+                    }
+                }
+                if let Some(ts) = mdhd_ts.filter(|&v| is_valid_audio_sr(v) && v != 90_000) {
+                    return Some(ts);
+                }
+            }
+            return None;
+        }
+        if b_end <= pos {
+            break;
+        }
+        pos = b_end;
+    }
+    None
+}
+
+/// Bounded O(1)-seek ISO BMFF (MP4 / MOV / M4V / M4A) header parser that skips `mdat` and
+/// large sample tables to extract the first audio track's sample rate in <1ms even on multi-GB videos.
+pub(crate) fn probe_mp4_audio_sample_rate_quick(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 16 {
+        return None;
+    }
+    let mut pos = 0u64;
+    let mut budget = 256usize;
+    for _ in 0..64 {
+        if pos >= file_len || budget == 0 {
+            break;
+        }
+        let (p_start, b_end, fourcc) = read_mp4_box_header(&mut file, pos, file_len)?;
+        if fourcc == *b"moov" {
+            let mut mpos = p_start;
+            while mpos < b_end && budget > 0 {
+                budget -= 1;
+                let Some((tp_start, tb_end, t_fourcc)) = read_mp4_box_header(&mut file, mpos, b_end)
+                else {
+                    break;
+                };
+                if t_fourcc == *b"trak" {
+                    if let Some(sr) = parse_mp4_trak_audio_sr(&mut file, tp_start, tb_end, &mut budget)
+                    {
+                        return Some(sr);
+                    }
+                }
+                if tb_end <= mpos {
+                    break;
+                }
+                mpos = tb_end;
+            }
+            return None;
+        }
+        if b_end <= pos {
+            break;
+        }
+        pos = b_end;
+    }
+    None
+}
+
+fn read_ebml_id(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *buf.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > buf.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for i in 0..len {
+        id = (id << 8) | (buf[pos + i] as u32);
+    }
+    Some((id, pos + len))
+}
+
+fn read_ebml_size(buf: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *buf.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > buf.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { 0xFFu8 >> len };
+    let mut val = (first & mask) as u64;
+    for i in 1..len {
+        val = (val << 8) | (buf[pos + i] as u64);
+    }
+    let unknown_sentinel = (1u64 << (7 * len)) - 1;
+    if val == unknown_sentinel {
+        Some((None, pos + len))
+    } else {
+        Some((Some(val), pos + len))
+    }
+}
+
+fn read_ebml_uint(slice: &[u8]) -> Option<u64> {
+    if slice.is_empty() || slice.len() > 8 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in slice {
+        v = (v << 8) | (b as u64);
+    }
+    Some(v)
+}
+
+fn read_ebml_float(slice: &[u8]) -> Option<f64> {
+    match slice.len() {
+        4 => Some(f32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64),
+        8 => Some(f64::from_be_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ])),
+        _ => None,
+    }
+}
+
+fn parse_matroska_audio_sr_from_slice(buf: &[u8]) -> Option<i64> {
+    if buf.len() < 8 || buf[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut elems = 0usize;
+
+    // Walk top-level EBML elements to locate `Segment` (0x18538067)
+    let mut seg_range: Option<(usize, usize)> = None;
+    while pos < buf.len() && elems < 32 {
+        elems += 1;
+        let (id, after_id) = read_ebml_id(buf, pos)?;
+        let (size_opt, data_start) = read_ebml_size(buf, after_id)?;
+        let data_end = match size_opt {
+            Some(sz) => data_start.saturating_add(sz.min(buf.len() as u64) as usize).min(buf.len()),
+            None => buf.len(),
+        };
+        if id == 0x1853_8067 {
+            seg_range = Some((data_start, data_end));
+            break;
+        }
+        if data_end <= pos {
+            break;
+        }
+        pos = data_end;
+    }
+    let (seg_start, seg_end) = seg_range?;
+
+    // Walk `Segment` children to locate `Tracks` (0x1654AE6B)
+    let mut spos = seg_start;
+    let mut tracks_range: Option<(usize, usize)> = None;
+    while spos < seg_end && elems < 256 {
+        elems += 1;
+        let Some((id, after_id)) = read_ebml_id(buf, spos) else {
+            break;
+        };
+        let Some((size_opt, data_start)) = read_ebml_size(buf, after_id) else {
+            break;
+        };
+        let data_end = match size_opt {
+            Some(sz) => {
+                if sz > (seg_end - data_start) as u64 {
+                    if id == 0x1654_AE6B {
+                        seg_end
+                    } else {
+                        break;
+                    }
+                } else {
+                    data_start + sz as usize
+                }
+            }
+            None => seg_end,
+        };
+        if id == 0x1654_AE6B {
+            tracks_range = Some((data_start, data_end));
+            break;
+        }
+        // Stop once we reach media clusters
+        if id == 0x1F43_B675 || data_end <= spos {
+            break;
+        }
+        spos = data_end;
+    }
+    let (tracks_start, tracks_end) = tracks_range?;
+
+    // Walk `Tracks` -> `TrackEntry` (0xAE)
+    let mut tpos = tracks_start;
+    while tpos < tracks_end && elems < 512 {
+        elems += 1;
+        let Some((id, after_id)) = read_ebml_id(buf, tpos) else {
+            break;
+        };
+        let Some((size_opt, data_start)) = read_ebml_size(buf, after_id) else {
+            break;
+        };
+        let data_end = match size_opt {
+            Some(sz) => data_start.saturating_add(sz.min(tracks_end as u64) as usize).min(tracks_end),
+            None => tracks_end,
+        };
+        if id == 0xAE {
+            let mut track_type: Option<u64> = None;
+            let mut is_opus = false;
+            let mut sr: Option<i64> = None;
+            let mut out_sr: Option<i64> = None;
+
+            let mut epos = data_start;
+            while epos < data_end && elems < 512 {
+                elems += 1;
+                let Some((eid, ea)) = read_ebml_id(buf, epos) else {
+                    break;
+                };
+                let Some((esz_opt, edata)) = read_ebml_size(buf, ea) else {
+                    break;
+                };
+                let eend = match esz_opt {
+                    Some(sz) => edata.saturating_add(sz.min(data_end as u64) as usize).min(data_end),
+                    None => data_end,
+                };
+                match eid {
+                    0x83 => {
+                        track_type = read_ebml_uint(&buf[edata..eend]);
+                    }
+                    0x86 => {
+                        is_opus = &buf[edata..eend] == b"A_OPUS";
+                    }
+                    0xE1 => {
+                        let mut apos = edata;
+                        while apos < eend && elems < 512 {
+                            elems += 1;
+                            let Some((aid, aa)) = read_ebml_id(buf, apos) else {
+                                break;
+                            };
+                            let Some((asz_opt, adata)) = read_ebml_size(buf, aa) else {
+                                break;
+                            };
+                            let aend = match asz_opt {
+                                Some(sz) => adata.saturating_add(sz.min(eend as u64) as usize).min(eend),
+                                None => eend,
+                            };
+                            if aid == 0xB5 {
+                                if let Some(v) = read_ebml_float(&buf[adata..aend]).filter(|f| f.is_finite()) {
+                                    let hz = v.round() as i64;
+                                    if is_valid_audio_sr(hz) {
+                                        sr = Some(hz);
+                                    }
+                                }
+                            } else if aid == 0x78B5 {
+                                if let Some(v) = read_ebml_float(&buf[adata..aend]).filter(|f| f.is_finite()) {
+                                    let hz = v.round() as i64;
+                                    if is_valid_audio_sr(hz) {
+                                        out_sr = Some(hz);
+                                    }
+                                }
+                            }
+                            if aend <= apos {
+                                break;
+                            }
+                            apos = aend;
+                        }
+                    }
+                    _ => {}
+                }
+                if eend <= epos {
+                    break;
+                }
+                epos = eend;
+            }
+
+            if track_type == Some(2) {
+                if let Some(hz) = out_sr.or(sr).or(if is_opus { Some(48_000) } else { None }) {
+                    return Some(hz);
+                }
+            }
+        }
+        if data_end <= tpos {
+            break;
+        }
+        tpos = data_end;
+    }
+    None
+}
+
+/// Bounded 64 KB header parser for Matroska / WebM containers (`.mkv`, `.webm`, `.mka`).
+pub(crate) fn probe_matroska_audio_sample_rate_quick(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; MKV_HEADER_PROBE_BYTES];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_matroska_audio_sr_from_slice(&buf)
+}
+
 /// Fast (<1ms) synchronous header & ReplayGain/R128 probe called BEFORE `mpv loadfile`.
 /// Skips embedded picture buffers so files with large cover art still parse instantaneously.
+/// Also handles video/MP4/MKV/WebM containers via bounded header parsers (never scanning full files).
 /// Returns both the native sample rate (preventing mid-playback `ao-reload` in IntegerMultiple
 /// upsampling mode) and embedded ReplayGain/R128 track tags (for 0ms Track-LUFS loudness gain).
 pub fn read_audio_preload_info_quick(path: &Path) -> AudioPreloadInfo {
-    let opts = ParseOptions::new().read_cover_art(false);
-    let tagged_opt = Probe::open(path)
-        .ok()
-        .and_then(|p| p.options(opts).guess_file_type().ok())
-        .and_then(|p| p.read().ok())
-        .or_else(|| Probe::open(path).ok().and_then(|p| p.options(opts).read().ok()));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Non-lofty video containers: handle MKV/WebM via bounded 64KB EBML probe and skip lofty on huge video streams
+    if matches!(ext.as_str(), "mkv" | "webm" | "mka") {
+        return AudioPreloadInfo {
+            sample_rate: probe_matroska_audio_sample_rate_quick(path),
+            replaygain_lufs: None,
+        };
+    }
+    if matches!(
+        ext.as_str(),
+        "avi" | "wmv" | "asf" | "ts" | "m2ts" | "mts" | "flv" | "vob" | "mpg" | "mpeg" | "rm" | "rmvb" | "divx"
+    ) {
+        return AudioPreloadInfo::default();
+    }
+
+    let is_mp4_family = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a" | "3gp" | "f4v");
+    let skip_lofty_large_mp4 = is_mp4_family
+        && ext != "m4a"
+        && std::fs::metadata(path)
+            .map(|m| m.len() > MAX_LOFTY_VIDEO_PROBE_BYTES)
+            .unwrap_or(false);
+
+    let tagged_opt = if skip_lofty_large_mp4 {
+        None
+    } else {
+        let opts = ParseOptions::new().read_cover_art(false);
+        Probe::open(path)
+            .ok()
+            .and_then(|p| p.options(opts).guess_file_type().ok())
+            .and_then(|p| p.read().ok())
+            .or_else(|| Probe::open(path).ok().and_then(|p| p.options(opts).read().ok()))
+    };
 
     let mut sample_rate = tagged_opt
         .as_ref()
         .and_then(|t| t.properties().sample_rate())
         .filter(|&sr| sr > 0)
         .map(|sr| sr as i64);
-    if sample_rate.is_none()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("opus"))
-            .unwrap_or(false)
-    {
+    if sample_rate.is_none() && ext == "opus" {
         sample_rate = Some(48_000);
+    }
+    if is_mp4_family {
+        // Prefer our bounded MP4 header probe over lofty's sample_rate (handles video MP4/MOV,
+        // Opus, QT v2 f64, and 16.16 fixed-point overflow on >= 88.2kHz tracks).
+        if let Some(mp4_sr) = probe_mp4_audio_sample_rate_quick(path) {
+            sample_rate = Some(mp4_sr);
+        }
     }
 
     let Some(tagged) = tagged_opt else {
@@ -798,5 +1371,139 @@ mod tests {
 
         let gray = make(120, 120, 120);
         assert!(extract_cover_accent_rgb(&gray).is_none(), "gray image must return None");
+    }
+
+    fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let sz = (8 + payload.len()) as u32;
+        let mut v = Vec::with_capacity(sz as usize);
+        v.extend_from_slice(&sz.to_be_bytes());
+        v.extend_from_slice(fourcc);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn build_synthetic_mp4(
+        sample_entry_fourcc: &[u8; 4],
+        mdhd_timescale: u32,
+        stsd_sr_16_16: u32,
+        qt_ver: u16,
+        qt_v2_sr_f64: Option<f64>,
+        mdat_padding_bytes: usize,
+    ) -> Vec<u8> {
+        // Video track (must be ignored by audio probe)
+        let mut v_hdlr = vec![0u8; 12];
+        v_hdlr[8..12].copy_from_slice(b"vide");
+        let mut v_mdhd = vec![0u8; 24];
+        v_mdhd[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let v_mdia = mp4_box(b"mdia", &[mp4_box(b"hdlr", &v_hdlr), mp4_box(b"mdhd", &v_mdhd)].concat());
+        let v_trak = mp4_box(b"trak", &v_mdia);
+
+        // Audio track
+        let mut a_hdlr = vec![0u8; 12];
+        a_hdlr[8..12].copy_from_slice(b"soun");
+        let mut a_mdhd = vec![0u8; 24];
+        a_mdhd[12..16].copy_from_slice(&mdhd_timescale.to_be_bytes());
+
+        let mut entry_payload = vec![0u8; 48];
+        entry_payload[8..10].copy_from_slice(&qt_ver.to_be_bytes());
+        entry_payload[24..28].copy_from_slice(&stsd_sr_16_16.to_be_bytes());
+        if let Some(f64_sr) = qt_v2_sr_f64 {
+            entry_payload[32..40].copy_from_slice(&f64_sr.to_be_bytes());
+        }
+        let sample_entry = mp4_box(sample_entry_fourcc, &entry_payload);
+        let mut stsd_payload = Vec::new();
+        stsd_payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        stsd_payload.extend_from_slice(&sample_entry);
+        let stsd = mp4_box(b"stsd", &stsd_payload);
+        let stbl = mp4_box(b"stbl", &stsd);
+        let minf = mp4_box(b"minf", &stbl);
+        let a_mdia = mp4_box(
+            b"mdia",
+            &[mp4_box(b"hdlr", &a_hdlr), mp4_box(b"mdhd", &a_mdhd), minf].concat(),
+        );
+        let a_trak = mp4_box(b"trak", &a_mdia);
+
+        let moov = mp4_box(b"moov", &[v_trak, a_trak].concat());
+        let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+        let mdat = mp4_box(b"mdat", &vec![0u8; mdat_padding_bytes]);
+        // Place `moov` AFTER `mdat` (non-faststart video file) to verify O(1) seek over `mdat`
+        [ftyp, mdat, moov].concat()
+    }
+
+    fn ebml_elem(id_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id_bytes);
+        let len = payload.len();
+        if len < 127 {
+            out.push(0x80 | (len as u8));
+        } else {
+            assert!(len < 16_383);
+            out.push(0x40 | ((len >> 8) as u8));
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn quick_preload_probes_mp4_mov_and_mkv_webm_video_audio_rates() {
+        let dir = std::env::temp_dir().join(format!("sp_meta_probe_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Video + 48 kHz AAC MP4 with moov after 2 MB mdat
+        let mp4_48 = dir.join("video_48k.mp4");
+        std::fs::write(&mp4_48, build_synthetic_mp4(b"mp4a", 48_000, 48_000 << 16, 0, None, 2 * 1024 * 1024)).unwrap();
+        let t0 = std::time::Instant::now();
+        let info_48 = read_audio_preload_info_quick(&mp4_48);
+        assert_eq!(info_48.sample_rate, Some(48_000));
+        assert!(t0.elapsed().as_millis() < 50, "MP4 probe should be fast, took {:?}", t0.elapsed());
+
+        // 2. High-rate 96 kHz MP4 (16.16 fixed-point wraps to 96000 & 0xFFFF = 30464 -> recovers from mdhd.timescale)
+        let mp4_96 = dir.join("audio_96k.mp4");
+        std::fs::write(&mp4_96, build_synthetic_mp4(b"mp4a", 96_000, (96_000 & 0xFFFF) << 16, 0, None, 1024)).unwrap();
+        assert_eq!(read_audio_preload_info_quick(&mp4_96).sample_rate, Some(96_000));
+
+        // 3. QuickTime MOV Sound Sample Description v2 (192 kHz IEEE-754 f64)
+        let mov_192 = dir.join("pcm_192k.mov");
+        std::fs::write(&mov_192, build_synthetic_mp4(b"lpcm", 192_000, 0x0001_0000, 2, Some(192_000.0), 512)).unwrap();
+        assert_eq!(read_audio_preload_info_quick(&mov_192).sample_rate, Some(192_000));
+
+        // 4. Opus in MP4 always decodes at 48 kHz
+        let mp4_opus = dir.join("opus.mp4");
+        std::fs::write(&mp4_opus, build_synthetic_mp4(b"Opus", 48_000, 0, 0, None, 256)).unwrap();
+        assert_eq!(read_audio_preload_info_quick(&mp4_opus).sample_rate, Some(48_000));
+
+        // 5. MKV with video track + 44.1 kHz audio track (OutputSamplingFrequency = 88.2 kHz takes precedence)
+        let mkv = dir.join("video_88k.mkv");
+        let vid_track = ebml_elem(&[0xAE], &ebml_elem(&[0x83], &[1])); // TrackType = 1 (video)
+        let aud_elem = ebml_elem(
+            &[0xE1],
+            &[
+                ebml_elem(&[0xB5], &44_100.0_f32.to_be_bytes()),
+                ebml_elem(&[0x78, 0xB5], &88_200.0_f64.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let aud_track = ebml_elem(&[0xAE], &[ebml_elem(&[0x83], &[2]), aud_elem].concat());
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &[vid_track, aud_track].concat());
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &[0x00; 16]);
+        let seg = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &[info, tracks].concat());
+        let ebml_hdr = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        std::fs::write(&mkv, [ebml_hdr.clone(), seg].concat()).unwrap();
+        assert_eq!(read_audio_preload_info_quick(&mkv).sample_rate, Some(88_200));
+
+        // 6. WebM with A_OPUS audio track and omitted SamplingFrequency -> 48 kHz
+        let webm = dir.join("clip_opus.webm");
+        let opus_track = ebml_elem(
+            &[0xAE],
+            &[ebml_elem(&[0x83], &[2]), ebml_elem(&[0x86], b"A_OPUS")].concat(),
+        );
+        let tracks2 = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &opus_track);
+        let seg2 = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &tracks2);
+        std::fs::write(&webm, [ebml_hdr, seg2].concat()).unwrap();
+        assert_eq!(read_audio_preload_info_quick(&webm).sample_rate, Some(48_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

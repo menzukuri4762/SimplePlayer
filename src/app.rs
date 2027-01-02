@@ -20,11 +20,13 @@ use crate::mpv_ffi::MpvApi;
 use crate::player::{
     describe_audio_sample_fmt, describe_channels, describe_hdr_transfer,
     describe_pixel_format_bits, format_aspect_ratio, format_bitrate_bps, format_duration_detail,
-    format_file_size, Player, PlayerNotification, WM_APP_MPV_RENDER, WM_APP_MPV_WAKEUP,
+    format_file_size, AoReloadPolicy, Player, PlayerNotification, WM_APP_MPV_RENDER,
+    WM_APP_MPV_WAKEUP,
 };
 use crate::playlist::{classify_path, is_animated_image_ext, is_subtitle_path, MediaKind, Playlist};
 use crate::silence::{
-    compute_track_lufs_gain_db, SilenceBounds, SilenceCacheKey, SilenceWorker, WM_APP_SILENCE_READY,
+    compute_track_lufs_gain_db, resolve_quick_rg_track_lufs, SilenceBounds, SilenceCacheKey,
+    SilenceWorker, WM_APP_SILENCE_READY,
 };
 use crate::smtc::{
     SmtcController, SMTC_CMD_NEXT, SMTC_CMD_PAUSE, SMTC_CMD_PLAY, SMTC_CMD_PREV, SMTC_CMD_STOP,
@@ -258,11 +260,42 @@ struct SleepTimerRuntime {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MicroFadeKind {
+pub(crate) enum MicroFadeKind {
     FadeOutPause,
     FadeInResume,
     FadeOutMute,
     FadeInUnmute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MicroFadeCancelMode {
+    /// Same-track interruption: commit pending FadeOutPause / FadeOutMute target state and restore volume.
+    CommitAndRestore,
+    /// Track switch / new file load: preserve FadeOutMute onto the next track, but do not pause the next track.
+    TrackChange,
+    /// Engine shutdown: discard without mutating mpv state.
+    Discard,
+}
+
+/// Resolves `(commit_pause, commit_mute, restore_volume)` when interrupting an active micro-fade.
+pub(crate) fn resolve_micro_fade_cancel(
+    kind: MicroFadeKind,
+    mode: MicroFadeCancelMode,
+) -> (bool, bool, bool) {
+    match mode {
+        MicroFadeCancelMode::CommitAndRestore => match kind {
+            MicroFadeKind::FadeOutPause => (true, false, true),
+            MicroFadeKind::FadeOutMute => (false, true, true),
+            MicroFadeKind::FadeInResume | MicroFadeKind::FadeInUnmute => (false, false, true),
+        },
+        MicroFadeCancelMode::TrackChange => match kind {
+            MicroFadeKind::FadeOutMute => (false, true, true),
+            MicroFadeKind::FadeOutPause
+            | MicroFadeKind::FadeInResume
+            | MicroFadeKind::FadeInUnmute => (false, false, true),
+        },
+        MicroFadeCancelMode::Discard => (false, false, false),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -668,7 +701,7 @@ impl App {
     }
 
     fn finish_sleep_timer_pause(&mut self) {
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         if let Some(p) = self.player.as_mut() {
             if p.state.loaded && !p.state.is_still_image && !p.state.paused {
                 p.set_paused(true);
@@ -761,22 +794,29 @@ impl App {
                 {
                     let fade_sec = self.config.sleep_timer_fade_sec.clamp(5, 120) as f64;
                     if rem_sec <= fade_sec {
-                        self.cancel_audio_micro_fade(true);
-                        let orig = if let Some(v) = st_copy.fade_origin_vol {
-                            v
-                        } else {
-                            let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
-                            if let Some(st) = self.sleep_timer.as_mut() {
-                                st.fade_origin_vol = Some(cur);
-                            }
-                            cur
-                        };
-                        let target_v = compute_sleep_fade_volume(orig, rem_sec, fade_sec);
-                        let max_v = self.config.volume_max;
-                        if let Some(p) = self.player.as_mut() {
-                            if (p.state.volume - target_v).abs() >= 0.2 {
-                                p.set_volume_preserve_mute(target_v, max_v);
-                                self.ui.anim.vol_display.set_target(target_v as f32);
+                        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
+                        let still_audible = self
+                            .player
+                            .as_ref()
+                            .map(|p| !p.state.paused && !p.state.muted)
+                            .unwrap_or(false);
+                        if still_audible {
+                            let orig = if let Some(v) = st_copy.fade_origin_vol {
+                                v
+                            } else {
+                                let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
+                                if let Some(st) = self.sleep_timer.as_mut() {
+                                    st.fade_origin_vol = Some(cur);
+                                }
+                                cur
+                            };
+                            let target_v = compute_sleep_fade_volume(orig, rem_sec, fade_sec);
+                            let max_v = self.config.volume_max;
+                            if let Some(p) = self.player.as_mut() {
+                                if (p.state.volume - target_v).abs() >= 0.2 {
+                                    p.set_volume_preserve_mute(target_v, max_v);
+                                    self.ui.anim.vol_display.set_target(target_v as f32);
+                                }
                             }
                         }
                     }
@@ -862,22 +902,29 @@ impl App {
                 }
                 let eff_fade = compute_track_end_fade_sec(self.config.sleep_timer_fade_sec, eff_end);
                 if track_rem <= eff_fade {
-                    self.cancel_audio_micro_fade(true);
-                    let orig = if let Some(v) = st_copy.fade_origin_vol {
-                        v
-                    } else {
-                        let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
-                        if let Some(st) = self.sleep_timer.as_mut() {
-                            st.fade_origin_vol = Some(cur);
-                        }
-                        cur
-                    };
-                    let target_v = compute_sleep_fade_volume(orig, track_rem, eff_fade);
-                    let max_v = self.config.volume_max;
-                    if let Some(p) = self.player.as_mut() {
-                        if (p.state.volume - target_v).abs() >= 0.2 {
-                            p.set_volume_preserve_mute(target_v, max_v);
-                            self.ui.anim.vol_display.set_target(target_v as f32);
+                    self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
+                    let still_audible = self
+                        .player
+                        .as_ref()
+                        .map(|p| !p.state.paused && !p.state.muted)
+                        .unwrap_or(false);
+                    if still_audible {
+                        let orig = if let Some(v) = st_copy.fade_origin_vol {
+                            v
+                        } else {
+                            let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
+                            if let Some(st) = self.sleep_timer.as_mut() {
+                                st.fade_origin_vol = Some(cur);
+                            }
+                            cur
+                        };
+                        let target_v = compute_sleep_fade_volume(orig, track_rem, eff_fade);
+                        let max_v = self.config.volume_max;
+                        if let Some(p) = self.player.as_mut() {
+                            if (p.state.volume - target_v).abs() >= 0.2 {
+                                p.set_volume_preserve_mute(target_v, max_v);
+                                self.ui.anim.vol_display.set_target(target_v as f32);
+                            }
                         }
                     }
                 }
@@ -973,23 +1020,26 @@ impl App {
             return None;
         }
 
-        // 2. If Track-LUFS is wanted, use <1ms embedded ReplayGain / R128 tag if present
+        // 2. If Track-LUFS is wanted, use <1ms embedded ReplayGain / R128 tag if present.
+        // If REPLAYGAIN_TRACK_PEAK is missing and limiter is OFF with a positive boost, clamp initial
+        // gain to <= 0 dB to avoid unverified clipping and measure exact peak asynchronously.
         if want_loudness {
             if let Some((rg_lufs, rg_peak)) = quick_rg {
-                if want_silence {
-                    let _ = sw.request(gen, key, true);
-                }
-                self.prefetch_next_track_silence();
-                return Some(compute_track_lufs_gain_db(
+                let (init_gain, needs_peak_scan) = resolve_quick_rg_track_lufs(
                     rg_lufs,
                     rg_peak,
                     self.config.loudness_target_lufs as f64,
                     self.config.audio_limiter_enabled,
-                ));
+                );
+                if want_silence || needs_peak_scan {
+                    let _ = sw.request(gen, key, true);
+                }
+                self.prefetch_next_track_silence();
+                return Some(init_gain);
             }
-            // 3. First-time untagged track: give cold-launched SilenceWorker up to 650ms (350ms warm)
-            // so Track-LUFS gain is known at sample 0 without mid-playback adjustment.
-            let wait_ms = if cold_start { 650 } else { 350 };
+            // 3. First-time untagged track: keep main-thread wait short (<= 50ms) so UI remains
+            // immediately responsive after ShowWindow; late results apply seamlessly via WM_APP_SILENCE_READY.
+            let wait_ms = if cold_start { 50 } else { 40 };
             if let Some(bounds) = sw.request_and_wait_bounded(gen, key, wait_ms) {
                 self.active_silence_bounds = Some(bounds);
                 self.prefetch_next_track_silence();
@@ -1325,8 +1375,27 @@ impl App {
         }
     }
 
+    fn effective_track_start_sec(&self) -> f64 {
+        let is_audio = self
+            .player
+            .as_ref()
+            .map(|p| p.state.media_kind == MediaKind::Audio)
+            .unwrap_or(false);
+        if self.config.skip_silence_enabled && is_audio {
+            self.active_silence_bounds
+                .and_then(|b| b.trim_start)
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
     fn mark_manual_seek(&mut self, approx_target_sec: Option<f64>) {
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
+        if let Some(p) = self.player.as_mut() {
+            p.disarm_initial_ao_reload_rewind();
+        }
         self.silence_head_applied = true;
         if let (Some(target), Some(te)) = (
             approx_target_sec,
@@ -1368,17 +1437,15 @@ impl App {
         }
         if self.config.loop_mode == LoopMode::All {
             if self.playlist.items.len() > 1 {
-                self.next_file();
+                self.next_file_continuous();
             } else if let Some(p) = self.player.as_mut() {
                 if from_tail_silence {
                     let start_pos = self
                         .active_silence_bounds
                         .and_then(|b| b.trim_start)
                         .unwrap_or(0.0);
-                    if let Some(p) = self.player.as_mut() {
-                        p.seek_absolute(start_pos);
-                        p.set_paused(false);
-                    }
+                    p.seek_absolute(start_pos);
+                    p.set_paused(false);
                 } else {
                     p.restart_from_start();
                 }
@@ -1386,11 +1453,12 @@ impl App {
             return false;
         }
         if self.config.end_action == EndAction::NextFile && self.playlist.has_next() {
-            self.next_file();
+            self.next_file_continuous();
             return false;
         }
-        if from_tail_silence {
-            if let Some(p) = self.player.as_mut() {
+        if let Some(p) = self.player.as_mut() {
+            p.set_audio_wait_open(Player::AUDIO_WAIT_OPEN_COLD);
+            if from_tail_silence {
                 p.set_paused(true);
             }
         }
@@ -1398,23 +1466,40 @@ impl App {
         true
     }
 
-    fn cancel_audio_micro_fade(&mut self, restore_volume: bool) {
-        if let Some(fade) = self.audio_micro_fade.take() {
-            let max_v = self.config.volume_max;
-            if let Some(p) = self.player.as_mut() {
-                if restore_volume && !p.is_volume_locked_100() {
-                    let v = fade.restore_vol.clamp(0.0, max_v);
-                    p.set_micro_fade_volume(false, v, max_v);
-                    self.ui.anim.vol_display.set_target(v as f32);
-                } else {
-                    p.set_micro_fade_volume(false, p.state.volume, max_v);
-                }
+    fn cancel_audio_micro_fade(&mut self, mode: MicroFadeCancelMode) {
+        let Some(fade) = self.audio_micro_fade.take() else {
+            return;
+        };
+        let max_v = self.config.volume_max;
+        let (commit_pause, commit_mute, restore_vol) = resolve_micro_fade_cancel(fade.kind, mode);
+        if let Some(p) = self.player.as_mut() {
+            if commit_pause && !p.state.paused {
+                p.set_paused(true);
             }
+            if commit_mute && !p.state.muted {
+                p.set_mute(true);
+            }
+            if restore_vol && !p.is_volume_locked_100() {
+                let v = fade.restore_vol.clamp(0.0, max_v);
+                p.set_micro_fade_volume(false, v, max_v);
+                self.ui.anim.vol_display.set_target(v as f32);
+            } else {
+                p.set_micro_fade_volume(false, p.state.volume, max_v);
+            }
+        }
+        if commit_mute {
+            self.config.muted = true;
+        }
+        if commit_pause || commit_mute {
+            self.update_vis_timer();
+            self.sync_smtc();
+            self.dirty_main = true;
         }
     }
 
     fn apply_audio_volume_lock(&mut self, lock_100: bool, warn_if_boost: bool) {
-        let micro_orig = self.audio_micro_fade.take().map(|f| f.restore_vol);
+        let micro_orig = self.audio_micro_fade.map(|f| f.restore_vol);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         if lock_100 {
             self.release_hold_speed();
             let newly_locked = self.saved_pre_lock_volume.is_none();
@@ -1426,9 +1511,6 @@ impl App {
             let mut paused_for_safety = false;
             if let Some(p) = self.player.as_mut() {
                 let eff_max = self.config.volume_max.max(100.0);
-                if let Some(mv) = micro_orig {
-                    p.set_micro_fade_volume(false, mv.clamp(0.0, eff_max), eff_max);
-                }
                 let prev_vol = micro_orig.or(sleep_orig).unwrap_or(p.state.volume);
                 let prev_muted = p.state.muted;
                 if newly_locked {
@@ -1467,11 +1549,6 @@ impl App {
                 p.set_mute(orig_muted);
             }
             self.ui.anim.vol_display.set_target(restore_vol as f32);
-        } else if let Some(mv) = micro_orig {
-            let max_v = self.config.volume_max;
-            if let Some(p) = self.player.as_mut() {
-                p.set_micro_fade_volume(false, mv.clamp(0.0, max_v), max_v);
-            }
         }
     }
 
@@ -1488,9 +1565,22 @@ impl App {
     }
 
     fn sync_audio_pipeline_live(&mut self, allow_ao_reload: bool, warn_on_vol_lock: bool) {
+        let policy = if allow_ao_reload {
+            AoReloadPolicy::ReloadKeepPosition
+        } else {
+            AoReloadPolicy::NoReload
+        };
+        self.sync_audio_pipeline_with_policy(policy, warn_on_vol_lock);
+    }
+
+    fn sync_audio_pipeline_with_policy(
+        &mut self,
+        reload_policy: AoReloadPolicy,
+        warn_on_vol_lock: bool,
+    ) {
         let was_speed_locked = self.is_audio_speed_locked();
         let outcome = if let Some(p) = self.player.as_mut() {
-            Some(p.sync_audio_pipeline(&self.config, allow_ao_reload))
+            Some(p.sync_audio_pipeline(&self.config, reload_policy))
         } else {
             None
         };
@@ -1585,7 +1675,7 @@ impl App {
         let max_v = self.config.volume_max;
         let cfg_vol = self.config.volume.clamp(0.0, max_v);
         let cfg_muted = self.config.muted;
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         let is_track_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs;
         if let Some(p) = self.player.as_mut() {
             p.reset_audio_fallbacks();
@@ -4344,8 +4434,12 @@ impl App {
     }
 
     fn load_current_file(&mut self, path: &Path) {
+        self.load_current_file_ex(path, false);
+    }
+
+    fn load_current_file_ex(&mut self, path: &Path, continuous_auto_advance: bool) {
         self.release_hold_speed();
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::TrackChange);
         self.snap_zoom_pan_anim(0.0, 0.0, 0.0);
         self.pan_vel_x = 0.0;
         self.pan_vel_y = 0.0;
@@ -4481,9 +4575,9 @@ impl App {
         let was_loaded = self.is_loaded();
         self.active_still_image = None;
         self.image_gen += 1;
-        // Single <1ms header probe reads both native sample rate (for glitch-free IntegerMultiple
-        // upsampling without mid-playback `ao-reload`) and ReplayGain/R128 track gain tags.
-        let preload = if kind == MediaKind::Audio {
+        // Single <1ms header probe reads both native sample rate (for glitch-free upsampling without
+        // mid-playback `ao-reload`) and ReplayGain/R128 track gain tags across audio AND video containers.
+        let preload = if kind != MediaKind::Image {
             read_audio_preload_info_quick(path)
         } else {
             Default::default()
@@ -4493,7 +4587,13 @@ impl App {
         let pre_outcome = if let Some(p) = self.player.as_mut() {
             self.video_frame_valid = false;
             self.res.invalidate_canvas();
-            Some(p.load_file_with_config(path, &self.config, initial_lufs_gain, preload.sample_rate))
+            Some(p.load_file_with_config(
+                path,
+                &self.config,
+                initial_lufs_gain,
+                preload.sample_rate,
+                continuous_auto_advance,
+            ))
         } else {
             None
         };
@@ -4891,6 +4991,10 @@ impl App {
             && !self.is_still_image()
             && !self.in_audio_layout()
             && !self.is_audio_speed_locked()
+            && !matches!(
+                self.audio_micro_fade,
+                Some(f) if f.kind == MicroFadeKind::FadeOutPause
+            )
             && self
                 .player
                 .as_ref()
@@ -4902,6 +5006,7 @@ impl App {
         if !self.can_engage_hold_speed() || self.ui.hold_speed_active {
             return;
         }
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         let cur = self.player.as_ref().map(|p| p.state.speed).unwrap_or(1.0);
         let rate = self.config.hold_speed_rate.clamp(1.25, 4.0);
         self.hold_speed_origin = Some(cur);
@@ -4958,7 +5063,7 @@ impl App {
     fn toggle_play_pause_with_fade(&mut self) {
         self.release_hold_speed();
         if !self.should_use_audio_micro_fade() {
-            self.cancel_audio_micro_fade(true);
+            self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
             if let Some(p) = self.player.as_mut() {
                 p.toggle_pause();
             }
@@ -4994,7 +5099,7 @@ impl App {
                 self.ensure_anim_timer();
                 return;
             }
-            self.cancel_audio_micro_fade(true);
+            self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         }
         let (paused, eof, muted, cur_vol) = match self.player.as_ref() {
             Some(p) => (p.state.paused, p.state.eof_reached, p.state.muted, p.state.volume),
@@ -5059,7 +5164,7 @@ impl App {
             .map(|p| !p.state.paused && !p.state.eof_reached)
             .unwrap_or(false);
         if !self.should_use_audio_micro_fade() || !playing {
-            self.cancel_audio_micro_fade(true);
+            self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
             let muted = if let Some(p) = self.player.as_mut() {
                 p.toggle_mute();
                 p.state.muted
@@ -5101,7 +5206,31 @@ impl App {
                 self.ensure_anim_timer();
                 return;
             }
-            self.cancel_audio_micro_fade(true);
+            self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
+            // If committing FadeOutPause just paused playback, toggle mute immediately without starting a fade
+            let still_playing = self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false);
+            if !still_playing {
+                let muted = if let Some(p) = self.player.as_mut() {
+                    p.toggle_mute();
+                    p.state.muted
+                } else {
+                    false
+                };
+                self.config.muted = muted;
+                self.schedule_config_save();
+                self.update_vis_timer();
+                self.show_toast(if muted {
+                    self.t("ミュート", "Muted")
+                } else {
+                    self.t("ミュート解除", "Unmuted")
+                });
+                self.sync_floating_geometry_and_draw();
+                return;
+            }
         }
         let (was_muted, cur_vol) = match self.player.as_ref() {
             Some(p) => (p.state.muted, p.state.volume),
@@ -5569,6 +5698,7 @@ impl App {
                     ));
                     return;
                 }
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.release_hold_speed();
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(step)).unwrap_or(1.0);
@@ -5584,6 +5714,7 @@ impl App {
                     ));
                     return;
                 }
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.release_hold_speed();
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(-step)).unwrap_or(1.0);
@@ -5592,6 +5723,7 @@ impl App {
                 self.sync_floating_geometry_and_draw();
             }
             Action::SpeedReset => {
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.release_hold_speed();
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(1.0);
@@ -5686,7 +5818,7 @@ impl App {
             ));
             return;
         }
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         let max_v = self.config.volume_max;
         let (vol, muted) = if let Some(p) = self.player.as_mut() {
             let next = p.state.volume + delta;
@@ -5720,6 +5852,13 @@ impl App {
             self.load_current_file(&p);
         } else {
             self.show_toast(self.t("最後のファイルです", "Last file in folder"));
+        }
+    }
+
+    fn next_file_continuous(&mut self) {
+        let wrap = self.config.loop_mode == LoopMode::All;
+        if let Some(p) = self.playlist.move_next_wrap(wrap).cloned() {
+            self.load_current_file_ex(&p, true);
         }
     }
 
@@ -7489,6 +7628,7 @@ impl App {
                     ));
                     return;
                 }
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.release_hold_speed();
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(sp);
@@ -8702,7 +8842,7 @@ impl App {
                 self.config.audio_micro_fade = !self.config.audio_micro_fade;
                 self.ui.anim.set_toggle_target(26, self.config.audio_micro_fade);
                 if !self.config.audio_micro_fade {
-                    self.cancel_audio_micro_fade(true);
+                    self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 }
                 self.schedule_config_save();
                 self.draw_settings();
@@ -9387,12 +9527,13 @@ impl App {
                 self.ensure_anim_timer();
             }
             HitId::SetVolMax(max_v) => {
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.config.volume_max = max_v as f64;
                 self.ui.anim.seg_pos[3].set_target(match max_v { 100 => 0.0, 150 => 1.0, _ => 2.0 });
                 if let Some(p) = self.player.as_mut() {
                     p.set_volume_max(max_v as f64);
                     if p.state.volume > max_v as f64 {
-                        p.set_volume(max_v as f64, max_v as f64);
+                        p.set_volume_preserve_mute(max_v as f64, max_v as f64);
                         self.config.volume = max_v as f64;
                         self.ui.anim.vol_display.set_target(max_v as f32);
                     }
@@ -9976,6 +10117,7 @@ impl App {
                     ));
                     return;
                 }
+                self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                 self.release_hold_speed();
                 let presets = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                 let cur = self.playback().speed;
@@ -10109,7 +10251,7 @@ impl App {
         if self.is_audio_volume_locked() {
             return;
         }
-        self.cancel_audio_micro_fade(true);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
         let r = self.ui.volume_bar_rect;
         let frac = if r.h > r.w {
             if r.h <= 1.0 { return; }
@@ -10394,7 +10536,7 @@ impl App {
                 }
                 0xB2 => {
                     // VK_MEDIA_STOP
-                    self.cancel_audio_micro_fade(true);
+                    self.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                     if self.is_still_image() {
                         self.stop_slideshow();
                         self.sync_floating_geometry_and_draw();
@@ -10557,7 +10699,11 @@ impl App {
                         }
                     }
                     self.update_vis_timer();
-                    self.sync_audio_pipeline_live(true, true);
+                    let eff_start = self.effective_track_start_sec();
+                    self.sync_audio_pipeline_with_policy(
+                        AoReloadPolicy::ReloadInitialStart { effective_start: eff_start },
+                        true,
+                    );
                     self.try_apply_leading_silence_skip();
                     if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
                         self.dirty_settings = true;
@@ -10565,7 +10711,11 @@ impl App {
                     self.refresh_media_info_if_open();
                 }
                 PlayerNotification::AudioReconfig => {
-                    self.sync_audio_pipeline_live(true, true);
+                    let eff_start = self.effective_track_start_sec();
+                    self.sync_audio_pipeline_with_policy(
+                        AoReloadPolicy::ReloadInitialStart { effective_start: eff_start },
+                        true,
+                    );
                     if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
                         self.dirty_settings = true;
                     }
@@ -10807,7 +10957,7 @@ impl App {
     /// Explicitly terminates libmpv, timers, GPU/DComp surfaces, and workers BEFORE DestroyWindow!
     fn shutdown_engines(&mut self) {
         self.release_hold_speed();
-        self.cancel_audio_micro_fade(false);
+        self.cancel_audio_micro_fade(MicroFadeCancelMode::Discard);
         self.updater.cancel_and_shutdown();
         self.stop_slideshow();
         self.smtc = None;
@@ -12006,7 +12156,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 }
                 SMTC_CMD_STOP => {
-                    a.cancel_audio_micro_fade(true);
+                    a.cancel_audio_micro_fade(MicroFadeCancelMode::CommitAndRestore);
                     if let Some(p) = a.player.as_mut() {
                         if !p.state.paused {
                             p.toggle_pause();
@@ -14440,5 +14590,46 @@ mod sleep_timer_tests {
         // Zooming back to fit (0.0) cleanly centers pan at (0, 0)
         let (z0, px0, py0) = compute_cursor_zoom_pan(1.0, 0.0, px1, py1, 0.25, -0.25);
         assert_eq!((z0, px0, py0), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn micro_fade_cancel_commits_pending_pause_and_mute_consistently() {
+        // Same-track interruption commits pending FadeOutPause / FadeOutMute and restores volume
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutPause, MicroFadeCancelMode::CommitAndRestore),
+            (true, false, true)
+        );
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutMute, MicroFadeCancelMode::CommitAndRestore),
+            (false, true, true)
+        );
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeInResume, MicroFadeCancelMode::CommitAndRestore),
+            (false, false, true)
+        );
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeInUnmute, MicroFadeCancelMode::CommitAndRestore),
+            (false, false, true)
+        );
+
+        // Track change preserves pending mute onto the new track, but does NOT pause the new track
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutPause, MicroFadeCancelMode::TrackChange),
+            (false, false, true)
+        );
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutMute, MicroFadeCancelMode::TrackChange),
+            (false, true, true)
+        );
+
+        // Shutdown discards without mutating player state
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutPause, MicroFadeCancelMode::Discard),
+            (false, false, false)
+        );
+        assert_eq!(
+            resolve_micro_fade_cancel(MicroFadeKind::FadeOutMute, MicroFadeCancelMode::Discard),
+            (false, false, false)
+        );
     }
 }

@@ -7128,10 +7128,21 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
+        let rg_disabled = if bp_on {
+            bp_reason
+        } else if norm_mode != LoudnessNormMode::Off {
+            Some(tr(
+                lang,
+                "音量正規化が有効なため無効（二重適用防止）",
+                "Disabled while Loudness Norm is active",
+            ))
+        } else {
+            None
+        };
         y = self.draw_segmented_row_ex(
             20, x, row_w, y, tr(lang, "ReplayGain", "ReplayGain"),
             tr(lang, "ファイルに埋め込まれた音量タグ（トラック／アルバム）を適用", "Apply embedded ReplayGain track or album tags"),
-            bp_reason, cfg.replaygain,
+            rg_disabled, cfg.replaygain,
             &[
                 (ReplayGainMode::Off, ReplayGainMode::Off.label(lang), HitId::SetReplayGain(ReplayGainMode::Off)),
                 (ReplayGainMode::Track, ReplayGainMode::Track.label(lang), HitId::SetReplayGain(ReplayGainMode::Track)),
@@ -12842,5 +12853,86 @@ mod ui_snapshot_tests {
             .collect();
         assert_eq!(band_hits.len(), EQ_MAX_BANDS, "All 24 PEQ bands must be clickable, got {:?}", band_hits);
         assert!(band_hits.contains(&0) && band_hits.contains(&23));
+    }
+
+    #[test]
+    fn replaygain_row_disabled_when_loudness_norm_active_and_restored_when_off() {
+        let mut cfg = AppConfig::default();
+        cfg.bit_perfect_mode = BitPerfectMode::Off;
+        cfg.replaygain = ReplayGainMode::Track;
+        cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
+
+        let mut c = OffscreenCanvas::new(
+            UiResources::new().unwrap(),
+            1120,
+            680,
+            1.0,
+            SceneKind::VideoCity,
+            cfg.ui_theme,
+            cfg.glass_style,
+        );
+
+        // 1. TrackLufs active -> ReplayGain row must be disabled (no SetReplayGain hitboxes) & show reason hint
+        let mut st = SettingsState::default();
+        st.open = true;
+        st.tab = SettingsTab::Audio;
+        st.scroll_y = 320.0;
+        st.scroll_target = 320.0;
+        c.blit_glass_window_opts(240.0, 60.0, 640.0, 560.0, 18.0, 3, false, None, |ctx, w, h, _| {
+            ctx.draw_settings_window(w, h, &cfg, "config.json", &mut st);
+        });
+        let rg_hits_on = st
+            .hits
+            .iter()
+            .filter(|hb| matches!(hb.id, HitId::SetReplayGain(_)))
+            .count();
+        assert_eq!(rg_hits_on, 0, "ReplayGain controls must be non-interactive when Loudness Norm is active");
+        assert!(
+            st.hover_hints
+                .iter()
+                .any(|(_, msg, is_warn)| *is_warn && msg.contains("音量正規化")),
+            "Expected Japanese disable reason hint for ReplayGain, got {:?}",
+            st.hover_hints
+        );
+        assert_eq!(cfg.replaygain, ReplayGainMode::Track, "cfg.replaygain value must be preserved");
+
+        // 2. Dynamic active + English UI -> disabled with English reason
+        cfg.ui_language = UiLanguage::English;
+        cfg.set_loudness_norm_mode(LoudnessNormMode::Dynamic);
+        let mut st_en = SettingsState::default();
+        st_en.open = true;
+        st_en.tab = SettingsTab::Audio;
+        st_en.scroll_y = 320.0;
+        st_en.scroll_target = 320.0;
+        c.blit_glass_window_opts(240.0, 60.0, 640.0, 560.0, 18.0, 3, false, None, |ctx, w, h, _| {
+            ctx.draw_settings_window(w, h, &cfg, "config.json", &mut st_en);
+        });
+        assert!(
+            !st_en.hits.iter().any(|hb| matches!(hb.id, HitId::SetReplayGain(_))),
+            "ReplayGain must remain disabled when Dynamic Loudness Norm is active"
+        );
+        assert!(
+            st_en.hover_hints
+                .iter()
+                .any(|(_, msg, is_warn)| *is_warn && msg.contains("Loudness Norm")),
+            "Expected English disable reason hint for ReplayGain"
+        );
+
+        // 3. Loudness Norm turned Off -> ReplayGain row becomes interactive again (3 segments)
+        cfg.set_loudness_norm_mode(LoudnessNormMode::Off);
+        let mut st_off = SettingsState::default();
+        st_off.open = true;
+        st_off.tab = SettingsTab::Audio;
+        st_off.scroll_y = 320.0;
+        st_off.scroll_target = 320.0;
+        c.blit_glass_window_opts(240.0, 60.0, 640.0, 560.0, 18.0, 3, false, None, |ctx, w, h, _| {
+            ctx.draw_settings_window(w, h, &cfg, "config.json", &mut st_off);
+        });
+        let rg_hits_off = st_off
+            .hits
+            .iter()
+            .filter(|hb| matches!(hb.id, HitId::SetReplayGain(_)))
+            .count();
+        assert_eq!(rg_hits_off, 3, "ReplayGain controls must re-enable when Loudness Norm is Off");
     }
 }

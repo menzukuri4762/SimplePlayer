@@ -77,6 +77,26 @@ pub fn compute_track_lufs_gain_db(
     gain.clamp(-18.0, 12.0)
 }
 
+/// Resolves initial Track-LUFS gain from fast embedded ReplayGain/R128 tags before playback.
+/// Returns `(initial_gain_db, needs_background_peak_scan)`.
+/// When `rg_peak` is missing, limiter is OFF, and the requested boost is positive (`> 0.0 dB`),
+/// clamps initial gain to `0.0 dB` to prevent unverified clipping and requests background
+/// `SilenceWorker` peak measurement so the peak-safe gain (`<= -0.5 - sample_peak_dbfs`) can be
+/// applied once ready.
+pub fn resolve_quick_rg_track_lufs(
+    rg_lufs: f64,
+    rg_peak: Option<f64>,
+    target_lufs: f64,
+    limiter_enabled: bool,
+) -> (f64, bool) {
+    let raw_gain = compute_track_lufs_gain_db(rg_lufs, rg_peak, target_lufs, limiter_enabled);
+    if !limiter_enabled && rg_peak.is_none() && raw_gain > 0.0 {
+        (0.0, true)
+    } else {
+        (raw_gain, false)
+    }
+}
+
 /// Streaming O(1)-memory silence scanner operating on 10 ms RMS windows.
 /// Tracks only the first and last audible window indices so mid-track rests are never cut
 /// and no large sample Vec needs to be allocated.
@@ -1108,6 +1128,27 @@ mod tests {
         // With limiter enabled, full +10 dB target boost is allowed (clamped to +12 dB)
         let g_lim = compute_track_lufs_gain_db(-24.0, Some(-2.0), -14.0, true);
         assert!((g_lim - 10.0).abs() < 0.05, "g_lim={:.2}", g_lim);
+
+        // Quick ReplayGain without REPLAYGAIN_TRACK_PEAK:
+        // 1. Limiter OFF + positive gain -> clamp initial gain to 0.0 dB & request background peak scan
+        let (init_pos, need_scan_pos) = resolve_quick_rg_track_lufs(-22.0, None, -14.0, false);
+        assert_eq!(init_pos, 0.0);
+        assert!(need_scan_pos, "positive boost without peak tag & limiter must request background peak scan");
+
+        // 2. Limiter OFF + negative gain (attenuation) -> safe immediately, no extra scan needed
+        let (init_neg, need_scan_neg) = resolve_quick_rg_track_lufs(-10.0, None, -14.0, false);
+        assert!((init_neg - (-4.0)).abs() < 0.05);
+        assert!(!need_scan_neg);
+
+        // 3. Limiter ON + positive gain without peak tag -> limiter protects peaks, no scan needed
+        let (init_lim, need_scan_lim) = resolve_quick_rg_track_lufs(-22.0, None, -14.0, true);
+        assert!((init_lim - 8.0).abs() < 0.05);
+        assert!(!need_scan_lim);
+
+        // 4. Limiter OFF + positive gain WITH peak tag -> peak-capped immediately, no scan needed
+        let (init_pk, need_scan_pk) = resolve_quick_rg_track_lufs(-22.0, Some(-2.0), -14.0, false);
+        assert!((init_pk - 1.5).abs() < 0.05);
+        assert!(!need_scan_pk);
     }
 
     #[test]
