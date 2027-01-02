@@ -15,7 +15,7 @@ use crate::image_viewer::{
     copy_still_image_to_clipboard, save_still_image_wic_transformed, DecodedStillImage,
     ImageCacheService, WM_APP_IMAGE_READY,
 };
-use crate::metadata::{read_audio_metadata, read_replaygain_track_quick, AudioMeta, DecodedImage};
+use crate::metadata::{read_audio_metadata, read_audio_preload_info_quick, AudioMeta, DecodedImage};
 use crate::mpv_ffi::MpvApi;
 use crate::player::{
     describe_audio_sample_fmt, describe_channels, describe_hdr_transfer,
@@ -922,9 +922,15 @@ impl App {
 
     /// Pre-load Track-LUFS & silence resolver called BEFORE `mpv loadfile`:
     /// - 0ms on cache hit (prefetched / replayed tracks)
-    /// - <1ms if file carries embedded ReplayGain / R128 track gain tags
-    /// - Bounded <=300ms fast scan for first-time untagged tracks so loudness applies from sample 0
-    fn prepare_preload_silence_and_lufs(&mut self, path: &Path, kind: MediaKind) -> Option<f64> {
+    /// - <1ms if file carries embedded ReplayGain / R128 track gain tags (already probed with sample rate)
+    /// - Bounded fast scan for first-time untagged tracks so loudness applies cleanly from sample 0
+    fn prepare_preload_silence_and_lufs(
+        &mut self,
+        path: &Path,
+        kind: MediaKind,
+        quick_rg: Option<(f64, Option<f64>)>,
+        cold_start: bool,
+    ) -> Option<f64> {
         self.silence_generation = self.silence_generation.wrapping_add(1);
         self.active_silence_bounds = None;
         self.silence_head_applied = false;
@@ -967,9 +973,9 @@ impl App {
             return None;
         }
 
-        // 2. If Track-LUFS is wanted, try <1ms embedded ReplayGain / R128 tag read first
+        // 2. If Track-LUFS is wanted, use <1ms embedded ReplayGain / R128 tag if present
         if want_loudness {
-            if let Some((rg_lufs, rg_peak)) = read_replaygain_track_quick(path) {
+            if let Some((rg_lufs, rg_peak)) = quick_rg {
                 if want_silence {
                     let _ = sw.request(gen, key, true);
                 }
@@ -981,8 +987,10 @@ impl App {
                     self.config.audio_limiter_enabled,
                 ));
             }
-            // 3. First-time untagged track: single deduplicated bounded wait (<=300ms) before loadfile
-            if let Some(bounds) = sw.request_and_wait_bounded(gen, key, 300) {
+            // 3. First-time untagged track: give cold-launched SilenceWorker up to 650ms (350ms warm)
+            // so Track-LUFS gain is known at sample 0 without mid-playback adjustment.
+            let wait_ms = if cold_start { 650 } else { 350 };
+            if let Some(bounds) = sw.request_and_wait_bounded(gen, key, wait_ms) {
                 self.active_silence_bounds = Some(bounds);
                 self.prefetch_next_track_silence();
                 return bounds.integrated_lufs.map(|lufs| {
@@ -1480,9 +1488,6 @@ impl App {
     }
 
     fn sync_audio_pipeline_live(&mut self, allow_ao_reload: bool, warn_on_vol_lock: bool) {
-        if allow_ao_reload {
-            self.visualizer.invalidate_meter();
-        }
         let was_speed_locked = self.is_audio_speed_locked();
         let outcome = if let Some(p) = self.player.as_mut() {
             Some(p.sync_audio_pipeline(&self.config, allow_ao_reload))
@@ -1490,6 +1495,9 @@ impl App {
             None
         };
         if let Some(out) = outcome {
+            if out.reloaded_ao {
+                self.visualizer.invalidate_meter();
+            }
             self.apply_audio_volume_lock(out.lock_volume_100, warn_on_vol_lock);
             if was_speed_locked && !out.lock_speed_1x && self.config.separate_mode_playback_state {
                 if let Some(is_aud) = self.last_active_media_mode {
@@ -4470,13 +4478,22 @@ impl App {
         });
         self.sync_mode_playback_state_for_kind(kind);
 
+        let was_loaded = self.is_loaded();
         self.active_still_image = None;
         self.image_gen += 1;
-        let initial_lufs_gain = self.prepare_preload_silence_and_lufs(path, kind);
+        // Single <1ms header probe reads both native sample rate (for glitch-free IntegerMultiple
+        // upsampling without mid-playback `ao-reload`) and ReplayGain/R128 track gain tags.
+        let preload = if kind == MediaKind::Audio {
+            read_audio_preload_info_quick(path)
+        } else {
+            Default::default()
+        };
+        let initial_lufs_gain =
+            self.prepare_preload_silence_and_lufs(path, kind, preload.replaygain_lufs, !was_loaded);
         let pre_outcome = if let Some(p) = self.player.as_mut() {
             self.video_frame_valid = false;
             self.res.invalidate_canvas();
-            Some(p.load_file_with_config(path, &self.config, initial_lufs_gain))
+            Some(p.load_file_with_config(path, &self.config, initial_lufs_gain, preload.sample_rate))
         } else {
             None
         };
@@ -7847,6 +7864,7 @@ impl App {
             p.reset_audio_fallbacks();
             p.set_audio_device(&clean);
         }
+        self.visualizer.invalidate_meter();
         self.sync_audio_pipeline_live(true, false);
         self.schedule_config_save();
         if toast {
@@ -14247,7 +14265,34 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         }
     }
 
-    if !initial_files.is_empty() {
+    if !initial_files.is_empty() && start_as_audio {
+        // For direct Explorer audio launches, present the initial Audio window & GPU swapchain FIRST
+        // so first-frame GPU/DComp/blur setup never contends with WASAPI stream startup or delays `FileLoaded`.
+        with_app(|a| {
+            if let Some(first) = initial_files.first() {
+                a.audio_meta.title = first
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Audio")
+                    .to_string();
+                a.update_window_title(first);
+            }
+            if !a.direct_main_surf {
+                let (cw, ch) = a.client_size();
+                unsafe {
+                    let _ = MoveWindow(a.canvas_hwnd, 0, 0, cw, ch, false);
+                    let _ = ShowWindow(a.canvas_hwnd, SW_SHOW);
+                }
+            }
+            a.draw_main_window();
+        });
+        unsafe {
+            let _ = ShowWindow(main_hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW });
+        }
+        with_app(|a| {
+            a.open_paths(initial_files);
+        });
+    } else if !initial_files.is_empty() {
         with_app(|a| {
             a.open_paths(initial_files);
             if !a.is_loaded() && a.active_still_image.is_none() && a.image_gen > 0 {
@@ -14279,6 +14324,9 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 a.draw_main_window();
             }
         });
+        unsafe {
+            let _ = ShowWindow(main_hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW });
+        }
     } else {
         with_app(|a| {
             if !a.direct_main_surf {
@@ -14290,10 +14338,9 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
             }
             a.draw_main_window();
         });
-    }
-
-    unsafe {
-        let _ = ShowWindow(main_hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW });
+        unsafe {
+            let _ = ShowWindow(main_hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW });
+        }
     }
 
     with_app(|a| {

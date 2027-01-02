@@ -1,3 +1,4 @@
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
@@ -29,15 +30,45 @@ pub fn next_image_id() -> u64 {
     NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Fast (<1ms) synchronous ReplayGain / R128 track tag probe so Track-LUFS normalization
-/// can apply an accurate gain before playback starts even for uncached files.
-/// Returns `(estimated_integrated_lufs, optional_sample_peak_dbfs)`.
-pub fn read_replaygain_track_quick(path: &Path) -> Option<(f64, Option<f64>)> {
-    let tagged = Probe::open(path)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioPreloadInfo {
+    pub sample_rate: Option<i64>,
+    pub replaygain_lufs: Option<(f64, Option<f64>)>,
+}
+
+/// Fast (<1ms) synchronous header & ReplayGain/R128 probe called BEFORE `mpv loadfile`.
+/// Skips embedded picture buffers so files with large cover art still parse instantaneously.
+/// Returns both the native sample rate (preventing mid-playback `ao-reload` in IntegerMultiple
+/// upsampling mode) and embedded ReplayGain/R128 track tags (for 0ms Track-LUFS loudness gain).
+pub fn read_audio_preload_info_quick(path: &Path) -> AudioPreloadInfo {
+    let opts = ParseOptions::new().read_cover_art(false);
+    let tagged_opt = Probe::open(path)
         .ok()
-        .and_then(|p| p.guess_file_type().ok())
+        .and_then(|p| p.options(opts).guess_file_type().ok())
         .and_then(|p| p.read().ok())
-        .or_else(|| Probe::open(path).ok().and_then(|p| p.read().ok()))?;
+        .or_else(|| Probe::open(path).ok().and_then(|p| p.options(opts).read().ok()));
+
+    let mut sample_rate = tagged_opt
+        .as_ref()
+        .and_then(|t| t.properties().sample_rate())
+        .filter(|&sr| sr > 0)
+        .map(|sr| sr as i64);
+    if sample_rate.is_none()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("opus"))
+            .unwrap_or(false)
+    {
+        sample_rate = Some(48_000);
+    }
+
+    let Some(tagged) = tagged_opt else {
+        return AudioPreloadInfo {
+            sample_rate,
+            replaygain_lufs: None,
+        };
+    };
 
     let mut gain_lufs: Option<f64> = None;
     let mut peak_dbfs: Option<f64> = None;
@@ -102,7 +133,10 @@ pub fn read_replaygain_track_quick(path: &Path) -> Option<(f64, Option<f64>)> {
         check_tag(t, &mut gain_lufs, &mut peak_dbfs);
     }
 
-    gain_lufs.map(|lufs| (lufs, peak_dbfs))
+    AudioPreloadInfo {
+        sample_rate,
+        replaygain_lufs: gain_lufs.map(|lufs| (lufs, peak_dbfs)),
+    }
 }
 
 #[derive(Debug, Clone)]

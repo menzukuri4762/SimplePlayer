@@ -431,6 +431,8 @@ pub struct Player {
     micro_fade_active: bool,
     micro_fade_guard_until: Option<Instant>,
     applied_plan: Option<EffectiveAudioPlan>,
+    applied_gapless: Option<bool>,
+    applied_volume_gain_db: f64,
     applied_af_spec: String,
 }
 
@@ -501,6 +503,10 @@ impl Player {
             api.set_opt_str(handle, "audio-swresample-o", init_plan.swresample_o);
             api.set_opt_str(handle, "audio-resample-cutoff", init_plan.resample_cutoff);
             api.set_opt_str(handle, "gapless-audio", if cfg.gapless_audio { "yes" } else { "no" });
+            // Feed 150ms of clean digital silence when opening a cold audio device so WASAPI /
+            // USB DACs / HDMI wake up cleanly without clicking or chopping off the first note
+            // (gapless track transitions keep the device open and incur zero extra pause).
+            api.set_opt_str(handle, "audio-wait-open", "0.15");
             api.set_opt_str(handle, "replaygain", init_plan.replaygain);
             api.set_opt_str(handle, "replaygain-clip", "no");
             api.set_opt_str(handle, "audio-exclusive", if init_plan.audio_exclusive { "yes" } else { "no" });
@@ -755,6 +761,8 @@ impl Player {
             micro_fade_active: false,
             micro_fade_guard_until: None,
             applied_plan: Some(init_plan),
+            applied_gapless: Some(cfg.gapless_audio),
+            applied_volume_gain_db: 0.0,
             applied_af_spec: init_af,
         })
     }
@@ -926,15 +934,17 @@ impl Player {
         path: &Path,
         cfg: &AppConfig,
         initial_lufs_gain_db: Option<f64>,
+        initial_src_samplerate: Option<i64>,
     ) -> AudioSyncOutcome {
         self.current_is_dsd = is_dsd_path(path);
         self.dop_fallback_for_file = false;
         self.upsample_fallback_for_file = false;
-        self.src_audio_samplerate = None;
+        self.src_audio_samplerate = initial_src_samplerate.filter(|&sr| sr > 0);
         self.track_lufs_gain_db = initial_lufs_gain_db
             .filter(|g| g.is_finite())
             .map(|g| g.clamp(-18.0, 12.0));
-        // Apply pre-load options (notably `audio-spdif=dsd` and initial Track-LUFS `@norm` before loadfile).
+        // Apply pre-load options (notably `audio-spdif=dsd`, IntegerMultiple `audio-samplerate`,
+        // and initial Track-LUFS `@norm`) BEFORE `loadfile` so zero mid-playback `ao-reload` occurs.
         self.sync_audio_pipeline(cfg, false)
     }
 
@@ -963,8 +973,10 @@ impl Player {
         path: &Path,
         cfg: &AppConfig,
         initial_lufs_gain_db: Option<f64>,
+        initial_src_samplerate: Option<i64>,
     ) -> AudioSyncOutcome {
-        let outcome = self.prepare_audio_for_file(path, cfg, initial_lufs_gain_db);
+        let outcome =
+            self.prepare_audio_for_file(path, cfg, initial_lufs_gain_db, initial_src_samplerate);
         self.load_file(path);
         outcome
     }
@@ -1327,9 +1339,25 @@ impl Player {
         } else {
             None
         };
+        // When Peak Limiter is OFF, apply Track-LUFS via mpv's native `volume-gain` dB property:
+        // zero lavfi graph rebuild, zero audio flush/click on late arrival, and 100% seamless gapless transitions.
+        // When Peak Limiter is ON, keep Track-LUFS in `@norm` BEFORE `@lim` so boosted peaks hit the limiter.
+        let (af_lufs_gain, target_volume_gain_db) = if norm_mode == LoudnessNormMode::TrackLufs {
+            let g = self
+                .track_lufs_gain_db
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-18.0, 12.0));
+            if limiter_limit.is_some() {
+                (g, 0.0)
+            } else {
+                (None, g.unwrap_or(0.0))
+            }
+        } else {
+            (None, 0.0)
+        };
         let af_spec = compose_initial_af(
             norm_mode,
-            self.track_lufs_gain_db,
+            af_lufs_gain,
             limiter_limit,
             eq_graph.as_deref(),
             plan.af_format,
@@ -1352,35 +1380,66 @@ impl Player {
             None => false,
         };
 
+        // Write ONLY properties that actually changed compared to `prev` so `FileLoaded` /
+        // `AudioReconfig` syncs are true zero-op when pre-load already configured the exact pipeline.
         unsafe {
-            self.api.set_prop_str(
-                self.handle,
-                "audio-exclusive",
-                if plan.audio_exclusive { "yes" } else { "no" },
-            );
-            self.api
-                .set_prop_str(self.handle, "wasapi-exclusive-buffer", plan.wasapi_buffer);
-            self.api
-                .set_prop_str(self.handle, "audio-spdif", plan.audio_spdif);
-            self.api
-                .set_prop_i64(self.handle, "audio-samplerate", plan.audio_samplerate);
-            self.api.set_prop_str(
-                self.handle,
-                "audio-normalize-downmix",
-                if plan.audio_normalize_downmix { "yes" } else { "no" },
-            );
-            self.api
-                .set_prop_str(self.handle, "audio-swresample-o", plan.swresample_o);
-            self.api
-                .set_prop_str(self.handle, "audio-resample-cutoff", plan.resample_cutoff);
-            self.api
-                .set_prop_str(self.handle, "replaygain", plan.replaygain);
-            self.api.set_prop_str(self.handle, "replaygain-clip", "no");
-            self.api.set_prop_str(
-                self.handle,
-                "gapless-audio",
-                if cfg.gapless_audio { "yes" } else { "no" },
-            );
+            if prev.as_ref().map(|p| p.audio_exclusive != plan.audio_exclusive).unwrap_or(true) {
+                self.api.set_prop_str(
+                    self.handle,
+                    "audio-exclusive",
+                    if plan.audio_exclusive { "yes" } else { "no" },
+                );
+            }
+            if prev.as_ref().map(|p| p.wasapi_buffer != plan.wasapi_buffer).unwrap_or(true) {
+                self.api
+                    .set_prop_str(self.handle, "wasapi-exclusive-buffer", plan.wasapi_buffer);
+            }
+            if prev.as_ref().map(|p| p.audio_spdif != plan.audio_spdif).unwrap_or(true) {
+                self.api
+                    .set_prop_str(self.handle, "audio-spdif", plan.audio_spdif);
+            }
+            if prev.as_ref().map(|p| p.audio_samplerate != plan.audio_samplerate).unwrap_or(true) {
+                self.api
+                    .set_prop_i64(self.handle, "audio-samplerate", plan.audio_samplerate);
+            }
+            if prev
+                .as_ref()
+                .map(|p| p.audio_normalize_downmix != plan.audio_normalize_downmix)
+                .unwrap_or(true)
+            {
+                self.api.set_prop_str(
+                    self.handle,
+                    "audio-normalize-downmix",
+                    if plan.audio_normalize_downmix { "yes" } else { "no" },
+                );
+            }
+            if prev.as_ref().map(|p| p.swresample_o != plan.swresample_o).unwrap_or(true) {
+                self.api
+                    .set_prop_str(self.handle, "audio-swresample-o", plan.swresample_o);
+            }
+            if prev.as_ref().map(|p| p.resample_cutoff != plan.resample_cutoff).unwrap_or(true) {
+                self.api
+                    .set_prop_str(self.handle, "audio-resample-cutoff", plan.resample_cutoff);
+            }
+            if prev.as_ref().map(|p| p.replaygain != plan.replaygain).unwrap_or(true) {
+                self.api
+                    .set_prop_str(self.handle, "replaygain", plan.replaygain);
+                self.api.set_prop_str(self.handle, "replaygain-clip", "no");
+            }
+            if self.applied_gapless != Some(cfg.gapless_audio) {
+                self.api.set_prop_str(
+                    self.handle,
+                    "gapless-audio",
+                    if cfg.gapless_audio { "yes" } else { "no" },
+                );
+                self.applied_gapless = Some(cfg.gapless_audio);
+            }
+
+            if (target_volume_gain_db - self.applied_volume_gain_db).abs() >= 0.01 {
+                self.api
+                    .set_prop_f64(self.handle, "volume-gain", target_volume_gain_db);
+                self.applied_volume_gain_db = target_volume_gain_db;
+            }
 
             if af_spec != self.applied_af_spec {
                 self.api.set_prop_str(self.handle, "af", &af_spec);
@@ -1404,6 +1463,11 @@ impl Player {
                     self.api.cmd(self.handle, &["ao-reload"]);
                 }
                 reloaded_ao = true;
+            }
+            // If an unavoidable post-load AO reload occurred right at track start (e.g., container whose
+            // sample rate could not be pre-probed before loadfile), rewind cleanly to 0.0s so the first note isn't clipped.
+            if reloaded_ao && self.state.time_pos > 0.01 && self.state.time_pos < 0.35 {
+                self.seek_absolute(0.0);
             }
         }
 
@@ -3343,6 +3407,31 @@ mod e2e_tests {
                 let _ = (api.wait_event)(h, 0.01);
             }
             assert!(api.get_prop_i64(h, "audio-out-params/samplerate").is_some());
+
+            // Confirm audio-wait-open & native `volume-gain` dB property (zero-click Track-LUFS without af rebuild)
+            assert_eq!(api.set_prop_str(h, "audio-wait-open", "0.15"), 0);
+            assert_eq!(api.set_prop_f64(h, "volume-gain", -6.5), 0);
+            let vg = api.get_prop_f64(h, "volume-gain").expect("volume-gain readable");
+            assert!((vg - (-6.5)).abs() < 0.01, "expected volume-gain=-6.5, got {}", vg);
+            assert_eq!(api.set_prop_f64(h, "volume-gain", 10.0), 0);
+            let vg_pos = api.get_prop_f64(h, "volume-gain").expect("positive volume-gain readable");
+            assert!((vg_pos - 10.0).abs() < 0.01, "expected volume-gain=+10.0, got {}", vg_pos);
+            assert_eq!(api.set_prop_f64(h, "volume-gain", 0.0), 0);
+
+            // Confirm pre-load sample-rate probe detects WAV sample rate in <1ms so IntegerMultiple needs zero ao-reload
+            let preload = crate::metadata::read_audio_preload_info_quick(&wav);
+            assert_eq!(preload.sample_rate, Some(44_100));
+
+            // Simulate exact startup sequence with IntegerMultiple + TrackLufs:
+            // pre-load plan and post-FileLoaded plan must match identically (zero `ao-reload`!)
+            let mut ucfg = AppConfig::default();
+            ucfg.audio_upsample_mode = AudioUpsampleMode::IntegerMultiple;
+            ucfg.audio_upsample_max_rate = crate::config::AudioUpsampleMaxRate::K192;
+            ucfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
+            let plan_pre = compute_effective_audio_plan(&ucfg, false, false, false, preload.sample_rate);
+            let plan_post = compute_effective_audio_plan(&ucfg, false, false, false, Some(44_100));
+            assert_eq!(plan_pre.audio_samplerate, 176_400);
+            assert_eq!(plan_pre, plan_post, "IntegerMultiple plan must be identical before & after FileLoaded");
 
             (api.terminate_destroy)(h);
         }
