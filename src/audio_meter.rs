@@ -783,6 +783,8 @@ pub struct AudioVisualizer {
     pub bars: [f32; VIS_BAR_COUNT],
     pub spectrum: [f32; VIS_BAR_COUNT],
     pub waveform: [f32; VIS_WAVE_SAMPLES],
+    pub dummy_fallback_active: bool,
+    no_signal_since: Option<Instant>,
     band_sr: u32,
     band_specs: [BandSpec; VIS_BAR_COUNT],
     agc_peak: f32,
@@ -803,6 +805,8 @@ impl AudioVisualizer {
             bars: [0.0; VIS_BAR_COUNT],
             spectrum: [0.0; VIS_BAR_COUNT],
             waveform: [0.0; VIS_WAVE_SAMPLES],
+            dummy_fallback_active: false,
+            no_signal_since: None,
             band_sr: 48_000,
             band_specs: build_band_specs(48_000),
             agc_peak: 0.18,
@@ -830,46 +834,86 @@ impl AudioVisualizer {
         self.loopback.set_active(needed);
     }
 
-    pub fn tick(&mut self, active_playing: bool, style: AudioVisStyle) {
-        let need_pcm = active_playing
-            && matches!(
-                style,
-                AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
-            );
+    pub fn has_visual_energy(&self) -> bool {
+        self.bars.iter().any(|&v| v > 0.004)
+            || self.spectrum.iter().any(|&v| v > 0.004)
+            || self.waveform.iter().any(|&v| v.abs() > 0.004)
+    }
+
+    pub fn reset_visual_energy(&mut self) {
+        self.loopback.set_active(false);
+        self.silent_since = None;
+        self.no_signal_since = None;
+        self.dummy_fallback_active = false;
+        self.history = [0.0; VIS_BAR_COUNT];
+        self.bars = [0.0; VIS_BAR_COUNT];
+        self.spectrum = [0.0; VIS_BAR_COUNT];
+        self.waveform = [0.0; VIS_WAVE_SAMPLES];
+    }
+
+    pub fn tick(&mut self, active_playing: bool, style: AudioVisStyle, force_dummy: bool) {
+        if !active_playing {
+            self.loopback.set_active(false);
+            self.silent_since = None;
+            self.no_signal_since = None;
+            self.shape_peak(0.0, false);
+            for i in 0..VIS_BAR_COUNT {
+                self.spectrum[i] *= 0.80;
+                if self.spectrum[i] < 0.004 {
+                    self.spectrum[i] = 0.0;
+                }
+            }
+            for v in &mut self.waveform {
+                *v *= 0.76;
+                if v.abs() < 0.004 {
+                    *v = 0.0;
+                }
+            }
+            if !self.has_visual_energy() {
+                self.dummy_fallback_active = false;
+            }
+            return;
+        }
+
+        if force_dummy {
+            self.loopback.set_active(false);
+            self.dummy_fallback_active = true;
+            self.animate_dummy();
+            return;
+        }
+
+        let need_pcm = matches!(
+            style,
+            AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
+        );
         self.loopback.set_active(need_pcm);
 
         let mut peak = 0.0_f32;
-        if active_playing {
-            self.ensure_meter();
-            if let Some(m) = &self.meter {
-                match unsafe { m.GetPeakValue() } {
-                    Ok(v) => {
-                        peak = v.clamp(0.0, 1.0);
-                        if peak < 0.0005 {
-                            let start = *self.silent_since.get_or_insert_with(Instant::now);
-                            if start.elapsed().as_secs() >= 2 {
-                                self.meter = None;
-                                self.silent_since = None;
-                            }
-                        } else {
+        self.ensure_meter();
+        if let Some(m) = &self.meter {
+            match unsafe { m.GetPeakValue() } {
+                Ok(v) => {
+                    peak = v.clamp(0.0, 1.0);
+                    if peak < 0.0005 {
+                        let start = *self.silent_since.get_or_insert_with(Instant::now);
+                        if start.elapsed().as_secs() >= 2 {
+                            self.meter = None;
                             self.silent_since = None;
                         }
-                    }
-                    Err(_) => {
-                        self.meter = None;
+                    } else {
                         self.silent_since = None;
                     }
                 }
+                Err(_) => {
+                    self.meter = None;
+                    self.silent_since = None;
+                }
             }
-        } else {
-            self.silent_since = None;
         }
 
         // Real 2048-pt FFT spectrum & steepest zero-crossing oscilloscope.
-        // When process-scoped loopback is active, PCM already belongs exclusively to this process,
-        // so we use it directly without depending on the default-endpoint session meter.
         let mut pcm = [0.0_f32; FFT_SIZE];
-        let pcm_res = if need_pcm && active_playing {
+        let pcm_res = if need_pcm {
             self.loopback.copy_recent(&mut pcm)
         } else {
             None
@@ -887,46 +931,80 @@ impl AudioVisualizer {
             }
         }
 
-        self.shape_peak(peak, active_playing);
-
-        let self_audible = active_playing && peak >= 0.0008;
+        let self_audible = peak >= 0.0008;
         let use_pcm_sr = match pcm_res {
             Some((sr, true)) if pcm_peak >= 0.0004 || self_audible => Some(sr),
             Some((sr, false)) if self_audible => Some(sr),
             _ => None,
         };
+
         if let Some(sr) = use_pcm_sr {
+            self.no_signal_since = None;
+            self.dummy_fallback_active = false;
+            self.shape_peak(peak, true);
             self.update_from_pcm(&pcm, sr);
-        } else if self_audible
-            && matches!(
+        } else if self_audible {
+            self.no_signal_since = None;
+            // Real session peak meter works, but loopback PCM is unavailable (e.g., Waveform style cannot render real PCM)
+            self.dummy_fallback_active = style == AudioVisStyle::Waveform;
+            self.shape_peak(peak, true);
+            if matches!(
                 style,
                 AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
-            )
-        {
-            // Graceful fallback animation from real process peak meter if loopback is unavailable
-            for i in 0..VIS_BAR_COUNT {
-                let target = self.bars[i] * (0.72 + 0.28 * (self.phase * 1.4 + i as f32 * 0.5).sin().abs());
-                self.spectrum[i] += (target - self.spectrum[i]) * 0.35;
-            }
-            for i in 0..VIS_WAVE_SAMPLES {
-                let t = i as f32 / VIS_WAVE_SAMPLES as f32;
-                let env = (std::f32::consts::PI * t).sin().max(0.0);
-                let amp = self.bars[VIS_BAR_COUNT / 2] * 0.65 * env;
-                let target = amp * (self.phase * 2.5 + t * std::f32::consts::TAU * 3.0).sin();
-                self.waveform[i] += (target - self.waveform[i]) * 0.45;
+            ) {
+                for i in 0..VIS_BAR_COUNT {
+                    let target = self.bars[i] * (0.72 + 0.28 * (self.phase * 1.4 + i as f32 * 0.5).sin().abs());
+                    self.spectrum[i] += (target - self.spectrum[i]) * 0.35;
+                }
             }
         } else {
-            for i in 0..VIS_BAR_COUNT {
-                self.spectrum[i] *= 0.80;
-                if self.spectrum[i] < 0.004 {
-                    self.spectrum[i] = 0.0;
+            // Active playback with no detectable loopback/session signal (WASAPI Exclusive / external routing / capture unavailable)
+            let since = *self.no_signal_since.get_or_insert_with(Instant::now);
+            if since.elapsed().as_millis() >= 650 {
+                self.dummy_fallback_active = true;
+                self.animate_dummy();
+            } else {
+                self.shape_peak(0.0, true);
+                for i in 0..VIS_BAR_COUNT {
+                    self.spectrum[i] *= 0.85;
+                    if self.spectrum[i] < 0.004 {
+                        self.spectrum[i] = 0.0;
+                    }
+                }
+                for v in &mut self.waveform {
+                    *v *= 0.82;
+                    if v.abs() < 0.004 {
+                        *v = 0.0;
+                    }
                 }
             }
-            for v in &mut self.waveform {
-                *v *= 0.76;
-                if v.abs() < 0.004 {
-                    *v = 0.0;
-                }
+        }
+    }
+
+    fn animate_dummy(&mut self) {
+        self.phase = (self.phase + 0.11) % (std::f32::consts::TAU * 16.0);
+        let p = self.phase;
+        let pulse = 0.52 + 0.26 * (p * 0.85).sin() + 0.14 * (p * 1.95 + 0.7).sin();
+        let mid = (VIS_BAR_COUNT as f32 - 1.0) * 0.5;
+        for i in 0..VIS_BAR_COUNT {
+            let fi = i as f32;
+            let dist = ((fi - mid).abs() / mid).clamp(0.0, 1.0);
+            let center_env = (1.0 - dist * 0.52).max(0.22);
+            let w1 = (p * 1.35 + fi * 0.42).sin() * 0.5 + 0.5;
+            let w2 = (p * 2.40 - fi * 0.68).cos() * 0.5 + 0.5;
+            let w3 = (p * 0.65 + dist * 3.8).sin() * 0.5 + 0.5;
+            let target = (pulse * center_env * (0.34 + 0.42 * w1 + 0.16 * w2 + 0.08 * w3)).clamp(0.08, 0.92);
+            let alpha = if target > self.bars[i] { 0.34 } else { 0.18 };
+            self.bars[i] += (target - self.bars[i]) * alpha;
+
+            let spec_target = (target * (0.85 + 0.20 * w2)).clamp(0.08, 0.94);
+            let s_alpha = if spec_target > self.spectrum[i] { 0.36 } else { 0.20 };
+            self.spectrum[i] += (spec_target - self.spectrum[i]) * s_alpha;
+        }
+        for v in &mut self.waveform {
+            *v *= 0.75;
+            if v.abs() < 0.004 {
+                *v = 0.0;
             }
         }
     }
@@ -1152,6 +1230,32 @@ mod tests {
             b160,
             b320
         );
+    }
+
+    #[test]
+    fn dummy_fallback_activates_when_exclusive_and_settles_on_pause() {
+        let mut vis = AudioVisualizer::new(false);
+        for _ in 0..20 {
+            vis.tick(true, AudioVisStyle::Waveform, true);
+        }
+        assert!(vis.dummy_fallback_active);
+        assert!(vis.has_visual_energy());
+        let peak_bar = vis.bars.iter().copied().fold(0.0_f32, f32::max);
+        let peak_spec = vis.spectrum.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak_bar > 0.15 && peak_spec > 0.15, "dummy bars/spec should animate: bar={} spec={}", peak_bar, peak_spec);
+
+        // Single pause tick should smoothly decay without abruptly snapping dummy style off
+        vis.tick(false, AudioVisStyle::Waveform, true);
+        assert!(vis.has_visual_energy());
+        assert!(vis.dummy_fallback_active, "dummy style should remain active while decaying smoothly");
+
+        for _ in 0..120 {
+            vis.tick(false, AudioVisStyle::Waveform, true);
+        }
+        assert!(!vis.has_visual_energy(), "paused dummy visualizer should fully settle to zero energy");
+        assert!(!vis.dummy_fallback_active);
+        let settled = vis.spectrum.iter().copied().fold(0.0_f32, f32::max);
+        assert!(settled < 0.01, "paused dummy visualizer should settle cleanly, got {}", settled);
     }
 
     #[test]

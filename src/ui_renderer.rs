@@ -1,6 +1,9 @@
 use crate::anim::UiAnimState;
 use crate::audio_meter::{VIS_BAR_COUNT, VIS_WAVE_SAMPLES};
 use crate::config::*;
+use crate::eq::{
+    format_freq_hz, freq_to_norm, q_to_norm, EqFilterType, EqProfile, EQ_GEQ_FREQS, EQ_MAX_BANDS,
+};
 use crate::glass_shader::{GlassPassParams, GlassShaderEngine};
 use crate::i18n::{action_group_label, is_en, tr};
 use crate::metadata::{AudioMeta, DecodedImage};
@@ -2702,11 +2705,12 @@ impl<'a> DrawCtx<'a> {
             hits.push(HitBox { id, rect: r });
         }
 
-        // Quiet wordmark top-left directly over opaque studio Layer 0
+        // Quiet wordmark + version top-left directly over opaque studio Layer 0
+        let wm_txt = format!("SimplePlayer  v{}", CURRENT_VERSION);
         self.draw_text(
-            "SimplePlayer",
+            &wm_txt,
             &self.res.fmt_body_med,
-            RectF::new(18.0, 12.0, (lay.chrome_pill.x - 28.0).clamp(60.0, 160.0), 36.0),
+            RectF::new(18.0, 12.0, (lay.chrome_pill.x - 28.0).clamp(90.0, 220.0), 36.0),
             rgba(0.92, 0.95, 1.0, 0.78),
         );
 
@@ -4170,7 +4174,17 @@ impl<'a> DrawCtx<'a> {
         }
 
         if cfg.audio_visualizer {
-            self.draw_audio_visualizer(lay.vis_rect, vis_bars, vis_spectrum, vis_waveform, cfg.audio_vis_style);
+            let eff_vis_style = if ui.vis_dummy_fallback {
+                match cfg.audio_vis_style {
+                    AudioVisStyle::Waveform
+                    | AudioVisStyle::MirrorSpectrum
+                    | AudioVisStyle::MirrorBars => AudioVisStyle::MirrorSpectrum,
+                    AudioVisStyle::Spectrum | AudioVisStyle::Bars => AudioVisStyle::Bars,
+                }
+            } else {
+                cfg.audio_vis_style
+            };
+            self.draw_audio_visualizer(lay.vis_rect, vis_bars, vis_spectrum, vis_waveform, eff_vis_style);
             ui.hits_main.push(HitBox { id: HitId::AudioVisArea, rect: lay.vis_rect });
         }
 
@@ -5066,20 +5080,38 @@ impl<'a> DrawCtx<'a> {
         st.seg_tracks.clear();
         st.toggle_tracks.clear();
         st.color_tracks.clear();
+        st.eq_sliders.clear();
         st.cbar_preview_items.clear();
         st.cbar_tray_items.clear();
+        st.hover_hints.clear();
+        st.audio_device_dropdown_rect = RectF::default();
+        st.accent_sv_rect = RectF::default();
+        st.accent_hue_rect = RectF::default();
         st.scroll_track = RectF::default();
         st.max_scroll_y = 0.0;
         self.draw_glass_surface(RectF::new(0.0, 0.0, w, h), 18.0, cfg.glass_style, GlassSurface::Settings);
 
         let lang = cfg.ui_language;
-        // Header (concise native title — no redundant app-name boilerplate)
+        // Header with current version badge
+        let title_txt = tr(lang, "設定", "Settings");
+        let title_w = self.res.measure_text_width(title_txt, &self.res.fmt_heading).ceil() + 6.0;
         self.draw_text(
-            tr(lang, "設定", "Settings"),
+            title_txt,
             &self.res.fmt_heading,
-            RectF::new(22.0, 14.0, 200.0, 28.0),
+            RectF::new(22.0, 14.0, title_w.min(180.0), 28.0),
             rgba(0.98, 0.99, 1.0, 0.98),
         );
+        let ver_txt = format!("v{}", CURRENT_VERSION);
+        let ver_w = (self.res.measure_text_width(&ver_txt, &self.res.fmt_small) + 16.0).clamp(48.0, 88.0);
+        let ver_pill = RectF::new(22.0 + title_w.min(180.0) + 6.0, 18.0, ver_w, 20.0);
+        self.draw_recessed_well(ver_pill, 10.0);
+        self.draw_text_tabular(
+            &ver_txt,
+            &self.res.fmt_small_center,
+            ver_pill,
+            rgba(0.84, 0.90, 0.98, 0.84),
+        );
+
         let r_close = RectF::new(w - 44.0, 14.0, 28.0, 28.0);
         self.draw_button_bg(r_close, 14.0, st.hovered == Some(HitId::SettingsClose), false, false, true, false);
         self.draw_icon_close(r_close.x + 14.0, r_close.y + 14.0, rgba(0.96, 0.98, 1.0, 0.94));
@@ -5186,7 +5218,10 @@ impl<'a> DrawCtx<'a> {
             st.hits.push(HitBox { id: HitId::SettingsTab(tab), rect: tr });
         }
 
-        let body = RectF::new(22.0, 100.0, w - 44.0, h - 118.0);
+        // Reserve bottom 38px for the subtle hover-hint footer bar (except Keybinds which has its own footer)
+        let has_hint_footer = st.tab != SettingsTab::Keybinds;
+        let body_bottom_pad = if has_hint_footer { 142.0 } else { 118.0 };
+        let body = RectF::new(22.0, 96.0, w - 44.0, (h - body_bottom_pad).max(120.0));
         let ct = self.anim.map(|a| a.settings_content_t.value).unwrap_or(1.0).clamp(0.0, 1.0);
         let dir = self.anim.map(|a| a.settings_content_dir).unwrap_or(1.0);
         let use_anim = ct < 0.995;
@@ -5223,6 +5258,68 @@ impl<'a> DrawCtx<'a> {
                 self.rt.SetTransform(&prev_tf);
                 self.rt.PopAxisAlignedClip();
             }
+        }
+
+        if has_hint_footer {
+            st.active_hint = st
+                .hover_cursor
+                .and_then(|(cx, cy)| st.resolve_hint(cx, cy));
+            let footer = RectF::new(20.0, h - 38.0, w - 40.0, 26.0);
+            self.draw_recessed_well(footer, 11.0);
+            let (hint_text, is_warn) = match &st.active_hint {
+                Some((txt, disabled)) => (txt.as_str(), *disabled),
+                None => {
+                    let def = match st.tab {
+                        SettingsTab::Audio => tr(
+                            lang,
+                            "項目にカーソルを合わせると説明を表示 · EQ スライダーはダブルクリックで 0 dB にリセット",
+                            "Hover over any setting for details · Double-click EQ sliders to reset to 0 dB",
+                        ),
+                        SettingsTab::Playback => tr(
+                            lang,
+                            "項目にカーソルを合わせると説明を表示 · カラー調整はダブルクリックで 0 にリセット",
+                            "Hover over any setting for details · Double-click color sliders to reset to 0",
+                        ),
+                        _ => tr(
+                            lang,
+                            "項目にカーソルを合わせると説明やヒントを表示します",
+                            "Hover over any setting to see its description and tips",
+                        ),
+                    };
+                    (def, false)
+                }
+            };
+            let dot_col = if is_warn {
+                rgba(1.0, 0.76, 0.34, 0.96)
+            } else if st.active_hint.is_some() {
+                self.accent_hi(0.92)
+            } else {
+                rgba(0.70, 0.78, 0.90, 0.50)
+            };
+            let txt_col = if is_warn {
+                rgba(1.0, 0.88, 0.64, 0.96)
+            } else if st.active_hint.is_some() {
+                rgba(0.94, 0.97, 1.0, 0.94)
+            } else {
+                rgba(0.76, 0.82, 0.92, 0.68)
+            };
+            unsafe {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(footer.x + 12.0, footer.y + footer.h * 0.5),
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    self.solid(dot_col),
+                );
+            }
+            let disp = self.res.middle_ellipsis(hint_text, footer.w - 30.0, &self.res.fmt_small);
+            self.draw_text(
+                &disp,
+                &self.res.fmt_small,
+                RectF::new(footer.x + 21.0, footer.y, footer.w - 28.0, footer.h),
+                txt_col,
+            );
         }
     }
 
@@ -5295,13 +5392,15 @@ impl<'a> DrawCtx<'a> {
         y + h + 4.0
     }
 
-    fn draw_segmented_row<T: Copy + PartialEq>(
+    fn draw_segmented_row_ex<T: Copy + PartialEq>(
         &self,
         row_idx: usize,
         x: f32,
         w: f32,
         y: f32,
         label: &str,
+        hint: &str,
+        disabled_reason: Option<&str>,
         current: T,
         options: &[(T, &str, HitId)],
         clip: RectF,
@@ -5309,15 +5408,27 @@ impl<'a> DrawCtx<'a> {
     ) -> f32 {
         let row_h = 34.0;
         let row = RectF::new(x, y, w, row_h);
-        if row.intersect(clip).is_none() {
+        let Some(vis_row) = row.intersect(clip) else {
             return y + row_h + 8.0;
+        };
+        let disabled = disabled_reason.is_some();
+        if let Some(reason) = disabled_reason {
+            st.hover_hints.push((vis_row, reason.to_string(), true));
+        } else if !hint.is_empty() {
+            st.hover_hints.push((vis_row, hint.to_string(), false));
         }
+
         let ctrl_w = (w * 0.55).clamp(210.0, 326.0);
+        let lbl_col = if disabled {
+            rgba(0.70, 0.75, 0.84, 0.44)
+        } else {
+            rgba(0.96, 0.98, 1.0, 0.95)
+        };
         self.draw_text(
             label,
             &self.res.fmt_body_med,
             RectF::new(x, y, w - ctrl_w - 12.0, row_h),
-            rgba(0.96, 0.98, 1.0, 0.95),
+            lbl_col,
         );
 
         let seg_box = RectF::new(x + w - ctrl_w, y + 2.0, ctrl_w, row_h - 4.0);
@@ -5326,6 +5437,33 @@ impl<'a> DrawCtx<'a> {
         let n = options.len().max(1);
         let iw = (seg_box.w - pad * 2.0) / n as f32;
         let cur_idx = options.iter().position(|(v, _, _)| *v == current).unwrap_or(0) as f32;
+
+        if disabled {
+            let thumb_r = RectF::new(
+                seg_box.x + pad + cur_idx * iw,
+                seg_box.y + pad,
+                iw,
+                seg_box.h - pad * 2.0,
+            );
+            unsafe {
+                self.rt.FillRoundedRectangle(
+                    &rr(thumb_r, thumb_r.h * 0.5),
+                    self.solid(rgba(1.0, 1.0, 1.0, 0.08)),
+                );
+            }
+            for (i, (val, txt, _)) in options.iter().enumerate() {
+                let ir = RectF::new(seg_box.x + pad + i as f32 * iw, seg_box.y + pad, iw, seg_box.h - pad * 2.0);
+                let active = *val == current;
+                let tc = if active {
+                    rgba(0.84, 0.88, 0.95, 0.48)
+                } else {
+                    rgba(0.72, 0.78, 0.88, 0.30)
+                };
+                self.draw_text(txt, &self.res.fmt_small_center, ir, tc);
+            }
+            return y + row_h + 8.0;
+        }
+
         let ids: Vec<HitId> = options.iter().map(|(_, _, id)| id.clone()).collect();
         if seg_box.y >= clip.y - 2.0 && seg_box.bottom() <= clip.bottom() + 2.0 {
             st.seg_tracks.push((row_idx, seg_box, ids));
@@ -5390,14 +5528,18 @@ impl<'a> DrawCtx<'a> {
             HitId::ToggleEdgeDblClickSeek => 11,
             HitId::ToggleDynamicTransparency => 12,
             HitId::ToggleWavySeekbar => 13,
-            HitId::ToggleLoudnessNorm => 14,
             HitId::ToggleProcessLoopback => 15,
             HitId::ToggleSmtc => 16,
             HitId::ToggleSingleInstance => 17,
             HitId::ToggleAutoCheckUpdates => 18,
             HitId::ToggleGaplessAudio => 19,
             HitId::ToggleAudioExclusive => 20,
-            _ => 31,
+            HitId::ToggleSkipSilence => 21,
+            HitId::ToggleSleepFinishTrack => 22,
+            HitId::ToggleSleepFadeOut => 23,
+            HitId::ToggleAudioLimiter => 24,
+            HitId::ToggleSeparateModeState => 25,
+            _ => 47,
         }
     }
 
@@ -5407,57 +5549,94 @@ impl<'a> DrawCtx<'a> {
         w: f32,
         y: f32,
         label: &str,
-        desc: &str,
+        hint: &str,
         enabled: bool,
         id: HitId,
         clip: RectF,
         st: &mut SettingsState,
     ) -> f32 {
-        let row_h = 44.0;
+        self.draw_toggle_row_ex(x, w, y, label, hint, None, enabled, id, clip, st)
+    }
+
+    fn draw_toggle_row_ex(
+        &self,
+        x: f32,
+        w: f32,
+        y: f32,
+        label: &str,
+        hint: &str,
+        disabled_reason: Option<&str>,
+        enabled: bool,
+        id: HitId,
+        clip: RectF,
+        st: &mut SettingsState,
+    ) -> f32 {
+        // Concise single-line toggle row (detailed explanation shown in footer bar on hover)
+        let row_h = 34.0;
         let row = RectF::new(x, y, w, row_h);
-        if row.intersect(clip).is_none() {
+        let Some(vis_row) = row.intersect(clip) else {
             return y + row_h + 6.0;
+        };
+        let disabled = disabled_reason.is_some();
+        if let Some(reason) = disabled_reason {
+            st.hover_hints.push((vis_row, reason.to_string(), true));
+        } else if !hint.is_empty() {
+            st.hover_hints.push((vis_row, hint.to_string(), false));
         }
-        let hov = st.dragging_toggle.is_none() && st.hovered.as_ref() == Some(&id);
+
+        let hov = !disabled && st.dragging_toggle.is_none() && st.hovered.as_ref() == Some(&id);
         if hov {
             self.draw_button_bg(row, 10.0, true, false, false, false, false);
         }
+        let sw_w = 42.0;
+        let sw_h = 22.0;
         self.draw_text(
             label,
             &self.res.fmt_body_med,
-            RectF::new(row.x + 8.0, row.y + 3.0, row.w - 76.0, 20.0),
-            rgba(0.97, 0.98, 1.0, 0.96),
-        );
-        self.draw_text(
-            desc,
-            &self.res.fmt_small,
-            RectF::new(row.x + 8.0, row.y + 22.0, row.w - 76.0, 18.0),
-            rgba(0.84, 0.88, 0.95, 0.80),
+            RectF::new(row.x, row.y, (row.w - sw_w - 12.0).max(60.0), row_h),
+            if disabled {
+                rgba(0.70, 0.75, 0.84, 0.44)
+            } else {
+                rgba(0.97, 0.98, 1.0, 0.96)
+            },
         );
 
-        let sw_w = 42.0;
-        let sw_h = 22.0;
-        let sw = RectF::new(row.right() - sw_w - 8.0, row.y + (row_h - sw_h) * 0.5, sw_w, sw_h);
+        let sw = RectF::new(row.right() - sw_w, row.y + (row_h - sw_h) * 0.5, sw_w, sw_h);
         let anim_idx = Self::toggle_anim_idx(&id);
-        if sw.y >= clip.y - 2.0 && sw.bottom() <= clip.bottom() + 2.0 {
+        if !disabled && sw.y >= clip.y - 2.0 && sw.bottom() <= clip.bottom() + 2.0 {
             st.toggle_tracks.push((anim_idx, id.clone(), sw));
         }
-        let drag_t = st
-            .dragging_toggle
-            .as_ref()
-            .filter(|d| d.anim_idx == anim_idx && d.moved)
-            .map(|d| d.drag_t);
-        let t = drag_t.unwrap_or_else(|| {
+        let drag_t = if disabled {
+            None
+        } else {
+            st.dragging_toggle
+                .as_ref()
+                .filter(|d| d.anim_idx == anim_idx && d.moved)
+                .map(|d| d.drag_t)
+        };
+        let t = if disabled {
+            if enabled { 1.0 } else { 0.0 }
+        } else {
+            drag_t.unwrap_or_else(|| {
+                self.anim
+                    .map(|a| a.toggle_value(anim_idx, enabled))
+                    .unwrap_or(if enabled { 1.0 } else { 0.0 })
+            })
+        };
+        let press_t = if disabled {
+            0.0
+        } else {
             self.anim
-                .map(|a| a.toggle_value(anim_idx, enabled))
-                .unwrap_or(if enabled { 1.0 } else { 0.0 })
-        });
-        let press_t = self
-            .anim
-            .and_then(|a| a.toggle_press.get(anim_idx).map(|p| p.value))
-            .unwrap_or(if drag_t.is_some() { 1.0 } else { 0.0 })
-            .clamp(0.0, 1.0);
-        let (fill, rim) = if self.is_liquid() {
+                .and_then(|a| a.toggle_press.get(anim_idx).map(|p| p.value))
+                .unwrap_or(if drag_t.is_some() { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0)
+        };
+        let (fill, rim) = if disabled {
+            (
+                lerp_col(rgba(1.0, 1.0, 1.0, 0.08), self.accent_base(0.30), t),
+                lerp_col(rgba(1.0, 1.0, 1.0, 0.14), self.accent_hi(0.34), t),
+            )
+        } else if self.is_liquid() {
             (
                 lerp_col(rgba(1.0, 1.0, 1.0, 0.20), self.accent_base(0.86), t),
                 lerp_col(rgba(1.0, 1.0, 1.0, 0.36), self.accent_hi(0.68), t),
@@ -5476,7 +5655,7 @@ impl<'a> DrawCtx<'a> {
             let pad_k = rx + 3.4;
             let kx = lerp_f(sw.x + pad_k, sw.right() - pad_k, t.clamp(0.0, 1.0));
             let ky = sw.y + sw_h * 0.5;
-            if self.is_liquid() {
+            if self.is_liquid() && !disabled {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE { point: pt(kx, ky + 0.9 + press_t * 0.6), radiusX: rx + 0.4, radiusY: ry + 0.4 },
                     self.solid(rgba(0.0, 0.0, 0.0, 0.24 + press_t * 0.08)),
@@ -5484,11 +5663,11 @@ impl<'a> DrawCtx<'a> {
             }
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE { point: pt(kx, ky), radiusX: rx, radiusY: ry },
-                self.solid(rgba(1.0, 1.0, 1.0, 0.98)),
+                self.solid(rgba(1.0, 1.0, 1.0, if disabled { if enabled { 0.62 } else { 0.36 } } else { 0.98 })),
             );
         }
-        if let Some(vis) = row.intersect(clip) {
-            st.hits.push(HitBox { id, rect: vis });
+        if !disabled {
+            st.hits.push(HitBox { id, rect: vis_row });
         }
         y + row_h + 6.0
     }
@@ -5501,14 +5680,25 @@ impl<'a> DrawCtx<'a> {
         label: &str,
         val: i32,
         param: VideoColorParam,
+        lang: UiLanguage,
         clip: RectF,
         st: &mut SettingsState,
     ) -> f32 {
         let row_h = 34.0;
         let row = RectF::new(x, y, w, row_h);
-        if row.intersect(clip).is_none() {
+        let Some(vis_row) = row.intersect(clip) else {
             return y + row_h + 6.0;
-        }
+        };
+        st.hover_hints.push((
+            vis_row,
+            tr(
+                lang,
+                "ドラッグまたは −/+ で調整 · ダブルクリックで 0 にリセット",
+                "Drag or click −/+ to adjust · Double-click slider to reset to 0",
+            )
+            .into(),
+            false,
+        ));
         let ctrl_w = (w * 0.55).clamp(210.0, 326.0);
         self.draw_text(
             label,
@@ -5598,8 +5788,9 @@ impl<'a> DrawCtx<'a> {
 
     fn draw_tab_playback(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
         let lang = cfg.ui_language;
-        // Sections: 4 headers (26+32+32+32=122) + 9 seg rows (9*42=378) + 4 toggles (4*50=200) + 4 color sliders (4*40=160) + pad
-        let content_h = 126.0 + 9.0 * 42.0 + 4.0 * 50.0 + 4.0 * 40.0 + 18.0;
+        let en = is_en(lang);
+        // Sections: 5 headers (26+4*32=154) + 10 seg rows (420) + 7 compact toggles (280) + 4 color sliders (160) + sleep card (106) + pad
+        let content_h = 158.0 + 10.0 * 42.0 + 7.0 * 40.0 + 4.0 * 40.0 + 106.0 + 20.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5608,9 +5799,11 @@ impl<'a> DrawCtx<'a> {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シーク・再生速度", "Seek & Speed"), false, body);
-        y = self.draw_segmented_row(
-            0, x, row_w, y, tr(lang, "早送り・巻き戻し", "Seek Step"), cfg.seek_step_sec.round() as u32,
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "シーク・速度", "Seek & Speed"), false, body);
+        y = self.draw_segmented_row_ex(
+            0, x, row_w, y, tr(lang, "早送り・巻戻し", "Seek Step"),
+            tr(lang, "左右キーやホイールシークで移動する秒数", "Seconds jumped on arrow keys or seek wheel"),
+            None, cfg.seek_step_sec.round() as u32,
             &[
                 (3, tr(lang, "3秒", "3s"), HitId::SetSeekStep(3)),
                 (5, tr(lang, "5秒", "5s"), HitId::SetSeekStep(5)),
@@ -5619,8 +5812,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            1, x, row_w, y, tr(lang, "微調整シーク", "Fine Seek"), cfg.seek_fine_sec.round() as u32,
+        y = self.draw_segmented_row_ex(
+            1, x, row_w, y, tr(lang, "微調整シーク", "Fine Seek"),
+            tr(lang, "微調整シーク操作で移動する短い秒数", "Short jump step for fine seek actions"),
+            None, cfg.seek_fine_sec.round() as u32,
             &[
                 (1, tr(lang, "1秒", "1s"), HitId::SetSeekFine(1)),
                 (2, tr(lang, "2秒", "2s"), HitId::SetSeekFine(2)),
@@ -5628,8 +5823,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            15, x, row_w, y, tr(lang, "ロングシーク / 画面端", "Long / Edge Seek"), cfg.edge_seek_sec.round() as u32,
+        y = self.draw_segmented_row_ex(
+            15, x, row_w, y, tr(lang, "画面端・ロングシーク", "Long / Edge Seek"),
+            tr(lang, "画面端ダブルクリックやロングシーク時の移動秒数", "Seconds jumped on long seek or edge double-click"),
+            None, cfg.edge_seek_sec.round() as u32,
             &[
                 (5, tr(lang, "5秒", "5s"), HitId::SetEdgeSeekSec(5)),
                 (10, tr(lang, "10秒", "10s"), HitId::SetEdgeSeekSec(10)),
@@ -5639,37 +5836,40 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            12, x, row_w, y, tr(lang, "再生速度の刻み幅", "Speed Step"), (cfg.speed_step * 100.0).round() as u32,
+        y = self.draw_segmented_row_ex(
+            12, x, row_w, y, tr(lang, "再生速度の刻み", "Speed Step"),
+            tr(lang, "速度変更ショートカット 1 回あたりの増減幅", "Increment when stepping playback speed"),
+            None, (cfg.speed_step * 100.0).round() as u32,
             &[(5, "0.05x", HitId::SetSpeedStep(5)), (10, "0.10x", HitId::SetSpeedStep(10)), (25, "0.25x", HitId::SetSpeedStep(25))],
             body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
             tr(lang, "精密シーク", "Exact Seeking"),
-            tr(lang, "シーク時に正確なフレーム位置へ移動（オフでキーフレーム優先）", "Seek to exact frame position (off prefers faster keyframes)"),
+            tr(lang, "正確なフレーム位置へ移動（オフでキーフレーム優先・高速）", "Seek to exact frame position (off prefers faster keyframes)"),
             cfg.hr_seek, HitId::ToggleHrSeek, body, st,
         );
         let edge_s = cfg.edge_seek_sec.round() as i32;
-        let edge_lbl = if is_en(lang) {
-            format!("Edge double-click seeks {}s", edge_s)
+        let edge_lbl = if en {
+            format!("Edge double-click seek ({}s)", edge_s)
         } else {
-            format!("画面端ダブルクリックで{}秒シーク", edge_s)
+            format!("画面端ダブルクリックシーク ({}秒)", edge_s)
         };
-        let edge_desc = if is_en(lang) {
+        let edge_hint = if en {
             format!("Double-click left or right 25% of player to jump ±{}s", edge_s)
         } else {
-            format!("動画・音声の左端・右端25%のダブルクリックで{}秒戻る・進む", edge_s)
+            format!("画面の左端・右端 25% をダブルクリックして ±{}秒シーク", edge_s)
         };
         y = self.draw_toggle_row(
-            x, row_w, y, &edge_lbl,
-            &edge_desc,
+            x, row_w, y, &edge_lbl, &edge_hint,
             cfg.edge_dblclick_seek, HitId::ToggleEdgeDblClickSeek, body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・デコード", "Playback & Video"), true, body);
-        y = self.draw_segmented_row(
-            4, x, row_w, y, tr(lang, "再生終了時", "On Track End"), cfg.end_action,
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・画質", "Playback & Video"), true, body);
+        y = self.draw_segmented_row_ex(
+            4, x, row_w, y, tr(lang, "再生終了時", "On Track End"),
+            tr(lang, "トラック終了時の動作（停止 / 次へ / 全曲ループ / 1曲ループ）", "Action when the current track reaches its end"),
+            None, cfg.end_action,
             &[
                 (EndAction::Stop, tr(lang, "停止", "Stop"), HitId::SetEndAction(EndAction::Stop)),
                 (EndAction::NextFile, tr(lang, "次へ", "Next"), HitId::SetEndAction(EndAction::NextFile)),
@@ -5678,16 +5878,26 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            5, x, row_w, y, tr(lang, "起動時のサイズ", "Startup Window"), cfg.startup_size,
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "音楽・動画で再生状態を分離", "Separate Audio & Video State"),
+            tr(lang, "音楽モードと動画モードで音量・ミュート・シャッフル・ループ・再生速度を個別に保持", "Keep volume, mute, shuffle, loop, and playback speed independent between audio and video modes"),
+            cfg.separate_mode_playback_state, HitId::ToggleSeparateModeState, body, st,
+        );
+        y = self.draw_segmented_row_ex(
+            5, x, row_w, y, tr(lang, "起動時サイズ", "Startup Window"),
+            tr(lang, "起動時や動画切替時のウィンドウサイズ調整方法", "Window sizing behavior on startup and file load"),
+            None, cfg.startup_size,
             &[
                 (StartupSizeMode::RememberLast, StartupSizeMode::RememberLast.label(lang), HitId::SetStartupSize(StartupSizeMode::RememberLast)),
                 (StartupSizeMode::FitVideo, StartupSizeMode::FitVideo.label(lang), HitId::SetStartupSize(StartupSizeMode::FitVideo)),
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            6, x, row_w, y, tr(lang, "画質プロファイル", "Quality Profile"), cfg.quality_profile,
+        y = self.draw_segmented_row_ex(
+            6, x, row_w, y, tr(lang, "画質プロファイル", "Video Scaling"),
+            tr(lang, "動画スケーリング品質（高画質ほど鮮明・軽量ほど省電力）", "Video scaling shader quality vs GPU usage"),
+            None, cfg.quality_profile,
             &[
                 (QualityProfile::Lightweight, QualityProfile::Lightweight.label(lang), HitId::SetQualityProfile(QualityProfile::Lightweight)),
                 (QualityProfile::Balanced, QualityProfile::Balanced.label(lang), HitId::SetQualityProfile(QualityProfile::Balanced)),
@@ -5695,8 +5905,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            18, x, row_w, y, tr(lang, "画像スライドショー間隔", "Slideshow Interval"), cfg.slideshow_interval_sec.round() as u32,
+        y = self.draw_segmented_row_ex(
+            18, x, row_w, y, tr(lang, "スライドショー間隔", "Slideshow Interval"),
+            tr(lang, "画像スライドショー時の自動送り間隔", "Seconds per image during slideshow playback"),
+            None, cfg.slideshow_interval_sec.round() as u32,
             &[
                 (2, tr(lang, "2秒", "2s"), HitId::SetSlideshowInterval(2)),
                 (4, tr(lang, "4秒", "4s"), HitId::SetSlideshowInterval(4)),
@@ -5709,12 +5921,12 @@ impl<'a> DrawCtx<'a> {
         y = self.draw_toggle_row(
             x, row_w, y,
             tr(lang, "ハードウェアデコード", "Hardware Decoding"),
-            tr(lang, "GPU を使用して軽量・省電力に動画をデコード", "Use GPU D3D11VA decoding for low CPU and power usage"),
+            tr(lang, "GPU (D3D11VA) を使用して低負荷・省電力で動画をデコード", "Use GPU D3D11VA decoding for lower CPU and power usage"),
             cfg.hwdec_enabled, HitId::ToggleHwdec, body, st,
         );
 
         let color_hdr_y = y;
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "映像カラー調整", "Video Color Adjustments"), true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "映像カラー", "Video Color"), true, body);
         if cfg.has_custom_video_color() {
             let r_clr_reset = RectF::new(x + row_w - 86.0, color_hdr_y + 8.0, 86.0, 22.0);
             if let Some(iv) = r_clr_reset.intersect(body) {
@@ -5724,13 +5936,15 @@ impl<'a> DrawCtx<'a> {
             }
         }
         for &param in VideoColorParam::ALL {
-            y = self.draw_color_slider_row(x, row_w, y, param.label(lang), cfg.video_color_value(param), param, body, st);
+            y = self.draw_color_slider_row(x, row_w, y, param.label(lang), cfg.video_color_value(param), param, lang, body, st);
         }
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "字幕", "Subtitles"), true, body);
         let sub_pct = (cfg.sub_scale * 100.0).round() as u32;
-        y = self.draw_segmented_row(
-            13, x, row_w, y, tr(lang, "字幕サイズ", "Subtitle Size"), sub_pct,
+        y = self.draw_segmented_row_ex(
+            13, x, row_w, y, tr(lang, "字幕サイズ", "Subtitle Size"),
+            tr(lang, "字幕テキストの表示倍率", "Display scale for subtitle text"),
+            None, sub_pct,
             &[
                 (80, tr(lang, "小", "Small"), HitId::SetSubScale(80)),
                 (100, tr(lang, "標準", "Normal"), HitId::SetSubScale(100)),
@@ -5739,11 +5953,179 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        let _ = self.draw_toggle_row(
+        y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "外部字幕の自動読込", "Auto-load External Subtitles"),
-            tr(lang, "動画と同じフォルダの同名 SRT / ASS 字幕を自動で読み込み", "Automatically load matching SRT / ASS files in the same folder"),
+            tr(lang, "外部字幕を自動読込", "Auto-Load Subtitles"),
+            tr(lang, "同フォルダの同名 SRT / ASS 字幕を自動で読み込み", "Automatically load matching SRT / ASS files in the same folder"),
             cfg.sub_auto_load, HitId::ToggleSubAutoLoad, body, st,
+        );
+
+        // Sleep Timer section
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "スリープタイマー", "Sleep Timer"), true, body);
+        {
+            let card_h = 96.0;
+            let card = RectF::new(x, y, row_w, card_h);
+            if let Some(vis_card) = card.intersect(body) {
+                st.hover_hints.push((
+                    vis_card,
+                    tr(lang, "指定時間後に再生を一時停止（OS スリープ抑止も自動解除）", "Pauses playback after the timer expires").into(),
+                    false,
+                ));
+                self.draw_recessed_well(card, 12.0);
+                let pad = 10.0;
+                let ix = card.x + pad;
+                let iw = (card.w - pad * 2.0).max(120.0);
+                let r1_y = card.y + 8.0;
+
+                let status_txt = if st.sleep_timer_active {
+                    if st.sleep_timer_waiting_track_end {
+                        tr(lang, "稼働中 · 曲の最後で一時停止", "Active · Pausing at track end").to_string()
+                    } else {
+                        let m = st.sleep_timer_remaining_sec / 60;
+                        let s = st.sleep_timer_remaining_sec % 60;
+                        if en {
+                            format!("Active · {:02}:{:02} remaining", m, s)
+                        } else {
+                            format!("稼働中 · 残り {:02}:{:02}", m, s)
+                        }
+                    }
+                } else {
+                    tr(lang, "オフ（満了時に一時停止）", "Off (pauses when expired)").to_string()
+                };
+                let dot_col = if st.sleep_timer_active {
+                    rgba(0.38, 0.86, 1.0, 0.98)
+                } else {
+                    rgba(0.68, 0.74, 0.84, 0.55)
+                };
+                unsafe {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: pt(ix + 5.0, r1_y + 11.0), radiusX: 3.5, radiusY: 3.5 },
+                        self.solid(dot_col),
+                    );
+                }
+                let cancel_w = if st.sleep_timer_active { 66.0 } else { 0.0 };
+                let st_disp = self.res.middle_ellipsis(&status_txt, iw - cancel_w - 20.0, &self.res.fmt_small);
+                self.draw_text_tabular(
+                    &st_disp,
+                    &self.res.fmt_small,
+                    RectF::new(ix + 14.0, r1_y, iw - cancel_w - 18.0, 22.0),
+                    rgba(0.95, 0.98, 1.0, if st.sleep_timer_active { 0.98 } else { 0.76 }),
+                );
+                if st.sleep_timer_active {
+                    let r_can = RectF::new(ix + iw - cancel_w, r1_y, cancel_w, 22.0);
+                    let hov = st.hovered == Some(HitId::SleepTimerCancel);
+                    self.draw_button_bg(r_can, 10.0, hov, false, false, hov, true);
+                    self.draw_text(tr(lang, "解除", "Cancel"), &self.res.fmt_small_center, r_can, rgba(1.0, 0.88, 0.88, 0.95));
+                    if let Some(iv) = r_can.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::SleepTimerCancel, rect: iv });
+                    }
+                }
+
+                let r2_y = r1_y + 28.0;
+                let presets: [u32; 5] = [15, 30, 45, 60, 90];
+                let gap = 6.0;
+                let pw = (iw - gap * 4.0) / 5.0;
+                for (i, &mins) in presets.iter().enumerate() {
+                    let pr = RectF::new(ix + i as f32 * (pw + gap), r2_y, pw, 22.0);
+                    let id = HitId::SleepTimerStart(mins);
+                    let hov = st.hovered.as_ref() == Some(&id);
+                    self.draw_button_bg(pr, 10.0, hov, false, false, false, true);
+                    let lbl = if en { format!("{}m", mins) } else { format!("{}分", mins) };
+                    self.draw_text(&lbl, &self.res.fmt_small_center, pr, rgba(0.95, 0.98, 1.0, 0.92));
+                    if let Some(iv) = pr.intersect(body) {
+                        st.hits.push(HitBox { id, rect: iv });
+                    }
+                }
+
+                let r3_y = r2_y + 28.0;
+                let step_btns = [
+                    (HitId::SleepTimerAdjustMin(-5), "−5"),
+                    (HitId::SleepTimerAdjustMin(-1), "−1"),
+                ];
+                let mut cx = ix;
+                for (id, lbl) in step_btns {
+                    let br = RectF::new(cx, r3_y, 38.0, 22.0);
+                    self.draw_button_bg(br, 10.0, st.hovered.as_ref() == Some(&id), false, false, false, true);
+                    self.draw_text(lbl, &self.res.fmt_small_center, br, rgba(0.95, 0.98, 1.0, 0.90));
+                    if let Some(iv) = br.intersect(body) {
+                        st.hits.push(HitBox { id, rect: iv });
+                    }
+                    cx += 42.0;
+                }
+                let val_r = RectF::new(cx, r3_y, 76.0, 22.0);
+                self.draw_recessed_well(val_r, 10.0);
+                let cust_lbl = if en {
+                    format!("{} min", cfg.sleep_timer_last_min)
+                } else {
+                    format!("{} 分", cfg.sleep_timer_last_min)
+                };
+                self.draw_text_tabular(&cust_lbl, &self.res.fmt_small_center, val_r, rgba(0.96, 0.98, 1.0, 0.96));
+                cx += 80.0;
+                for (id, lbl) in [(HitId::SleepTimerAdjustMin(1), "+1"), (HitId::SleepTimerAdjustMin(5), "+5")] {
+                    let br = RectF::new(cx, r3_y, 38.0, 22.0);
+                    self.draw_button_bg(br, 10.0, st.hovered.as_ref() == Some(&id), false, false, false, true);
+                    self.draw_text(lbl, &self.res.fmt_small_center, br, rgba(0.95, 0.98, 1.0, 0.90));
+                    if let Some(iv) = br.intersect(body) {
+                        st.hits.push(HitBox { id, rect: iv });
+                    }
+                    cx += 42.0;
+                }
+                let start_r = RectF::new(cx + 4.0, r3_y, (ix + iw - cx - 4.0).max(64.0), 22.0);
+                let hov_st = st.hovered == Some(HitId::SleepTimerStartCustom);
+                self.draw_button_bg(start_r, 10.0, hov_st, true, false, false, false);
+                self.draw_text(
+                    if st.sleep_timer_active {
+                        tr(lang, "再設定", "Restart")
+                    } else {
+                        tr(lang, "開始", "Start")
+                    },
+                    &self.res.fmt_small_center,
+                    start_r,
+                    rgba(1.0, 1.0, 1.0, 0.99),
+                );
+                if let Some(iv) = start_r.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::SleepTimerStartCustom, rect: iv });
+                }
+            }
+            y += card_h + 10.0;
+        }
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "曲の最後まで待って停止", "Finish Current Track"),
+            tr(lang, "満了時に曲が再生中なら最後まで待ってから一時停止", "Wait until the current track ends before pausing"),
+            cfg.sleep_timer_finish_track, HitId::ToggleSleepFinishTrack, body, st,
+        );
+        let strict_lock = cfg.bit_perfect_mode == BitPerfectMode::Strict;
+        let fade_disabled = if strict_lock {
+            Some(tr(lang, "厳密ビットパーフェクト有効中は音量 100% 固定のためフェード不可", "Disabled while Strict Bit-Perfect locks volume at 100%"))
+        } else {
+            None
+        };
+        y = self.draw_toggle_row_ex(
+            x, row_w, y,
+            tr(lang, "フェードアウト", "Fade Out Volume"),
+            tr(lang, "終了前に徐々に音量を下げ、一時停止後に元の音量へ復元", "Gently lowers volume before pausing and restores it afterward"),
+            fade_disabled,
+            cfg.sleep_timer_fade_out, HitId::ToggleSleepFadeOut, body, st,
+        );
+        let fade_dur_disabled = if strict_lock {
+            fade_disabled
+        } else if !cfg.sleep_timer_fade_out {
+            Some(tr(lang, "フェードアウトがオフのため無効", "Enable Fade Out Volume to configure duration"))
+        } else {
+            None
+        };
+        let _ = self.draw_segmented_row_ex(
+            31, x, row_w, y, tr(lang, "フェード時間", "Fade Duration"),
+            tr(lang, "フェードアウトにかける秒数（曲終了待ち時は曲末に合わせて調整）", "Seconds spent fading out before pausing"),
+            fade_dur_disabled, cfg.sleep_timer_fade_sec,
+            &[
+                (10, tr(lang, "10秒", "10s"), HitId::SetSleepFadeSec(10)),
+                (15, tr(lang, "15秒", "15s"), HitId::SetSleepFadeSec(15)),
+                (30, tr(lang, "30秒", "30s"), HitId::SetSleepFadeSec(30)),
+                (60, tr(lang, "60秒", "60s"), HitId::SetSleepFadeSec(60)),
+            ],
+            body, st,
         );
         unsafe {
             self.rt.PopAxisAlignedClip();
@@ -5753,23 +6135,82 @@ impl<'a> DrawCtx<'a> {
 
     fn draw_tab_audio(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
         let lang = cfg.ui_language;
-        // 3 section headers (26+32+32=90) + device row (44) + 5 seg rows (210) + EQ block (82) + 7 toggles (350) + pad
-        let content_h = 92.0 + 44.0 + 5.0 * 42.0 + 84.0 + 7.0 * 50.0 + 18.0;
+        let eq_status_h = if st.eq_status_msg.is_empty() { 0.0 } else { 18.0 };
+        let est_iw = (body.w - 14.0 - 20.0).max(120.0);
+        let active_band_count = if cfg.eq_custom_enabled {
+            cfg.custom_eq.bands.len()
+        } else {
+            EqProfile::from_preset(cfg.eq_preset).bands.len()
+        };
+        let peq_chip_rows = Self::compute_peq_chip_rows(active_band_count, est_iw);
+        let peq_chips_h = (peq_chip_rows as f32) * 26.0 + 4.0;
+        let eq_card_h = match st.eq_editor_mode {
+            EqEditorMode::Graphic10 => 386.0 + eq_status_h,
+            EqEditorMode::Parametric => 382.0 + peq_chips_h + eq_status_h,
+        };
+        let dev_items_count = 1 + st
+            .audio_devices
+            .iter()
+            .filter(|d| !d.name.is_empty() && d.name != "auto")
+            .count();
+        const DEV_DROPDOWN_MAX_ROWS: usize = 7;
+        let dev_total_list_h = 10.0 + (dev_items_count as f32) * 26.0;
+        let dev_visible_list_h = dev_total_list_h.min(10.0 + (DEV_DROPDOWN_MAX_ROWS as f32) * 26.0);
+        let dev_dropdown_h = if st.audio_device_dropdown_open {
+            st.audio_device_dropdown_max_scroll = (dev_total_list_h - dev_visible_list_h).max(0.0);
+            st.audio_device_dropdown_scroll = st
+                .audio_device_dropdown_scroll
+                .clamp(0.0, st.audio_device_dropdown_max_scroll);
+            dev_visible_list_h + 8.0
+        } else {
+            st.audio_device_dropdown_rect = RectF::default();
+            st.audio_device_dropdown_max_scroll = 0.0;
+            st.audio_device_dropdown_scroll = 0.0;
+            0.0
+        };
+        // 5 headers (154) + device row (44 + dropdown) + signal card (72)
+        // + 17 seg rows (714) + EQ preset grid (86) + EQ studio (eq_card_h + 10) + 8 compact toggles (320) + pad (20)
+        let content_h =
+            154.0 + 44.0 + dev_dropdown_h + 72.0 + 17.0 * 42.0 + 86.0 + eq_card_h + 10.0 + 8.0 * 40.0 + 20.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
+
+        let bp_on = cfg.bit_perfect_mode.is_active();
+        let strict_on = cfg.bit_perfect_mode == BitPerfectMode::Strict;
+        let bp_reason = if bp_on {
+            Some(tr(
+                lang,
+                "ビットパーフェクト有効中はバイパスされます",
+                "Bypassed while Bit-Perfect mode is active",
+            ))
+        } else {
+            None
+        };
+        let excl_effective = cfg.audio_exclusive || bp_on || cfg.dsd_output_mode == DsdOutputMode::Dop;
+        let norm_mode = cfg.effective_loudness_norm_mode();
 
         unsafe {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "出力・音質", "Output & Audio Quality"), false, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "出力・シグナルパス", "Output & Signal Path"), false, body);
 
-        // Output device selector row
+        // Output device dropdown selector row
         {
             let row_h = 36.0;
             let row = RectF::new(x, y, row_w, row_h);
-            if row.intersect(body).is_some() {
+            if let Some(vis_row) = row.intersect(body) {
+                st.hover_hints.push((
+                    vis_row,
+                    tr(
+                        lang,
+                        "クリックで出力デバイス一覧を開いて選択 · 右のボタンで一覧を再取得",
+                        "Click to pick from all detected audio outputs · Refresh button re-scans devices",
+                    )
+                    .into(),
+                    false,
+                ));
                 let ctrl_w = (row_w * 0.55).clamp(210.0, 326.0);
                 self.draw_text(
                     tr(lang, "出力デバイス", "Output Device"),
@@ -5780,18 +6221,11 @@ impl<'a> DrawCtx<'a> {
                 let rx = x + row_w - ctrl_w;
                 let cy = y + row_h * 0.5;
                 let btn_s = 26.0;
-                let r_prev = RectF::new(rx, cy - btn_s * 0.5, btn_s, btn_s);
                 let r_ref = RectF::new(rx + ctrl_w - btn_s, cy - btn_s * 0.5, btn_s, btn_s);
-                let r_next = RectF::new(r_ref.x - btn_s - 4.0, cy - btn_s * 0.5, btn_s, btn_s);
-                let dev_box = RectF::new(r_prev.right() + 4.0, cy - 14.0, (r_next.x - r_prev.right() - 8.0).max(80.0), 28.0);
+                let dev_box = RectF::new(rx, cy - 14.0, (r_ref.x - rx - 6.0).max(120.0), 28.0);
+                let hov_dd = st.hovered == Some(HitId::AudioDeviceDropdownToggle);
+                self.draw_button_bg(dev_box, 12.0, hov_dd, st.audio_device_dropdown_open, false, false, true);
 
-                self.draw_button_bg(r_prev, 13.0, st.hovered == Some(HitId::AudioDevicePrev), false, false, false, true);
-                self.draw_text("‹", &self.res.fmt_body_med, RectF::new(r_prev.x + 9.0, r_prev.y - 1.0, 12.0, r_prev.h), rgba(0.96, 0.98, 1.0, 0.94));
-                if let Some(iv) = r_prev.intersect(body) {
-                    st.hits.push(HitBox { id: HitId::AudioDevicePrev, rect: iv });
-                }
-
-                self.draw_recessed_well(dev_box, 14.0);
                 let active_label = if cfg.audio_device.is_empty() || cfg.audio_device == "auto" {
                     tr(lang, "システム既定 (自動)", "System Default (Auto)").to_string()
                 } else {
@@ -5801,18 +6235,22 @@ impl<'a> DrawCtx<'a> {
                         .map(|d| d.description.clone())
                         .unwrap_or_else(|| cfg.audio_device.clone())
                 };
-                let disp = self.res.middle_ellipsis(&active_label, dev_box.w - 16.0, &self.res.fmt_small);
+                let disp = self.res.middle_ellipsis(&active_label, dev_box.w - 30.0, &self.res.fmt_small);
                 self.draw_text(
                     &disp,
-                    &self.res.fmt_small_center,
-                    RectF::new(dev_box.x + 6.0, dev_box.y, dev_box.w - 12.0, dev_box.h),
+                    &self.res.fmt_small,
+                    RectF::new(dev_box.x + 10.0, dev_box.y, dev_box.w - 28.0, dev_box.h),
                     rgba(0.96, 0.98, 1.0, 0.96),
                 );
-
-                self.draw_button_bg(r_next, 13.0, st.hovered == Some(HitId::AudioDeviceNext), false, false, false, true);
-                self.draw_text("›", &self.res.fmt_body_med, RectF::new(r_next.x + 10.0, r_next.y - 1.0, 12.0, r_next.h), rgba(0.96, 0.98, 1.0, 0.94));
-                if let Some(iv) = r_next.intersect(body) {
-                    st.hits.push(HitBox { id: HitId::AudioDeviceNext, rect: iv });
+                let arrow_txt = if st.audio_device_dropdown_open { "▴" } else { "▾" };
+                self.draw_text(
+                    arrow_txt,
+                    &self.res.fmt_small_center,
+                    RectF::new(dev_box.right() - 22.0, dev_box.y, 18.0, dev_box.h),
+                    rgba(0.86, 0.92, 1.0, 0.86),
+                );
+                if let Some(iv) = dev_box.intersect(body) {
+                    st.hits.push(HitBox { id: HitId::AudioDeviceDropdownToggle, rect: iv });
                 }
 
                 self.draw_button_bg(r_ref, 13.0, st.hovered == Some(HitId::AudioDeviceRefresh), false, false, false, true);
@@ -5822,18 +6260,318 @@ impl<'a> DrawCtx<'a> {
                 }
             }
             y += row_h + 8.0;
+
+            if st.audio_device_dropdown_open {
+                let list_h = dev_visible_list_h;
+                let list_box = RectF::new(x, y - 2.0, row_w, list_h);
+                st.audio_device_dropdown_rect = list_box.intersect(body).unwrap_or_default();
+                if list_box.intersect(body).is_some() {
+                    self.draw_recessed_well(list_box, 12.0);
+                    let inner_clip = RectF::new(
+                        list_box.x + 2.0,
+                        list_box.y + 4.0,
+                        (list_box.w - 4.0).max(1.0),
+                        (list_box.h - 8.0).max(1.0),
+                    );
+                    let has_dd_scroll = st.audio_device_dropdown_max_scroll > 0.5;
+                    let item_w = if has_dd_scroll { list_box.w - 18.0 } else { list_box.w - 12.0 };
+                    let mut iy = list_box.y + 5.0 - st.audio_device_dropdown_scroll;
+                    let cur_dev = if cfg.audio_device.trim().is_empty() {
+                        "auto"
+                    } else {
+                        cfg.audio_device.trim()
+                    };
+
+                    let mut entries: Vec<(usize, String, bool)> = Vec::with_capacity(dev_items_count);
+                    entries.push((
+                        0,
+                        tr(lang, "システム既定 (自動)", "System Default (Auto)").to_string(),
+                        cur_dev == "auto",
+                    ));
+                    for (raw_i, d) in st.audio_devices.iter().enumerate() {
+                        if d.name.is_empty() || d.name == "auto" {
+                            continue;
+                        }
+                        entries.push((raw_i + 1, d.description.clone(), cur_dev == d.name));
+                    }
+
+                    unsafe {
+                        self.rt.PushAxisAlignedClip(&r2d(inner_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                    for (sel_id, label, is_cur) in entries {
+                        let ir = RectF::new(list_box.x + 6.0, iy, item_w, 24.0);
+                        if let Some(vis_ir) = ir.intersect(inner_clip) {
+                            let id = HitId::AudioDeviceSelect(sel_id);
+                            let hov = st.hovered.as_ref() == Some(&id);
+                            if is_cur || hov {
+                                self.draw_button_bg(ir, 8.0, hov, is_cur, false, false, false);
+                            }
+                            if is_cur {
+                                self.draw_text(
+                                    "✓",
+                                    &self.res.fmt_small_center,
+                                    RectF::new(ir.x + 4.0, ir.y, 16.0, ir.h),
+                                    rgba(1.0, 1.0, 1.0, 0.98),
+                                );
+                            }
+                            let disp = self.res.middle_ellipsis(&label, ir.w - 28.0, &self.res.fmt_small);
+                            self.draw_text(
+                                &disp,
+                                &self.res.fmt_small,
+                                RectF::new(ir.x + 22.0, ir.y, ir.w - 28.0, ir.h),
+                                if is_cur { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.88) },
+                            );
+                            if let Some(iv) = vis_ir.intersect(body) {
+                                st.hits.push(HitBox { id, rect: iv });
+                            }
+                        }
+                        iy += 26.0;
+                    }
+                    unsafe {
+                        self.rt.PopAxisAlignedClip();
+                    }
+                    if has_dd_scroll {
+                        let track_h = (list_box.h - 16.0).max(20.0);
+                        let thumb_h = ((list_box.h / dev_total_list_h) * track_h).clamp(18.0, track_h);
+                        let frac = (st.audio_device_dropdown_scroll / st.audio_device_dropdown_max_scroll).clamp(0.0, 1.0);
+                        let thumb_y = list_box.y + 8.0 + frac * (track_h - thumb_h);
+                        let thumb_r = RectF::new(list_box.right() - 7.0, thumb_y, 3.0, thumb_h);
+                        unsafe {
+                            self.rt.FillRoundedRectangle(
+                                &rr(thumb_r, 1.5),
+                                self.solid(rgba(1.0, 1.0, 1.0, 0.34)),
+                            );
+                        }
+                    }
+                }
+                y += list_h + 8.0;
+            }
         }
 
-        y = self.draw_segmented_row(
-            19, x, row_w, y, tr(lang, "リサンプリング音質", "Audio Resampling"), cfg.audio_quality,
+        // Live Signal Path verification card
+        {
+            let card_h = 62.0;
+            let card = RectF::new(x, y, row_w, card_h);
+            if let Some(vis_card) = card.intersect(body) {
+                st.hover_hints.push((
+                    vis_card,
+                    tr(
+                        lang,
+                        "再生中の実測サンプルレート・出力方式・適用中の DSP をリアルタイム表示",
+                        "Live verification of active output backend, sample rate, and DSP chain",
+                    )
+                    .into(),
+                    false,
+                ));
+                self.draw_recessed_well(card, 12.0);
+                let sp = &st.audio_signal_path;
+                let (dot_col, pill_bg, pill_rim) = match sp.badge {
+                    SignalPathBadge::BitPerfectStrict | SignalPathBadge::BitPerfectBypass => (
+                        rgba(0.32, 0.92, 0.62, 0.98),
+                        rgba(0.18, 0.55, 0.36, 0.30),
+                        rgba(0.38, 0.95, 0.66, 0.44),
+                    ),
+                    SignalPathBadge::DsdDop => (
+                        rgba(0.76, 0.56, 1.0, 0.98),
+                        rgba(0.46, 0.28, 0.78, 0.34),
+                        rgba(0.80, 0.62, 1.0, 0.48),
+                    ),
+                    SignalPathBadge::Upsampled => (
+                        rgba(0.38, 0.78, 1.0, 0.98),
+                        rgba(0.18, 0.44, 0.72, 0.32),
+                        rgba(0.44, 0.82, 1.0, 0.44),
+                    ),
+                    SignalPathBadge::Fallback => (
+                        rgba(1.0, 0.74, 0.32, 0.98),
+                        rgba(0.68, 0.44, 0.14, 0.32),
+                        rgba(1.0, 0.78, 0.38, 0.46),
+                    ),
+                    SignalPathBadge::Idle | SignalPathBadge::Standard => (
+                        rgba(0.78, 0.84, 0.94, 0.88),
+                        rgba(1.0, 1.0, 1.0, 0.08),
+                        rgba(1.0, 1.0, 1.0, 0.16),
+                    ),
+                };
+                let badge_label = if sp.badge_text.is_empty() {
+                    tr(lang, "待機中 · 標準出力", "Ready · Standard Output")
+                } else {
+                    sp.badge_text.as_str()
+                };
+                let badge_w = (self.res.measure_text_width(badge_label, &self.res.fmt_small) + 26.0)
+                    .clamp(112.0, card.w - 20.0);
+                let pill_r = RectF::new(card.x + 10.0, card.y + 7.0, badge_w, 20.0);
+                unsafe {
+                    self.rt.FillRoundedRectangle(&rr(pill_r, 10.0), self.solid(pill_bg));
+                    self.rt.DrawRoundedRectangle(&rr(pill_r, 10.0), self.solid(pill_rim), 0.85, None);
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(pill_r.x + 10.0, pill_r.y + pill_r.h * 0.5),
+                            radiusX: 3.2,
+                            radiusY: 3.2,
+                        },
+                        self.solid(dot_col),
+                    );
+                }
+                self.draw_text(
+                    badge_label,
+                    &self.res.fmt_small,
+                    RectF::new(pill_r.x + 18.0, pill_r.y, pill_r.w - 22.0, pill_r.h),
+                    rgba(0.97, 0.99, 1.0, 0.96),
+                );
+                let detail_txt = if sp.detail_line.is_empty() {
+                    tr(lang, "再生時に実測レート・フォーマットを表示", "Play media to inspect live sample rate & format")
+                } else {
+                    sp.detail_line.as_str()
+                };
+                let detail_disp = self.res.middle_ellipsis(detail_txt, card.w - 22.0, &self.res.fmt_small);
+                self.draw_text(
+                    &detail_disp,
+                    &self.res.fmt_small,
+                    RectF::new(card.x + 11.0, card.y + 29.0, card.w - 22.0, 16.0),
+                    rgba(0.94, 0.97, 1.0, 0.93),
+                );
+                if !sp.sub_line.is_empty() {
+                    let sub_disp = self.res.middle_ellipsis(&sp.sub_line, card.w - 22.0, &self.res.fmt_small);
+                    self.draw_text(
+                        &sub_disp,
+                        &self.res.fmt_small,
+                        RectF::new(card.x + 11.0, card.y + 44.0, card.w - 22.0, 15.0),
+                        rgba(0.76, 0.82, 0.92, 0.78),
+                    );
+                }
+            }
+            y += card_h + 10.0;
+        }
+
+        y = self.draw_segmented_row_ex(
+            22, x, row_w, y, tr(lang, "ビットパーフェクト", "Bit-Perfect"),
+            tr(lang, "DSP バイパス＋WASAPI 排他で DAC へ直送（厳密は音量 100%・速度 1x 固定）", "WASAPI Exclusive + full DSP bypass (Strict also locks volume 100% and 1.0x speed)"),
+            None, cfg.bit_perfect_mode,
+            &[
+                (BitPerfectMode::Off, BitPerfectMode::Off.label(lang), HitId::SetBitPerfectMode(BitPerfectMode::Off)),
+                (BitPerfectMode::DspBypass, BitPerfectMode::DspBypass.label(lang), HitId::SetBitPerfectMode(BitPerfectMode::DspBypass)),
+                (BitPerfectMode::Strict, BitPerfectMode::Strict.label(lang), HitId::SetBitPerfectMode(BitPerfectMode::Strict)),
+            ],
+            body, st,
+        );
+        let buf_disabled = if !excl_effective {
+            Some(tr(lang, "WASAPI 排他・ビットパーフェクト・DoP のいずれかが有効なときに調整可能", "Available when WASAPI Exclusive, Bit-Perfect, or DSD DoP is enabled"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            23, x, row_w, y, tr(lang, "排他バッファ", "Exclusive Buffer"),
+            tr(lang, "WASAPI 排他出力時のバッファ長（音切れ時は「安定 50ms」を推奨）", "WASAPI exclusive buffer size (use Safe 50ms if dropouts occur)"),
+            buf_disabled, cfg.wasapi_buffer_mode,
+            &[
+                (WasapiBufferMode::Default, WasapiBufferMode::Default.label(lang), HitId::SetWasapiBufferMode(WasapiBufferMode::Default)),
+                (WasapiBufferMode::Min, WasapiBufferMode::Min.label(lang), HitId::SetWasapiBufferMode(WasapiBufferMode::Min)),
+                (WasapiBufferMode::Safe50ms, WasapiBufferMode::Safe50ms.label(lang), HitId::SetWasapiBufferMode(WasapiBufferMode::Safe50ms)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row_ex(
+            28, x, row_w, y, tr(lang, "DSD 出力", "DSD Output"),
+            tr(lang, "DSF / DFF 再生時に PCM 変換または DoP パススルーを選択（非対応 DAC は自動復帰）", "Choose PCM conversion or DoP passthrough for DSF/DFF (auto-fallbacks if unsupported)"),
+            None, cfg.dsd_output_mode,
+            &[
+                (DsdOutputMode::Pcm, DsdOutputMode::Pcm.label(lang), HitId::SetDsdOutputMode(DsdOutputMode::Pcm)),
+                (DsdOutputMode::Dop, DsdOutputMode::Dop.label(lang), HitId::SetDsdOutputMode(DsdOutputMode::Dop)),
+            ],
+            body, st,
+        );
+        let excl_disabled = if bp_on {
+            Some(tr(lang, "ビットパーフェクト有効中は自動で排他出力になります", "Automatically forced ON while Bit-Perfect is enabled"))
+        } else {
+            None
+        };
+        y = self.draw_toggle_row_ex(
+            x, row_w, y,
+            tr(lang, "WASAPI 排他モード", "WASAPI Exclusive"),
+            tr(lang, "Windows ミキサーを回避して DAC へ直接出力（ビジュアライザはダミー動作へ切替）", "Bypass Windows mixer for direct DAC output (visualizer switches to smooth fallback)"),
+            excl_disabled,
+            if bp_on { true } else { cfg.audio_exclusive },
+            HitId::ToggleAudioExclusive, body, st,
+        );
+
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "アップサンプリング・音質", "Upsampling & Quality"), true, body);
+        y = self.draw_segmented_row_ex(
+            24, x, row_w, y, tr(lang, "アップサンプリング", "Upsampling"),
+            tr(lang, "音声のサンプルレートを高精度リサンプリング（整数倍は 44.1k/48k 系を厳密維持）", "Upsample audio via SoX (Integer preserves strict 44.1k / 48k families)"),
+            bp_reason, cfg.audio_upsample_mode,
+            &[
+                (AudioUpsampleMode::Off, AudioUpsampleMode::Off.label(lang), HitId::SetAudioUpsampleMode(AudioUpsampleMode::Off)),
+                (AudioUpsampleMode::IntegerMultiple, AudioUpsampleMode::IntegerMultiple.label(lang), HitId::SetAudioUpsampleMode(AudioUpsampleMode::IntegerMultiple)),
+                (AudioUpsampleMode::Fixed96k, AudioUpsampleMode::Fixed96k.label(lang), HitId::SetAudioUpsampleMode(AudioUpsampleMode::Fixed96k)),
+                (AudioUpsampleMode::Fixed192k, AudioUpsampleMode::Fixed192k.label(lang), HitId::SetAudioUpsampleMode(AudioUpsampleMode::Fixed192k)),
+                (AudioUpsampleMode::Fixed384k, AudioUpsampleMode::Fixed384k.label(lang), HitId::SetAudioUpsampleMode(AudioUpsampleMode::Fixed384k)),
+            ],
+            body, st,
+        );
+        let ceil_disabled = if bp_on {
+            bp_reason
+        } else if cfg.audio_upsample_mode != AudioUpsampleMode::IntegerMultiple {
+            Some(tr(lang, "アップサンプリング「整数倍」選択時のみ有効", "Only applies when Upsampling is set to Integer"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            25, x, row_w, y, tr(lang, "整数倍の上限", "Integer Ceiling"),
+            tr(lang, "整数倍アップサンプリング時の最大サンプルレート上限", "Maximum rate ceiling for integer-multiple upsampling"),
+            ceil_disabled, cfg.audio_upsample_max_rate,
+            &[
+                (AudioUpsampleMaxRate::K96, AudioUpsampleMaxRate::K96.label(), HitId::SetAudioUpsampleMaxRate(AudioUpsampleMaxRate::K96)),
+                (AudioUpsampleMaxRate::K192, AudioUpsampleMaxRate::K192.label(), HitId::SetAudioUpsampleMaxRate(AudioUpsampleMaxRate::K192)),
+                (AudioUpsampleMaxRate::K384, AudioUpsampleMaxRate::K384.label(), HitId::SetAudioUpsampleMaxRate(AudioUpsampleMaxRate::K384)),
+                (AudioUpsampleMaxRate::K768, AudioUpsampleMaxRate::K768.label(), HitId::SetAudioUpsampleMaxRate(AudioUpsampleMaxRate::K768)),
+            ],
+            body, st,
+        );
+        let sox_disabled = if bp_on {
+            bp_reason
+        } else if cfg.audio_upsample_mode == AudioUpsampleMode::Off
+            && cfg.audio_quality == AudioQualityProfile::Standard
+        {
+            Some(tr(lang, "高精度リサンプリングまたはアップサンプリング有効時に適用", "Applies when High-Precision resampling or Upsampling is enabled"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            26, x, row_w, y, tr(lang, "SoX フィルタ", "SoX Filter"),
+            tr(lang, "SoX リサンプラの計算精度と通過帯域特性（28bit / Cheby / 33bit）", "SoX resampler filter precision and passband response"),
+            sox_disabled, cfg.sox_filter_mode,
+            &[
+                (SoxFilterMode::Standard, SoxFilterMode::Standard.label(lang), HitId::SetSoxFilterMode(SoxFilterMode::Standard)),
+                (SoxFilterMode::Chebyshev, SoxFilterMode::Chebyshev.label(lang), HitId::SetSoxFilterMode(SoxFilterMode::Chebyshev)),
+                (SoxFilterMode::Ultra33, SoxFilterMode::Ultra33.label(lang), HitId::SetSoxFilterMode(SoxFilterMode::Ultra33)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row_ex(
+            27, x, row_w, y, tr(lang, "出力ビット形式", "Bit Format"),
+            tr(lang, "DAC へ渡すサンプル形式（自動 / 32-bit Float / 32-bit PCM）", "Output sample format sent to audio backend"),
+            bp_reason, cfg.audio_output_format,
+            &[
+                (AudioOutputFormat::Auto, AudioOutputFormat::Auto.label(lang), HitId::SetAudioOutputFormat(AudioOutputFormat::Auto)),
+                (AudioOutputFormat::Float32, AudioOutputFormat::Float32.label(lang), HitId::SetAudioOutputFormat(AudioOutputFormat::Float32)),
+                (AudioOutputFormat::Int32, AudioOutputFormat::Int32.label(lang), HitId::SetAudioOutputFormat(AudioOutputFormat::Int32)),
+            ],
+            body, st,
+        );
+        y = self.draw_segmented_row_ex(
+            19, x, row_w, y, tr(lang, "リサンプリング", "Resampling"),
+            tr(lang, "標準または SoX 高精度リサンプリングを選択", "Standard vs high-precision SoX audio resampler"),
+            bp_reason, cfg.audio_quality,
             &[
                 (AudioQualityProfile::Standard, AudioQualityProfile::Standard.label(lang), HitId::SetAudioQuality(AudioQualityProfile::Standard)),
                 (AudioQualityProfile::HighPrecision, AudioQualityProfile::HighPrecision.label(lang), HitId::SetAudioQuality(AudioQualityProfile::HighPrecision)),
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            20, x, row_w, y, tr(lang, "ReplayGain (音量タグ)", "ReplayGain"), cfg.replaygain,
+        y = self.draw_segmented_row_ex(
+            20, x, row_w, y, tr(lang, "ReplayGain", "ReplayGain"),
+            tr(lang, "ファイルに埋め込まれた音量タグ（トラック／アルバム）を適用", "Apply embedded ReplayGain track or album tags"),
+            bp_reason, cfg.replaygain,
             &[
                 (ReplayGainMode::Off, ReplayGainMode::Off.label(lang), HitId::SetReplayGain(ReplayGainMode::Off)),
                 (ReplayGainMode::Track, ReplayGainMode::Track.label(lang), HitId::SetReplayGain(ReplayGainMode::Track)),
@@ -5842,80 +6580,228 @@ impl<'a> DrawCtx<'a> {
             body, st,
         );
 
-        // Equalizer preset grid (7 presets in 2 clean rows)
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "イコライザ・処理", "Equalizer & Processing"), true, body);
+
+        // Equalizer preset grid (7 built-in presets + Custom button in 4x2 grid)
         {
             let lbl_r = RectF::new(x, y, row_w, 20.0);
             if lbl_r.intersect(body).is_some() {
-                self.draw_text(tr(lang, "イコライザ", "Equalizer"), &self.res.fmt_body_med, lbl_r, rgba(0.96, 0.98, 1.0, 0.95));
+                self.draw_text(
+                    tr(lang, "イコライザ", "Equalizer"),
+                    &self.res.fmt_body_med,
+                    lbl_r,
+                    if bp_on { rgba(0.70, 0.75, 0.84, 0.44) } else { rgba(0.96, 0.98, 1.0, 0.95) },
+                );
             }
             y += 22.0;
             let eq_well = RectF::new(x, y, row_w, 56.0);
-            if eq_well.intersect(body).is_some() {
+            if let Some(vis_well) = eq_well.intersect(body) {
+                if let Some(reason) = bp_reason {
+                    st.hover_hints.push((vis_well, reason.to_string(), true));
+                } else {
+                    st.hover_hints.push((
+                        vis_well,
+                        tr(lang, "プリセット切替またはカスタムで自由な GEQ / PEQ を編集", "Pick an EQ preset or switch to Custom GEQ / PEQ").into(),
+                        false,
+                    ));
+                }
                 self.draw_recessed_well(eq_well, 12.0);
                 let pad = 6.0;
                 let gap = 6.0;
-                let row1 = &EqPreset::ALL[..4];
-                let row2 = &EqPreset::ALL[4..];
-                for (r_idx, slice) in [row1, row2].into_iter().enumerate() {
-                    let count = slice.len() as f32;
-                    let bw = (eq_well.w - pad * 2.0 - gap * (count - 1.0)) / count;
-                    let by = eq_well.y + 4.0 + r_idx as f32 * 26.0;
-                    for (i, &preset) in slice.iter().enumerate() {
-                        let br = RectF::new(eq_well.x + pad + i as f32 * (bw + gap), by, bw, 22.0);
-                        let id = HitId::SetEqPreset(preset);
-                        let active = cfg.eq_preset == preset;
-                        let hov = st.hovered.as_ref() == Some(&id);
-                        if active || hov {
+                let bw = (eq_well.w - pad * 2.0 - gap * 3.0) / 4.0;
+                for (idx, &preset) in EqPreset::ALL.iter().enumerate() {
+                    let r_idx = idx / 4;
+                    let c_idx = idx % 4;
+                    let br = RectF::new(
+                        eq_well.x + pad + c_idx as f32 * (bw + gap),
+                        eq_well.y + 4.0 + r_idx as f32 * 26.0,
+                        bw,
+                        22.0,
+                    );
+                    let id = HitId::SetEqPreset(preset);
+                    let active = !cfg.eq_custom_enabled && cfg.eq_preset == preset;
+                    let hov = !bp_on && st.hovered.as_ref() == Some(&id);
+                    if active || hov {
+                        if bp_on {
+                            unsafe {
+                                self.rt.FillRoundedRectangle(&rr(br, 11.0), self.solid(rgba(1.0, 1.0, 1.0, 0.08)));
+                            }
+                        } else {
                             self.draw_button_bg(br, 11.0, hov, active, false, false, false);
                         }
-                        let tc = if active {
-                            rgba(1.0, 1.0, 1.0, 0.99)
-                        } else {
-                            rgba(0.84, 0.88, 0.95, 0.78)
-                        };
-                        self.draw_text(preset.label(lang), &self.res.fmt_small_center, br, tc);
+                    }
+                    let tc = if bp_on {
+                        rgba(0.76, 0.80, 0.88, if active { 0.48 } else { 0.30 })
+                    } else if active {
+                        rgba(1.0, 1.0, 1.0, 0.99)
+                    } else {
+                        rgba(0.84, 0.88, 0.95, 0.78)
+                    };
+                    self.draw_text(preset.label(lang), &self.res.fmt_small_center, br, tc);
+                    if !bp_on {
                         if let Some(iv) = br.intersect(body) {
                             st.hits.push(HitBox { id, rect: iv });
                         }
                     }
                 }
+                let custom_r = RectF::new(
+                    eq_well.x + pad + 3.0 * (bw + gap),
+                    eq_well.y + 30.0,
+                    bw,
+                    22.0,
+                );
+                let active = cfg.eq_custom_enabled;
+                let hov = !bp_on && st.hovered == Some(HitId::SetEqCustom);
+                if active || hov {
+                    if bp_on {
+                        unsafe {
+                            self.rt.FillRoundedRectangle(&rr(custom_r, 11.0), self.solid(rgba(1.0, 1.0, 1.0, 0.08)));
+                        }
+                    } else {
+                        self.draw_button_bg(custom_r, 11.0, hov, active, false, false, false);
+                    }
+                }
+                let tc = if bp_on {
+                    rgba(0.76, 0.80, 0.88, if active { 0.48 } else { 0.30 })
+                } else if active {
+                    rgba(1.0, 1.0, 1.0, 0.99)
+                } else {
+                    rgba(0.84, 0.88, 0.95, 0.82)
+                };
+                self.draw_text(tr(lang, "カスタム", "Custom"), &self.res.fmt_small_center, custom_r, tc);
+                if !bp_on {
+                    if let Some(iv) = custom_r.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::SetEqCustom, rect: iv });
+                    }
+                }
             }
-            y += 62.0;
+            y += 64.0;
         }
+
+        // Full Custom EQ Studio Card (grayed out and interaction-disabled during Bit-Perfect)
+        y = self.draw_eq_studio_card(x, y, row_w, eq_card_h, cfg, bp_reason, body, st);
+
+        // Loudness normalization (Off / Per-Track LUFS / Dynamic) + Target LUFS + Peak Limiter
+        y = self.draw_segmented_row_ex(
+            32, x, row_w, y, tr(lang, "音量正規化", "Loudness Norm"),
+            tr(lang, "曲ごと (LUFS): 曲平均で一定音量に調整（曲中変動なし） / 動的: リアルタイム均一化", "Per-Track (LUFS): fixed gain per track (no mid-song pumping) / Dynamic: real-time"),
+            bp_reason, norm_mode,
+            &[
+                (LoudnessNormMode::Off, LoudnessNormMode::Off.label(lang), HitId::SetLoudnessNormMode(LoudnessNormMode::Off)),
+                (LoudnessNormMode::TrackLufs, LoudnessNormMode::TrackLufs.label(lang), HitId::SetLoudnessNormMode(LoudnessNormMode::TrackLufs)),
+                (LoudnessNormMode::Dynamic, LoudnessNormMode::Dynamic.label(lang), HitId::SetLoudnessNormMode(LoudnessNormMode::Dynamic)),
+            ],
+            body, st,
+        );
+        let lufs_disabled = if bp_on {
+            bp_reason
+        } else if norm_mode != LoudnessNormMode::TrackLufs {
+            Some(tr(lang, "音量正規化「曲ごと (LUFS)」選択時のみ有効", "Only applies when Loudness Norm is set to Per-Track"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            33, x, row_w, y, tr(lang, "基準音量 (LUFS)", "Target Loudness"),
+            tr(lang, "曲ごと正規化の目標ラウドネス（-14: 標準配信 / -16〜-18: 余裕あり / -23: 放送基準）", "Target integrated loudness (-14 streaming / -16..-18 headroom / -23 broadcast)"),
+            lufs_disabled, cfg.loudness_target_lufs,
+            &[
+                (-14, "-14", HitId::SetLoudnessTargetLufs(-14)),
+                (-16, "-16", HitId::SetLoudnessTargetLufs(-16)),
+                (-18, "-18", HitId::SetLoudnessTargetLufs(-18)),
+                (-23, "-23", HitId::SetLoudnessTargetLufs(-23)),
+            ],
+            body, st,
+        );
+        y = self.draw_toggle_row_ex(
+            x, row_w, y,
+            tr(lang, "爆音抑制リミッター", "Peak Limiter"),
+            tr(lang, "突発的な大音量やクリッピングを高速リミッター (alimiter) で自動抑制", "Prevent sudden loud spikes and clipping with lookahead peak limiting"),
+            bp_reason, cfg.audio_limiter_enabled, HitId::ToggleAudioLimiter, body, st,
+        );
+        let lim_ceil_disabled = if bp_on {
+            bp_reason
+        } else if !cfg.audio_limiter_enabled {
+            Some(tr(lang, "爆音抑制リミッターがオフのため無効", "Enable Peak Limiter to set ceiling"))
+        } else {
+            None
+        };
+        let lim_db10 = (cfg.audio_limiter_ceiling_db * 10.0).round() as i32;
+        y = self.draw_segmented_row_ex(
+            34, x, row_w, y, tr(lang, "リミッター上限", "Limiter Ceiling"),
+            tr(lang, "ピーク抑制の上限レベル（値が低いほど強く音量を抑えます）", "Maximum peak ceiling before limiting engages"),
+            lim_ceil_disabled, lim_db10,
+            &[
+                (-5, "-0.5 dB", HitId::SetAudioLimiterCeiling(-5)),
+                (-10, "-1.0 dB", HitId::SetAudioLimiterCeiling(-10)),
+                (-30, "-3.0 dB", HitId::SetAudioLimiterCeiling(-30)),
+                (-60, "-6.0 dB", HitId::SetAudioLimiterCeiling(-60)),
+            ],
+            body, st,
+        );
 
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "ギャップレス再生", "Gapless Audio Playback"),
-            tr(lang, "アルバムの連続トラック間で途切れやノイズを抑制", "Eliminate brief gaps and clicks between consecutive tracks"),
+            tr(lang, "ギャップレス再生", "Gapless Playback"),
+            tr(lang, "連続トラック間の無音途切れやプチノイズを抑制", "Eliminate brief gaps and clicks between consecutive tracks"),
             cfg.gapless_audio, HitId::ToggleGaplessAudio, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "音量正規化（ラウドネス均一化）", "Loudness Normalization"),
-            tr(lang, "動画や曲ごとの音量差をリアルタイムに均一化 (dynaudnorm)", "Normalize volume differences across files in real time (dynaudnorm)"),
-            cfg.loudness_norm, HitId::ToggleLoudnessNorm, body, st,
+            tr(lang, "先頭・末尾の無音スキップ", "Skip Edge Silence"),
+            tr(lang, "音声ファイルの先頭・末尾の無音のみ自動スキップ（曲中の静寂は維持・BP 両立）", "Skip only leading & trailing silence in audio files (preserves mid-track rests)"),
+            cfg.skip_silence_enabled, HitId::ToggleSkipSilence, body, st,
         );
-        y = self.draw_toggle_row(
-            x, row_w, y,
-            tr(lang, "倍速時の音程補正", "Audio Pitch Correction"),
-            tr(lang, "再生速度を変えても声の高さが不自然にならないよう維持", "Preserve natural vocal pitch when changing playback speed"),
-            cfg.audio_pitch_correction, HitId::TogglePitchCorrection, body, st,
+        let sil_disabled = if !cfg.skip_silence_enabled {
+            Some(tr(lang, "先頭・末尾の無音スキップがオフのため無効", "Enable Skip Edge Silence to configure"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            29, x, row_w, y, tr(lang, "無音しきい値", "Silence Threshold"),
+            tr(lang, "この音量レベル以下を無音として判定", "Audio below this level counts as silence"),
+            sil_disabled, cfg.skip_silence_threshold_db,
+            &[
+                (-60, "-60 dB", HitId::SetSkipSilenceThreshold(-60)),
+                (-50, "-50 dB", HitId::SetSkipSilenceThreshold(-50)),
+                (-40, "-40 dB", HitId::SetSkipSilenceThreshold(-40)),
+            ],
+            body, st,
         );
-        y = self.draw_toggle_row(
+        y = self.draw_segmented_row_ex(
+            30, x, row_w, y, tr(lang, "無音最小長", "Min Silence Length"),
+            tr(lang, "この時間以上続く先頭・末尾の無音のみスキップ", "Minimum silence duration required before skipping"),
+            sil_disabled, cfg.skip_silence_min_ms,
+            &[
+                (150, "150 ms", HitId::SetSkipSilenceMinMs(150)),
+                (250, "250 ms", HitId::SetSkipSilenceMinMs(250)),
+                (500, "500 ms", HitId::SetSkipSilenceMinMs(500)),
+            ],
+            body, st,
+        );
+        let pitch_disabled = if strict_on {
+            Some(tr(lang, "厳密ビットパーフェクト有効中は再生速度 1.00x 固定のため無効", "Disabled while Strict Bit-Perfect locks playback speed at 1.00x"))
+        } else {
+            None
+        };
+        y = self.draw_toggle_row_ex(
             x, row_w, y,
-            tr(lang, "WASAPI 排他モード（ビットパーフェクト）", "WASAPI Exclusive Mode (Bit-Perfect)"),
-            tr(lang, "Windowsミキサーを回避してDACへ直接出力（有効時は波形解析制限）", "Bypass Windows audio mixer for direct DAC output (limits loopback visualizer)"),
-            cfg.audio_exclusive, HitId::ToggleAudioExclusive, body, st,
+            tr(lang, "倍速時の音程補正", "Pitch Correction"),
+            tr(lang, "再生速度を変えても声や楽器の音程が不自然に変わらないよう維持", "Preserve natural pitch when changing playback speed"),
+            pitch_disabled, cfg.audio_pitch_correction, HitId::TogglePitchCorrection, body, st,
         );
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "音量", "Volume"), true, body);
-        y = self.draw_segmented_row(
-            2, x, row_w, y, tr(lang, "音量の刻み幅", "Volume Step"), cfg.volume_step.round() as u32,
+        y = self.draw_segmented_row_ex(
+            2, x, row_w, y, tr(lang, "音量の刻み幅", "Volume Step"),
+            tr(lang, "上下キー・ホイール操作 1 回あたりの音量増減幅", "Volume increment per key or wheel step"),
+            None, cfg.volume_step.round() as u32,
             &[(2, "2%", HitId::SetVolumeStep(2)), (5, "5%", HitId::SetVolumeStep(5)), (10, "10%", HitId::SetVolumeStep(10))],
             body, st,
         );
-        y = self.draw_segmented_row(
-            3, x, row_w, y, tr(lang, "最大音量", "Max Volume"), cfg.volume_max.round() as u32,
+        y = self.draw_segmented_row_ex(
+            3, x, row_w, y, tr(lang, "最大音量", "Max Volume"),
+            tr(lang, "アプリ内で設定できる音量の最大値（100% 超はデジタル増幅）", "Maximum volume ceiling (above 100% applies digital boost)"),
+            None, cfg.volume_max.round() as u32,
             &[(100, "100%", HitId::SetVolMax(100)), (150, "150%", HitId::SetVolMax(150)), (200, "200%", HitId::SetVolMax(200))],
             body, st,
         );
@@ -5926,15 +6812,22 @@ impl<'a> DrawCtx<'a> {
             cfg.remember_volume, HitId::ToggleRememberVolume, body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "波形ビジュアライザ", "Audio Visualizer"), true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "ビジュアライザ", "Audio Visualizer"), true, body);
         y = self.draw_toggle_row(
             x, row_w, y,
             tr(lang, "波形ビジュアライザ", "Audio Visualizer"),
-            tr(lang, "音声再生時にスペクトル／波形を表示（クリックで種類切替）", "Show real-time spectrum/waveform in audio mode (click to cycle)"),
+            tr(lang, "音楽モードでスペクトル／波形を表示（波形エリアのクリックで種類切替）", "Show spectrum or waveform in audio mode (click visualizer to cycle styles)"),
             cfg.audio_visualizer, HitId::ToggleAudioVis, body, st,
         );
-        y = self.draw_segmented_row(
-            16, x, row_w, y, tr(lang, "波形スタイル", "Visualizer Style"), cfg.audio_vis_style,
+        let vis_disabled = if !cfg.audio_visualizer {
+            Some(tr(lang, "波形ビジュアライザがオフのため無効", "Enable Audio Visualizer to change style"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            16, x, row_w, y, tr(lang, "表示スタイル", "Visualizer Style"),
+            tr(lang, "排他出力などで音声取得不可時はダミーミラーまたはバーへ自動切替", "Automatically falls back to smooth mirror/bars when audio capture is unavailable"),
+            vis_disabled, cfg.audio_vis_style,
             &[
                 (AudioVisStyle::Bars, AudioVisStyle::Bars.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Bars)),
                 (AudioVisStyle::Spectrum, AudioVisStyle::Spectrum.label(lang), HitId::SetAudioVisStyle(AudioVisStyle::Spectrum)),
@@ -5944,17 +6837,731 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        let _ = self.draw_toggle_row(
+        let lb_disabled = if !cfg.audio_visualizer {
+            vis_disabled
+        } else if cfg.audio_exclusive || bp_on {
+            Some(tr(lang, "排他出力中は Windows ミキサーを経由しないためダミー表示になります", "Bypassed in Exclusive/Bit-Perfect output (uses smooth dummy fallback)"))
+        } else {
+            None
+        };
+        let _ = self.draw_toggle_row_ex(
             x, row_w, y,
-            tr(lang, "アプリ音声のみ解析（プロセス単位ループバック）", "App-Only Audio Capture (Process Loopback)"),
-            tr(lang, "他アプリや通知音を除外し SimplePlayer の音声のみ波形で表示", "Capture only SimplePlayer audio so notifications/other apps are ignored"),
-            cfg.process_loopback, HitId::ToggleProcessLoopback, body, st,
+            tr(lang, "アプリ音声のみ取得", "App-Only Capture"),
+            tr(lang, "他アプリや通知音を除外して SimplePlayer の音声のみ解析", "Capture only SimplePlayer audio via process loopback"),
+            lb_disabled, cfg.process_loopback, HitId::ToggleProcessLoopback, body, st,
         );
 
         unsafe {
             self.rt.PopAxisAlignedClip();
         }
         self.draw_settings_scrollbar(body, content_h, st);
+    }
+
+    fn compute_peq_chip_rows(band_count: usize, iw: f32) -> usize {
+        let row0_cap = ((iw - 96.0 + 4.0) / 48.0).floor().max(1.0) as usize;
+        if band_count <= row0_cap {
+            return 1;
+        }
+        let row_n_cap = ((iw + 4.0) / 48.0).floor().max(1.0) as usize;
+        let rem = band_count - row0_cap;
+        (1 + (rem + row_n_cap - 1) / row_n_cap).min(4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_eq_studio_card(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        card_h: f32,
+        cfg: &AppConfig,
+        disabled_reason: Option<&str>,
+        clip: RectF,
+        st: &mut SettingsState,
+    ) -> f32 {
+        let lang = cfg.ui_language;
+        let en = is_en(lang);
+        let card = RectF::new(x, y, w, card_h);
+        let Some(vis_card) = card.intersect(clip) else {
+            return y + card_h + 10.0;
+        };
+        let disabled = disabled_reason.is_some();
+        let hits_before = st.hits.len();
+        let sliders_before = st.eq_sliders.len();
+        if let Some(reason) = disabled_reason {
+            st.hover_hints.push((vis_card, reason.to_string(), true));
+            unsafe {
+                let lp = D2D1_LAYER_PARAMETERS {
+                    contentBounds: r2d(card),
+                    geometricMask: ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 0.42,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                self.rt.PushLayer(&lp, None);
+            }
+        } else {
+            st.hover_hints.push((
+                vis_card,
+                tr(
+                    lang,
+                    "ドラッグで自由調整 · GEQ / PEQ ゲイン・プリゲインはダブルクリックで 0 dB にリセット",
+                    "Drag to adjust · Double-click GEQ / PEQ Gain or Preamp sliders to reset to 0 dB",
+                )
+                .into(),
+                false,
+            ));
+        }
+
+        self.draw_recessed_well(card, 13.0);
+        let pad = 10.0;
+        let ix = card.x + pad;
+        let iw = (card.w - pad * 2.0).max(120.0);
+        let mut cy = card.y + 8.0;
+
+        let active_prof: EqProfile = if cfg.eq_custom_enabled {
+            cfg.custom_eq.clone()
+        } else {
+            EqProfile::from_preset(cfg.eq_preset)
+        };
+
+        // 1. Saved / Imported Profile selector row
+        {
+            let btn_s = 24.0;
+            let r_prev = RectF::new(ix, cy + 1.0, btn_s, btn_s);
+            let r_next = RectF::new(ix + iw - btn_s, cy + 1.0, btn_s, btn_s);
+            let name_box = RectF::new(
+                r_prev.right() + 6.0,
+                cy,
+                (r_next.x - r_prev.right() - 12.0).max(80.0),
+                26.0,
+            );
+
+            self.draw_button_bg(r_prev, 12.0, st.hovered == Some(HitId::EqProfilePrev), false, false, false, true);
+            self.draw_text("‹", &self.res.fmt_body_med, RectF::new(r_prev.x + 8.0, r_prev.y - 1.0, 12.0, r_prev.h), rgba(0.96, 0.98, 1.0, 0.92));
+            if let Some(iv) = r_prev.intersect(clip) {
+                st.hits.push(HitBox { id: HitId::EqProfilePrev, rect: iv });
+            }
+
+            self.draw_recessed_well(name_box, 12.0);
+            let prof_label = if !cfg.eq_custom_enabled {
+                format!(
+                    "{}: {}",
+                    tr(lang, "プリセット", "Preset"),
+                    cfg.eq_preset.label(lang)
+                )
+            } else if cfg.eq_profiles.is_empty() {
+                format!("{} ({})", cfg.custom_eq.name, tr(lang, "プロファイル未保存", "Unsaved"))
+            } else if let Some(idx) = cfg.active_eq_profile_idx.filter(|&i| i < cfg.eq_profiles.len()) {
+                format!(
+                    "{} ({}/{})",
+                    cfg.eq_profiles[idx].name,
+                    idx + 1,
+                    cfg.eq_profiles.len()
+                )
+            } else {
+                format!(
+                    "{} ({} {})",
+                    cfg.custom_eq.name,
+                    cfg.eq_profiles.len(),
+                    tr(lang, "件保存済み", "saved")
+                )
+            };
+            let disp = self.res.middle_ellipsis(&prof_label, name_box.w - 14.0, &self.res.fmt_small);
+            self.draw_text(
+                &disp,
+                &self.res.fmt_small_center,
+                name_box,
+                rgba(0.95, 0.98, 1.0, 0.95),
+            );
+
+            self.draw_button_bg(r_next, 12.0, st.hovered == Some(HitId::EqProfileNext), false, false, false, true);
+            self.draw_text("›", &self.res.fmt_body_med, RectF::new(r_next.x + 9.0, r_next.y - 1.0, 12.0, r_next.h), rgba(0.96, 0.98, 1.0, 0.92));
+            if let Some(iv) = r_next.intersect(clip) {
+                st.hits.push(HitBox { id: HitId::EqProfileNext, rect: iv });
+            }
+            cy += 32.0;
+        }
+
+        // 2. Profile action buttons (Save / Import / Export / Delete / Reset)
+        {
+            let gap = 5.0;
+            let actions = [
+                (HitId::EqProfileSave, tr(lang, "保存", "Save")),
+                (HitId::EqProfileImport, tr(lang, "読込 .txt/.json", "Import")),
+                (HitId::EqProfileExport, tr(lang, "書出", "Export")),
+                (HitId::EqProfileDelete, tr(lang, "削除", "Delete")),
+                (HitId::EqProfileReset, tr(lang, "フラット", "Flat")),
+            ];
+            let bw = (iw - gap * (actions.len() as f32 - 1.0)) / actions.len() as f32;
+            for (i, (id, lbl)) in actions.into_iter().enumerate() {
+                let br = RectF::new(ix + i as f32 * (bw + gap), cy, bw, 24.0);
+                let hov = st.hovered.as_ref() == Some(&id);
+                let is_danger = id == HitId::EqProfileDelete && cfg.active_eq_profile_idx.is_some();
+                self.draw_button_bg(br, 11.0, hov, false, false, is_danger && hov, true);
+                self.draw_text(lbl, &self.res.fmt_small_center, br, rgba(0.92, 0.96, 1.0, 0.90));
+                if let Some(iv) = br.intersect(clip) {
+                    st.hits.push(HitBox { id, rect: iv });
+                }
+            }
+            cy += 32.0;
+        }
+
+        // 3. Real-time Frequency Response Curve (20 Hz .. 20 kHz log scale)
+        let mut cached_eff_preamp: Option<f32> = None;
+        {
+            let gr = RectF::new(ix, cy, iw, 94.0);
+            if gr.intersect(clip).is_some() {
+                unsafe {
+                    self.rt.FillRoundedRectangle(&rr(gr, 10.0), self.solid(rgba(0.04, 0.06, 0.11, 0.56)));
+                    self.rt.DrawRoundedRectangle(&rr(gr, 10.0), self.solid(rgba(1.0, 1.0, 1.0, 0.12)), 0.85, None);
+                }
+                let plot = RectF::new(gr.x + 8.0, gr.y + 16.0, gr.w - 16.0, gr.h - 30.0);
+                let mid_y = plot.y + plot.h * 0.5;
+                let max_db = 15.0_f32;
+
+                unsafe {
+                    for db in [-12.0_f32, 0.0, 12.0] {
+                        let gy = mid_y - (db / max_db) * (plot.h * 0.5);
+                        let alpha = if db == 0.0 { 0.24 } else { 0.09 };
+                        self.rt.DrawLine(
+                            pt(plot.x, gy),
+                            pt(plot.right(), gy),
+                            self.solid(rgba(1.0, 1.0, 1.0, alpha)),
+                            if db == 0.0 { 1.0 } else { 0.75 },
+                            None,
+                        );
+                    }
+                    for &f in &[31.0_f32, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0] {
+                        let gx = plot.x + freq_to_norm(f) * plot.w;
+                        self.rt.DrawLine(
+                            pt(gx, plot.y),
+                            pt(gx, plot.bottom()),
+                            self.solid(rgba(1.0, 1.0, 1.0, 0.07)),
+                            0.75,
+                            None,
+                        );
+                    }
+
+                    let samples = 96usize;
+                    let lo = 20.0_f64.ln();
+                    let hi = 20_000.0_f64.ln();
+                    let mut eval_freqs: Vec<f64> = Vec::with_capacity(samples + 1 + active_prof.bands.len());
+                    for i in 0..=samples {
+                        let t = i as f64 / samples as f64;
+                        eval_freqs.push((lo + (hi - lo) * t).exp());
+                    }
+                    let band_offset = eval_freqs.len();
+                    for b in &active_prof.bands {
+                        eval_freqs.push(b.freq_hz as f64);
+                    }
+                    let (eff_pre_batch, curve_db) = active_prof.evaluate_curve_db(&eval_freqs, 48_000.0);
+                    cached_eff_preamp = Some(eff_pre_batch);
+
+                    let mut prev_pt: Option<(f32, f32)> = None;
+                    let fill_col = self.accent_hi(0.20);
+                    let stroke_col = self.accent_hi(0.96);
+                    for i in 0..=samples {
+                        let t = i as f32 / samples as f32;
+                        let db = curve_db[i] as f32;
+                        let clamped = db.clamp(-max_db, max_db);
+                        let px = plot.x + t * plot.w;
+                        let py = mid_y - (clamped / max_db) * (plot.h * 0.5);
+                        if i % 2 == 0 {
+                            self.rt.DrawLine(
+                                pt(px, mid_y),
+                                pt(px, py),
+                                self.solid(fill_col),
+                                (plot.w / (samples as f32 * 0.5)).max(1.5),
+                                None,
+                            );
+                        }
+                        if let Some((lx, ly)) = prev_pt {
+                            self.rt.DrawLine(pt(lx, ly), pt(px, py), self.solid(stroke_col), 1.8, None);
+                        }
+                        prev_pt = Some((px, py));
+                    }
+
+                    for (bi, b) in active_prof.bands.iter().enumerate() {
+                        if !b.enabled {
+                            continue;
+                        }
+                        let bx = plot.x + freq_to_norm(b.freq_hz) * plot.w;
+                        let by_db = curve_db[band_offset + bi] as f32;
+                        let by = mid_y - (by_db.clamp(-max_db, max_db) / max_db) * (plot.h * 0.5);
+                        let sel = st.eq_editor_mode == EqEditorMode::Parametric && st.eq_selected_band == bi;
+                        let r_dot = if sel { 4.2 } else { 2.6 };
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: pt(bx, by), radiusX: r_dot, radiusY: r_dot },
+                            self.solid(if sel { rgba(1.0, 1.0, 1.0, 0.99) } else { self.accent_hi(0.90) }),
+                        );
+                    }
+                }
+
+                let eff_pre = *cached_eff_preamp.get_or_insert_with(|| active_prof.effective_preamp_db());
+                let pre_lbl = if active_prof.auto_preamp {
+                    if en {
+                        format!("Preamp {:+.1} dB (Auto)", eff_pre)
+                    } else {
+                        format!("プリゲイン {:+.1} dB (自動)", eff_pre)
+                    }
+                } else if en {
+                    format!("Preamp {:+.1} dB", eff_pre)
+                } else {
+                    format!("プリゲイン {:+.1} dB", eff_pre)
+                };
+                let graph_note = if !active_prof.graphic_points.is_empty() {
+                    if en {
+                        format!("GraphicEQ ({} pts)", active_prof.graphic_points.len())
+                    } else {
+                        format!("GraphicEQ ({} 点)", active_prof.graphic_points.len())
+                    }
+                } else if st.eq_editor_mode == EqEditorMode::Parametric {
+                    if let Some(b) = active_prof.bands.get(st.eq_selected_band) {
+                        format!("B{}: {}", st.eq_selected_band + 1, b.filter_type.label(lang))
+                    } else {
+                        "±12 dB".to_string()
+                    }
+                } else {
+                    "±12 dB".to_string()
+                };
+                self.draw_text(
+                    &graph_note,
+                    &self.res.fmt_small,
+                    RectF::new(gr.x + 8.0, gr.y + 1.0, 180.0, 14.0),
+                    rgba(0.76, 0.82, 0.92, 0.72),
+                );
+                let pre_w = (self.res.measure_text_width(&pre_lbl, &self.res.fmt_small) + 6.0)
+                    .min(gr.w * 0.55);
+                self.draw_text_tabular(
+                    &pre_lbl,
+                    &self.res.fmt_small,
+                    RectF::new(gr.right() - pre_w - 6.0, gr.y + 1.0, pre_w, 14.0),
+                    if eff_pre < -0.05 { rgba(1.0, 0.84, 0.45, 0.92) } else { rgba(0.80, 0.86, 0.95, 0.76) },
+                );
+                for &f in &[31.0_f32, 125.0, 500.0, 1000.0, 4000.0, 16000.0] {
+                    let lx = plot.x + freq_to_norm(f) * plot.w - 16.0;
+                    self.draw_text(
+                        &format_freq_hz(f),
+                        &self.res.fmt_small_center,
+                        RectF::new(lx.clamp(gr.x + 2.0, gr.right() - 34.0), gr.bottom() - 14.0, 32.0, 13.0),
+                        rgba(0.74, 0.80, 0.90, 0.66),
+                    );
+                }
+            }
+            cy += 102.0;
+        }
+
+        // 4. Preamp control row (Auto Clip-Prevention toggle + Manual Preamp slider)
+        {
+            let auto_r = RectF::new(ix, cy + 1.0, 136.0, 24.0);
+            let auto_on = active_prof.auto_preamp;
+            let hov = st.hovered == Some(HitId::EqToggleAutoPreamp);
+            self.draw_button_bg(auto_r, 11.0, hov, auto_on, false, false, true);
+            self.draw_text(
+                if auto_on {
+                    tr(lang, "クリップ防止: ON", "Auto Preamp: ON")
+                } else {
+                    tr(lang, "クリップ防止: OFF", "Auto Preamp: OFF")
+                },
+                &self.res.fmt_small_center,
+                auto_r,
+                rgba(0.96, 0.98, 1.0, if auto_on { 0.99 } else { 0.78 }),
+            );
+            if let Some(iv) = auto_r.intersect(clip) {
+                st.hits.push(HitBox { id: HitId::EqToggleAutoPreamp, rect: iv });
+            }
+
+            let val_w = 56.0;
+            let s_x = auto_r.right() + 10.0;
+            let s_w = (ix + iw - s_x - val_w - 6.0).max(60.0);
+            let s_hit = RectF::new(s_x, cy, s_w, 26.0);
+            let track = RectF::new(s_x, cy + 10.5, s_w, 5.0);
+            let val = *cached_eff_preamp.get_or_insert_with(|| active_prof.effective_preamp_db());
+            let frac = ((val.clamp(-18.0, 12.0) + 18.0) / 30.0).clamp(0.0, 1.0);
+            let zero_x = track.x + track.w * (18.0 / 30.0);
+            let kx = track.x + track.w * frac;
+            let dragging = st.dragging_eq.map(|(k, _)| k) == Some(EqSliderKind::Preamp);
+            unsafe {
+                self.rt.FillRoundedRectangle(&rr(track, 2.5), self.solid(rgba(1.0, 1.0, 1.0, 0.16)));
+                self.rt.DrawLine(pt(zero_x, cy + 7.5), pt(zero_x, cy + 18.5), self.solid(rgba(1.0, 1.0, 1.0, 0.30)), 1.0, None);
+                if val.abs() >= 0.05 {
+                    let fx0 = zero_x.min(kx);
+                    let fw = (kx - zero_x).abs().max(2.0);
+                    self.rt.FillRoundedRectangle(
+                        &rr(RectF::new(fx0, track.y, fw, track.h), 2.5),
+                        self.solid(self.accent_hi(if auto_on { 0.50 } else { 0.92 })),
+                    );
+                }
+                let kr = if dragging { 6.0 } else { 4.8 };
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: pt(kx, cy + 13.0), radiusX: kr, radiusY: kr },
+                    self.solid(rgba(1.0, 1.0, 1.0, if auto_on { 0.65 } else { 0.98 })),
+                );
+            }
+            if s_hit.y >= clip.y - 2.0 && s_hit.bottom() <= clip.bottom() + 2.0 {
+                st.eq_sliders.push((EqSliderKind::Preamp, s_hit));
+            }
+            if let Some(iv) = s_hit.intersect(clip) {
+                st.hits.push(HitBox { id: HitId::EqSlider(EqSliderKind::Preamp), rect: iv });
+            }
+            self.draw_text_tabular(
+                &format!("{:+.1}dB", val),
+                &self.res.fmt_small_center,
+                RectF::new(ix + iw - val_w, cy, val_w, 26.0),
+                rgba(0.90, 0.94, 1.0, 0.88),
+            );
+            cy += 34.0;
+        }
+
+        // 5. Editor View Switch (10-Band GEQ vs Full Parametric EQ)
+        {
+            let sw_r = RectF::new(ix, cy, iw, 26.0);
+            self.draw_recessed_well(sw_r, 12.0);
+            let half = (sw_r.w - 6.0) * 0.5;
+            let tabs = [
+                (EqEditorMode::Graphic10, tr(lang, "10バンド GEQ", "10-Band GEQ").to_string()),
+                (
+                    EqEditorMode::Parametric,
+                    if en {
+                        format!("Parametric EQ ({} bands)", active_prof.bands.len())
+                    } else {
+                        format!("パラメトリック EQ ({} バンド)", active_prof.bands.len())
+                    },
+                ),
+            ];
+            for (i, (mode, lbl)) in tabs.into_iter().enumerate() {
+                let tr_r = RectF::new(sw_r.x + 2.0 + i as f32 * (half + 2.0), sw_r.y + 2.0, half, sw_r.h - 4.0);
+                let id = HitId::EqEditorTab(mode);
+                let active = st.eq_editor_mode == mode;
+                let hov = st.hovered.as_ref() == Some(&id);
+                if active || hov {
+                    self.draw_button_bg(tr_r, 10.0, hov, active, false, false, false);
+                }
+                self.draw_text(
+                    &lbl,
+                    &self.res.fmt_small_center,
+                    tr_r,
+                    if active { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.84, 0.88, 0.95, 0.78) },
+                );
+                if let Some(iv) = tr_r.intersect(clip) {
+                    st.hits.push(HitBox { id, rect: iv });
+                }
+            }
+            cy += 34.0;
+        }
+
+        // 6. Active EQ Editor Body
+        match st.eq_editor_mode {
+            EqEditorMode::Graphic10 => {
+                let col_w = iw / 10.0;
+                let fader_top = cy + 16.0;
+                let fader_h = 96.0;
+                let mid_y = fader_top + fader_h * 0.5;
+                for (slot, &freq) in EQ_GEQ_FREQS.iter().enumerate() {
+                    let cx = ix + col_w * (slot as f32 + 0.5);
+                    let gain = active_prof.geq_band_gain(slot).clamp(-12.0, 12.0);
+                    let norm = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
+                    let ky = fader_top + fader_h * (1.0 - norm);
+                    let track = RectF::new(cx - 2.0, fader_top, 4.0, fader_h);
+                    let hit = RectF::new(ix + col_w * slot as f32 + 2.0, fader_top - 4.0, (col_w - 4.0).max(16.0), fader_h + 8.0);
+                    let kind = EqSliderKind::GeqBand(slot);
+                    let dragging = st.dragging_eq.map(|(k, _)| k) == Some(kind);
+                    let hov = dragging || st.hovered == Some(HitId::EqSlider(kind));
+
+                    let g_txt = if gain.abs() < 0.05 {
+                        "0".into()
+                    } else if (gain - gain.round()).abs() < 0.05 {
+                        format!("{:+.0}", gain)
+                    } else {
+                        format!("{:+.1}", gain)
+                    };
+                    self.draw_text_tabular(
+                        &g_txt,
+                        &self.res.fmt_small_center,
+                        RectF::new(ix + col_w * slot as f32, cy, col_w, 14.0),
+                        if gain.abs() >= 0.05 { self.active_tint_color() } else { rgba(0.76, 0.82, 0.90, 0.72) },
+                    );
+                    unsafe {
+                        self.rt.FillRoundedRectangle(&rr(track, 2.0), self.solid(rgba(1.0, 1.0, 1.0, 0.16)));
+                        self.rt.DrawLine(pt(cx - 5.0, mid_y), pt(cx + 5.0, mid_y), self.solid(rgba(1.0, 1.0, 1.0, 0.28)), 0.9, None);
+                        if gain.abs() >= 0.05 {
+                            let y0 = mid_y.min(ky);
+                            let fh = (ky - mid_y).abs().max(2.0);
+                            self.rt.FillRoundedRectangle(
+                                &rr(RectF::new(track.x, y0, track.w, fh), 2.0),
+                                self.solid(self.accent_hi(0.94)),
+                            );
+                        }
+                        let kr = if hov { 5.8 } else { 4.6 };
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: pt(cx, ky), radiusX: kr, radiusY: kr },
+                            self.solid(rgba(1.0, 1.0, 1.0, 0.98)),
+                        );
+                    }
+                    self.draw_text(
+                        &format_freq_hz(freq),
+                        &self.res.fmt_small_center,
+                        RectF::new(ix + col_w * slot as f32, fader_top + fader_h + 4.0, col_w, 14.0),
+                        rgba(0.82, 0.87, 0.95, 0.82),
+                    );
+                    if hit.y >= clip.y - 2.0 && hit.bottom() <= clip.bottom() + 2.0 {
+                        st.eq_sliders.push((kind, hit));
+                    }
+                    if let Some(iv) = hit.intersect(clip) {
+                        st.hits.push(HitBox { id: HitId::EqSlider(kind), rect: iv });
+                    }
+                }
+                cy += 136.0;
+            }
+            EqEditorMode::Parametric => {
+                let band_count = active_prof.bands.len();
+                let sel_idx = st.eq_selected_band.min(band_count.saturating_sub(1));
+                let chip_h = 22.0;
+                let chip_gap = 4.0;
+                let cw = 44.0;
+                let chip_rows = Self::compute_peq_chip_rows(band_count, iw);
+                let mut cx = ix;
+                let mut row = 0usize;
+                for bi in 0..band_count {
+                    let b = &active_prof.bands[bi];
+                    let lbl = format!("{}:{}", bi + 1, b.filter_type.short_code());
+                    let row_limit = if row == 0 { ix + iw - 96.0 } else { ix + iw };
+                    if cx + cw > row_limit + 0.5 && row + 1 < chip_rows {
+                        row += 1;
+                        cx = ix;
+                    }
+                    if row >= chip_rows || cx + cw > ix + iw + 0.5 {
+                        break;
+                    }
+                    let br = RectF::new(cx, cy + row as f32 * 26.0, cw, chip_h);
+                    let id = HitId::EqBandSelect(bi);
+                    let active = bi == sel_idx;
+                    let hov = st.hovered.as_ref() == Some(&id);
+                    self.draw_button_bg(br, 9.0, hov, active, false, false, !active);
+                    let alpha = if !b.enabled { 0.45 } else if active { 0.99 } else { 0.84 };
+                    self.draw_text(&lbl, &self.res.fmt_small_center, br, rgba(0.96, 0.98, 1.0, alpha));
+                    if let Some(iv) = br.intersect(clip) {
+                        st.hits.push(HitBox { id, rect: iv });
+                    }
+                    cx += cw + chip_gap;
+                }
+                let r_rem = RectF::new(ix + iw - 44.0, cy, 44.0, chip_h);
+                let r_add = RectF::new(r_rem.x - 48.0, cy, 44.0, chip_h);
+                let can_add = band_count < EQ_MAX_BANDS;
+                let can_rem = band_count > 1;
+                self.draw_button_bg(r_add, 9.0, can_add && st.hovered == Some(HitId::EqBandAdd), false, false, false, true);
+                self.draw_text(tr(lang, "+ 追加", "+ Add"), &self.res.fmt_small_center, r_add, rgba(0.96, 0.98, 1.0, if can_add { 0.92 } else { 0.35 }));
+                if can_add {
+                    if let Some(iv) = r_add.intersect(clip) {
+                        st.hits.push(HitBox { id: HitId::EqBandAdd, rect: iv });
+                    }
+                }
+                self.draw_button_bg(r_rem, 9.0, can_rem && st.hovered == Some(HitId::EqBandRemove), false, false, can_rem && st.hovered == Some(HitId::EqBandRemove), true);
+                self.draw_text(tr(lang, "− 削除", "− Del"), &self.res.fmt_small_center, r_rem, rgba(0.96, 0.98, 1.0, if can_rem { 0.92 } else { 0.35 }));
+                if can_rem {
+                    if let Some(iv) = r_rem.intersect(clip) {
+                        st.hits.push(HitBox { id: HitId::EqBandRemove, rect: iv });
+                    }
+                }
+                cy += (chip_rows as f32) * 26.0 + 4.0;
+
+                if let Some(band) = active_prof.bands.get(sel_idx) {
+                    let r_en = RectF::new(ix, cy, 62.0, 24.0);
+                    let id_en = HitId::EqBandToggleEnabled(sel_idx);
+                    self.draw_button_bg(r_en, 10.0, st.hovered.as_ref() == Some(&id_en), band.enabled, false, false, true);
+                    self.draw_text(
+                        if band.enabled { "ON" } else { "OFF" },
+                        &self.res.fmt_small_center,
+                        r_en,
+                        rgba(1.0, 1.0, 1.0, if band.enabled { 0.99 } else { 0.60 }),
+                    );
+                    if let Some(iv) = r_en.intersect(clip) {
+                        st.hits.push(HitBox { id: id_en, rect: iv });
+                    }
+
+                    let ft_x = r_en.right() + 6.0;
+                    let ft_gap = 4.0;
+                    let ft_w = ((ix + iw - ft_x) - ft_gap * 4.0) / 5.0;
+                    for (fi, &ft) in EqFilterType::ALL.iter().enumerate() {
+                        let fr = RectF::new(ft_x + fi as f32 * (ft_w + ft_gap), cy, ft_w, 24.0);
+                        let id = HitId::EqBandSetType(sel_idx, ft);
+                        let active = band.filter_type == ft;
+                        let hov = st.hovered.as_ref() == Some(&id);
+                        self.draw_button_bg(fr, 10.0, hov, active, false, false, !active);
+                        self.draw_text(
+                            ft.short_code(),
+                            &self.res.fmt_small_center,
+                            fr,
+                            if active { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.84, 0.88, 0.95, 0.82) },
+                        );
+                        if let Some(iv) = fr.intersect(clip) {
+                            st.hits.push(HitBox { id, rect: iv });
+                        }
+                    }
+                    cy += 34.0;
+
+                    cy = self.draw_peq_param_slider(
+                        ix,
+                        cy,
+                        iw,
+                        tr(lang, "周波数 (Fc)", "Freq (Fc)"),
+                        &format!("{} Hz", format_freq_hz(band.freq_hz)),
+                        freq_to_norm(band.freq_hz),
+                        None,
+                        true,
+                        EqSliderKind::PeqFreq(sel_idx),
+                        HitId::EqBandStepFreq(sel_idx, -1),
+                        HitId::EqBandStepFreq(sel_idx, 1),
+                        clip,
+                        st,
+                    );
+                    let uses_gain = band.filter_type.uses_gain();
+                    cy = self.draw_peq_param_slider(
+                        ix,
+                        cy,
+                        iw,
+                        tr(lang, "ゲイン (dB)", "Gain (dB)"),
+                        &if uses_gain { format!("{:+.1} dB", band.gain_db) } else { "—".into() },
+                        ((band.gain_db.clamp(-18.0, 18.0) + 18.0) / 36.0).clamp(0.0, 1.0),
+                        Some(0.5),
+                        uses_gain,
+                        EqSliderKind::PeqGain(sel_idx),
+                        HitId::EqBandStepGain(sel_idx, -1),
+                        HitId::EqBandStepGain(sel_idx, 1),
+                        clip,
+                        st,
+                    );
+                    cy = self.draw_peq_param_slider(
+                        ix,
+                        cy,
+                        iw,
+                        tr(lang, "帯域幅 (Q)", "Quality (Q)"),
+                        &format!("{:.2}", band.q),
+                        q_to_norm(band.q),
+                        None,
+                        true,
+                        EqSliderKind::PeqQ(sel_idx),
+                        HitId::EqBandStepQ(sel_idx, -1),
+                        HitId::EqBandStepQ(sel_idx, 1),
+                        clip,
+                        st,
+                    );
+                } else {
+                    cy += 130.0;
+                }
+            }
+        }
+
+        if !st.eq_status_msg.is_empty() {
+            let msg_disp = self.res.middle_ellipsis(&st.eq_status_msg, iw, &self.res.fmt_small);
+            self.draw_text(
+                &msg_disp,
+                &self.res.fmt_small,
+                RectF::new(ix, cy, iw, 16.0),
+                rgba(0.66, 0.90, 1.0, 0.90),
+            );
+        }
+
+        if disabled {
+            unsafe {
+                self.rt.PopLayer();
+            }
+            st.hits.truncate(hits_before);
+            st.eq_sliders.truncate(sliders_before);
+        }
+
+        y + card_h + 10.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_peq_param_slider(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        value_txt: &str,
+        norm: f32,
+        center_norm: Option<f32>,
+        enabled: bool,
+        slider_kind: EqSliderKind,
+        minus_id: HitId,
+        plus_id: HitId,
+        clip: RectF,
+        st: &mut SettingsState,
+    ) -> f32 {
+        let row_h = 28.0;
+        let lbl_w = 82.0;
+        let val_w = 64.0;
+        let btn_s = 22.0;
+        let mid_y = y + row_h * 0.5;
+
+        self.draw_text(
+            label,
+            &self.res.fmt_small,
+            RectF::new(x, y, lbl_w, row_h),
+            rgba(0.88, 0.92, 0.98, if enabled { 0.90 } else { 0.45 }),
+        );
+        let r_minus = RectF::new(x + lbl_w + 4.0, mid_y - btn_s * 0.5, btn_s, btn_s);
+        let r_plus = RectF::new(x + w - val_w - btn_s - 4.0, mid_y - btn_s * 0.5, btn_s, btn_s);
+        let sx = r_minus.right() + 6.0;
+        let sw = (r_plus.x - sx - 6.0).max(50.0);
+        let hit = RectF::new(sx, y + 2.0, sw, row_h - 4.0);
+        let track = RectF::new(sx, mid_y - 2.2, sw, 4.4);
+
+        self.draw_button_bg(r_minus, 11.0, enabled && st.hovered.as_ref() == Some(&minus_id), false, false, false, true);
+        self.draw_text("−", &self.res.fmt_small_center, r_minus, rgba(0.96, 0.98, 1.0, if enabled { 0.92 } else { 0.35 }));
+        self.draw_button_bg(r_plus, 11.0, enabled && st.hovered.as_ref() == Some(&plus_id), false, false, false, true);
+        self.draw_text("+", &self.res.fmt_small_center, r_plus, rgba(0.96, 0.98, 1.0, if enabled { 0.92 } else { 0.35 }));
+
+        let kx = track.x + track.w * norm.clamp(0.0, 1.0);
+        let dragging = st.dragging_eq.map(|(k, _)| k) == Some(slider_kind);
+        let hov = enabled && (dragging || st.hovered == Some(HitId::EqSlider(slider_kind)));
+        unsafe {
+            self.rt.FillRoundedRectangle(&rr(track, 2.2), self.solid(rgba(1.0, 1.0, 1.0, 0.16)));
+            if let Some(cn) = center_norm {
+                let cx = track.x + track.w * cn;
+                self.rt.DrawLine(pt(cx, mid_y - 5.0), pt(cx, mid_y + 5.0), self.solid(rgba(1.0, 1.0, 1.0, 0.30)), 0.9, None);
+                if enabled && (norm - cn).abs() > 0.005 {
+                    let fx0 = cx.min(kx);
+                    let fw = (kx - cx).abs().max(2.0);
+                    self.rt.FillRoundedRectangle(&rr(RectF::new(fx0, track.y, fw, track.h), 2.2), self.solid(self.accent_hi(0.94)));
+                }
+            } else if enabled {
+                let fw = (kx - track.x).max(2.0);
+                self.rt.FillRoundedRectangle(&rr(RectF::new(track.x, track.y, fw, track.h), 2.2), self.solid(self.accent_hi(0.90)));
+            }
+            let kr = if hov { 5.8 } else { 4.6 };
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(kx, mid_y), radiusX: kr, radiusY: kr },
+                self.solid(rgba(1.0, 1.0, 1.0, if enabled { 0.98 } else { 0.40 })),
+            );
+        }
+
+        if enabled {
+            if let Some(iv) = r_minus.intersect(clip) {
+                st.hits.push(HitBox { id: minus_id, rect: iv });
+            }
+            if let Some(iv) = r_plus.intersect(clip) {
+                st.hits.push(HitBox { id: plus_id, rect: iv });
+            }
+            if hit.y >= clip.y - 2.0 && hit.bottom() <= clip.bottom() + 2.0 {
+                st.eq_sliders.push((slider_kind, hit));
+            }
+            if let Some(iv) = hit.intersect(clip) {
+                st.hits.push(HitBox { id: HitId::EqSlider(slider_kind), rect: iv });
+            }
+        }
+        self.draw_text_tabular(
+            value_txt,
+            &self.res.fmt_small_center,
+            RectF::new(x + w - val_w, y, val_w, row_h),
+            rgba(0.92, 0.96, 1.0, if enabled { 0.92 } else { 0.45 }),
+        );
+        y + row_h + 4.0
     }
 
     fn draw_tab_appearance(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
@@ -5997,28 +7604,40 @@ impl<'a> DrawCtx<'a> {
         } else {
             tray_pad_y * 2.0 + tray_rows as f32 * chip_h + (tray_rows - 1) as f32 * chip_gap_y
         };
+        let picker_h = if st.accent_picker_open { 134.0 } else { 0.0 };
         let editor_h = 178.0 + tray_h;
-        // 3 headers (26+32+32=90) + 8 rows (7 seg + accent = 336) + 6 toggles (300) + editor + pad
-        let content_h = 92.0 + 8.0 * 42.0 + 6.0 * 50.0 + editor_h + 16.0;
+        // 3 headers (90) + 8 rows (7 seg + accent = 336) + picker + 6 compact toggles (240) + editor + pad
+        let content_h = 92.0 + 8.0 * 42.0 + picker_h + 6.0 * 40.0 + editor_h + 16.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
+
+        let is_solid = cfg.ui_theme == UiTheme::Solid;
+        let solid_reason = if is_solid {
+            Some(tr(lang, "「ソリッド」外観では透過・ブラー効果が無効です", "Transparency and blur are disabled in Solid theme"))
+        } else {
+            None
+        };
 
         unsafe {
             self.rt.PushAxisAlignedClip(&r2d(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let mut y = body.y + 2.0 - st.scroll_y;
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "テーマ・ウィンドウ", "Theme & Window"), false, body);
-        y = self.draw_segmented_row(
-            17, x, row_w, y, tr(lang, "表示言語 / Language", "Language"), cfg.ui_language,
+        y = self.draw_segmented_row_ex(
+            17, x, row_w, y, tr(lang, "言語 / Language", "Language"),
+            tr(lang, "アプリの表示言語を切り替え", "Switch application display language"),
+            None, cfg.ui_language,
             &[
                 (UiLanguage::Japanese, UiLanguage::Japanese.label(), HitId::SetUiLanguage(UiLanguage::Japanese)),
                 (UiLanguage::English, UiLanguage::English.label(), HitId::SetUiLanguage(UiLanguage::English)),
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            7, x, row_w, y, tr(lang, "外観スタイル", "Visual Style"), cfg.ui_theme,
+        y = self.draw_segmented_row_ex(
+            7, x, row_w, y, tr(lang, "外観スタイル", "Theme"),
+            tr(lang, "ウィンドウの質感（Liquid Glass / スモーク / ソリッド）", "Window surface style (Liquid Glass, Dark Smoke, or Solid)"),
+            None, cfg.ui_theme,
             &[
                 (UiTheme::LiquidGlass, UiTheme::LiquidGlass.label(lang), HitId::SetUiTheme(UiTheme::LiquidGlass)),
                 (UiTheme::DarkSmoke, UiTheme::DarkSmoke.label(lang), HitId::SetUiTheme(UiTheme::DarkSmoke)),
@@ -6026,8 +7645,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            8, x, row_w, y, tr(lang, "透け感", "Glass Transparency"), cfg.glass_style,
+        y = self.draw_segmented_row_ex(
+            8, x, row_w, y, tr(lang, "透け感", "Transparency"),
+            tr(lang, "ガラス表現の透過度とブラー強度を調整", "Adjust glass translucency and blur intensity"),
+            solid_reason, cfg.glass_style,
             &[
                 (GlassStyle::UltraClear, GlassStyle::UltraClear.label(lang), HitId::SetGlassStyle(GlassStyle::UltraClear)),
                 (GlassStyle::Clear, GlassStyle::Clear.label(lang), HitId::SetGlassStyle(GlassStyle::Clear)),
@@ -6036,8 +7657,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            21, x, row_w, y, tr(lang, "ウィンドウの角丸", "Window Corners"), cfg.window_corner_style,
+        y = self.draw_segmented_row_ex(
+            21, x, row_w, y, tr(lang, "ウィンドウ角丸", "Window Corners"),
+            tr(lang, "メインウィンドウ外枠の丸み（標準 8px / UI 統一 20px / なし）", "Main window corner radius (Standard, Match UI 20px, or Square)"),
+            None, cfg.window_corner_style,
             &[
                 (WindowCornerStyle::Standard, WindowCornerStyle::Standard.label(lang), HitId::SetWindowCornerStyle(WindowCornerStyle::Standard)),
                 (WindowCornerStyle::MatchUi, WindowCornerStyle::MatchUi.label(lang), HitId::SetWindowCornerStyle(WindowCornerStyle::MatchUi)),
@@ -6045,17 +7668,34 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        // Accent color swatches row
+
+        // Accent color swatches + Album + Custom color picker trigger
         {
             let row_h = 38.0;
             let row = RectF::new(x, y, row_w, row_h);
-            if row.intersect(body).is_some() {
-                self.draw_text(tr(lang, "アクセントカラー", "Accent Color"), &self.res.fmt_body_med, RectF::new(x, y, 160.0, row_h), rgba(0.96, 0.98, 1.0, 0.95));
-                let album_pill_w = 78.0;
-                let swatch_d = 22.0;
-                let swatch_gap = 8.0;
-                let total_sw_w = 6.0 * swatch_d + 6.0 * swatch_gap + album_pill_w;
-                let mut sx = row.right() - total_sw_w - 4.0;
+            if let Some(vis_row) = row.intersect(body) {
+                st.hover_hints.push((
+                    vis_row,
+                    tr(
+                        lang,
+                        "UI とビジュアライザの強調色を選択（「カスタム」で自由な色を指定可能）",
+                        "Choose UI & visualizer accent color (click Custom to pick any color)",
+                    )
+                    .into(),
+                    false,
+                ));
+                self.draw_text(
+                    tr(lang, "アクセントカラー", "Accent Color"),
+                    &self.res.fmt_body_med,
+                    RectF::new(x, y, 138.0, row_h),
+                    rgba(0.96, 0.98, 1.0, 0.95),
+                );
+                let album_pill_w = 68.0;
+                let custom_pill_w = 76.0;
+                let swatch_d = 20.0;
+                let swatch_gap = 6.0;
+                let total_sw_w = 6.0 * swatch_d + 7.0 * swatch_gap + album_pill_w + custom_pill_w;
+                let mut sx = row.right() - total_sw_w - 2.0;
                 let cy = y + row_h * 0.5;
                 for &ac in AccentColor::ALL {
                     let is_sel = cfg.accent_color == ac;
@@ -6066,16 +7706,33 @@ impl<'a> DrawCtx<'a> {
                         self.draw_button_bg(pr, 12.0, hov, is_sel, false, false, !is_sel);
                         let (ar, ag, ab) = self.res.album_accent_rgb.unwrap_or_else(|| AccentColor::Blue.base_rgb());
                         unsafe {
-                            self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(pr.x + 12.0, cy), radiusX: 5.5, radiusY: 5.5 }, self.solid(rgba(ar, ag, ab, 0.96)));
+                            self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(pr.x + 11.0, cy), radiusX: 5.0, radiusY: 5.0 }, self.solid(rgba(ar, ag, ab, 0.96)));
                             if is_sel {
                                 self.rt.DrawRoundedRectangle(&rr(pr, 12.0), self.solid(rgba(1.0, 1.0, 1.0, 0.85)), 1.3, None);
                             }
                         }
-                        self.draw_text(tr(lang, "アルバム", "Album"), &self.res.fmt_small, RectF::new(pr.x + 22.0, pr.y, pr.w - 26.0, pr.h), if is_sel { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.84) });
+                        self.draw_text(tr(lang, "アルバム", "Album"), &self.res.fmt_small, RectF::new(pr.x + 20.0, pr.y, pr.w - 23.0, pr.h), if is_sel { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.84) });
                         if let Some(iv) = pr.intersect(body) {
                             st.hits.push(HitBox { id: hid, rect: iv });
                         }
                         sx += album_pill_w + swatch_gap;
+                    } else if ac == AccentColor::Custom {
+                        let pr = RectF::new(sx, cy - 12.0, custom_pill_w, 24.0);
+                        self.draw_button_bg(pr, 12.0, hov, is_sel || st.accent_picker_open, false, false, !(is_sel || st.accent_picker_open));
+                        let cr = cfg.custom_accent_rgb[0] as f32 / 255.0;
+                        let cg = cfg.custom_accent_rgb[1] as f32 / 255.0;
+                        let cb = cfg.custom_accent_rgb[2] as f32 / 255.0;
+                        unsafe {
+                            self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(pr.x + 11.0, cy), radiusX: 5.0, radiusY: 5.0 }, self.solid(rgba(cr, cg, cb, 0.98)));
+                            if is_sel {
+                                self.rt.DrawRoundedRectangle(&rr(pr, 12.0), self.solid(rgba(1.0, 1.0, 1.0, 0.85)), 1.3, None);
+                            }
+                        }
+                        self.draw_text(tr(lang, "カスタム", "Custom"), &self.res.fmt_small, RectF::new(pr.x + 20.0, pr.y, pr.w - 23.0, pr.h), if is_sel { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.90, 0.94, 1.0, 0.86) });
+                        if let Some(iv) = pr.intersect(body) {
+                            st.hits.push(HitBox { id: hid, rect: iv });
+                        }
+                        sx += custom_pill_w + swatch_gap;
                     } else {
                         let (sr, sg, sb) = ac.base_rgb();
                         let hr = RectF::new(sx - 2.0, cy - swatch_d * 0.5 - 2.0, swatch_d + 4.0, swatch_d + 4.0);
@@ -6083,9 +7740,9 @@ impl<'a> DrawCtx<'a> {
                             let rad = if hov || is_sel { swatch_d * 0.5 } else { swatch_d * 0.44 };
                             self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(sx + swatch_d * 0.5, cy), radiusX: rad, radiusY: rad }, self.solid(rgba(sr, sg, sb, 0.96)));
                             if is_sel {
-                                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(sx + swatch_d * 0.5, cy), radiusX: rad + 2.5, radiusY: rad + 2.5 }, self.solid(rgba(1.0, 1.0, 1.0, 0.94)), 1.6, None);
+                                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(sx + swatch_d * 0.5, cy), radiusX: rad + 2.3, radiusY: rad + 2.3 }, self.solid(rgba(1.0, 1.0, 1.0, 0.94)), 1.5, None);
                             } else if hov {
-                                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(sx + swatch_d * 0.5, cy), radiusX: rad + 1.8, radiusY: rad + 1.8 }, self.solid(rgba(1.0, 1.0, 1.0, 0.55)), 1.2, None);
+                                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(sx + swatch_d * 0.5, cy), radiusX: rad + 1.6, radiusY: rad + 1.6 }, self.solid(rgba(1.0, 1.0, 1.0, 0.55)), 1.1, None);
                             }
                         }
                         if let Some(iv) = hr.intersect(body) {
@@ -6096,17 +7753,137 @@ impl<'a> DrawCtx<'a> {
                 }
             }
             y += row_h + 4.0;
+
+            if st.accent_picker_open {
+                let card_h = 126.0;
+                let card = RectF::new(x, y, row_w, card_h);
+                if let Some(vis_c) = card.intersect(body) {
+                    st.hover_hints.push((
+                        vis_c,
+                        tr(
+                            lang,
+                            "左パレットで彩度・明度、右バーで色相をドラッグしてリアルタイムに色を選択",
+                            "Drag left palette for saturation/value and right bar for hue (live preview)",
+                        )
+                        .into(),
+                        false,
+                    ));
+                    self.draw_recessed_well(card, 12.0);
+                    let pad = 10.0;
+                    let hue_w = 24.0;
+                    let gap = 10.0;
+                    let pal_h = 84.0;
+                    let sv_r = RectF::new(card.x + pad, card.y + pad, (card.w - pad * 2.0 - hue_w - gap).max(80.0), pal_h);
+                    let hue_r = RectF::new(sv_r.right() + gap, card.y + pad, hue_w, pal_h);
+                    st.accent_sv_rect = sv_r;
+                    st.accent_hue_rect = hue_r;
+
+                    let (cr, cg, cb) = (
+                        cfg.custom_accent_rgb[0] as f32 / 255.0,
+                        cfg.custom_accent_rgb[1] as f32 / 255.0,
+                        cfg.custom_accent_rgb[2] as f32 / 255.0,
+                    );
+                    let (_h_cur, cur_s, cur_v) = rgb_to_hsv(cr, cg, cb);
+                    let (hr, hg, hb) = hsv_to_rgb(st.accent_hue, 1.0, 1.0);
+
+                    // 2D SV gradient: horizontal white -> pure hue, overlaid with vertical transparent -> black
+                    let sv_h_stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(1.0, 1.0, 1.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(hr, hg, hb, 1.0) },
+                    ];
+                    let sv_v_stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.0, 0.0, 0.0, 0.0) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.0, 0.0, 0.0, 1.0) },
+                    ];
+                    unsafe {
+                        if let Some(gb_h) = self.linear_grad(pt(sv_r.x, sv_r.y), pt(sv_r.right(), sv_r.y), &sv_h_stops) {
+                            self.rt.FillRoundedRectangle(&rr(sv_r, 8.0), &gb_h);
+                        }
+                        if let Some(gb_v) = self.linear_grad(pt(sv_r.x, sv_r.y), pt(sv_r.x, sv_r.bottom()), &sv_v_stops) {
+                            self.rt.FillRoundedRectangle(&rr(sv_r, 8.0), &gb_v);
+                        }
+                        self.rt.DrawRoundedRectangle(&rr(sv_r, 8.0), self.solid(rgba(1.0, 1.0, 1.0, 0.22)), 0.9, None);
+
+                        let cx = sv_r.x + cur_s * sv_r.w;
+                        let cy_sv = sv_r.y + (1.0 - cur_v) * sv_r.h;
+                        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy_sv), radiusX: 6.2, radiusY: 6.2 }, self.solid(rgba(0.0, 0.0, 0.0, 0.72)), 1.6, None);
+                        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy_sv), radiusX: 5.0, radiusY: 5.0 }, self.solid(rgba(1.0, 1.0, 1.0, 0.98)), 1.6, None);
+                    }
+                    if let Some(iv) = sv_r.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::AccentPickerSv, rect: iv });
+                    }
+
+                    // Vertical Hue rainbow bar
+                    let hue_stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0 / 6.0, color: rgba(1.0, 0.0, 0.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 1.0 / 6.0, color: rgba(1.0, 1.0, 0.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 2.0 / 6.0, color: rgba(0.0, 1.0, 0.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 3.0 / 6.0, color: rgba(0.0, 1.0, 1.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 4.0 / 6.0, color: rgba(0.0, 0.0, 1.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 5.0 / 6.0, color: rgba(1.0, 0.0, 1.0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(1.0, 0.0, 0.0, 1.0) },
+                    ];
+                    unsafe {
+                        if let Some(gb_hue) = self.linear_grad(pt(hue_r.x, hue_r.y), pt(hue_r.x, hue_r.bottom()), &hue_stops) {
+                            self.rt.FillRoundedRectangle(&rr(hue_r, 8.0), &gb_hue);
+                        }
+                        self.rt.DrawRoundedRectangle(&rr(hue_r, 8.0), self.solid(rgba(1.0, 1.0, 1.0, 0.22)), 0.9, None);
+                        let hy = hue_r.y + (st.accent_hue.rem_euclid(360.0) / 360.0) * hue_r.h;
+                        let bar_r = RectF::new(hue_r.x - 1.5, (hy - 3.0).clamp(hue_r.y, hue_r.bottom() - 6.0), hue_r.w + 3.0, 6.0);
+                        self.rt.FillRoundedRectangle(&rr(bar_r, 3.0), self.solid(rgba(1.0, 1.0, 1.0, 0.96)));
+                        self.rt.DrawRoundedRectangle(&rr(bar_r, 3.0), self.solid(rgba(0.0, 0.0, 0.0, 0.55)), 0.9, None);
+                    }
+                    if let Some(iv) = hue_r.intersect(body) {
+                        st.hits.push(HitBox { id: HitId::AccentPickerHue, rect: iv });
+                    }
+
+                    // Bottom preview swatch + HEX readout
+                    let info_y = sv_r.bottom() + 6.0;
+                    unsafe {
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: pt(card.x + pad + 8.0, info_y + 10.0), radiusX: 7.0, radiusY: 7.0 },
+                            self.solid(rgba(cr, cg, cb, 0.98)),
+                        );
+                        self.rt.DrawEllipse(
+                            &D2D1_ELLIPSE { point: pt(card.x + pad + 8.0, info_y + 10.0), radiusX: 7.0, radiusY: 7.0 },
+                            self.solid(rgba(1.0, 1.0, 1.0, 0.65)),
+                            1.0,
+                            None,
+                        );
+                    }
+                    let hex_txt = format!(
+                        "#{:02X}{:02X}{:02X}   H:{:.0}°  S:{:.0}%  V:{:.0}%",
+                        cfg.custom_accent_rgb[0],
+                        cfg.custom_accent_rgb[1],
+                        cfg.custom_accent_rgb[2],
+                        st.accent_hue.rem_euclid(360.0),
+                        cur_s * 100.0,
+                        cur_v * 100.0
+                    );
+                    self.draw_text_tabular(
+                        &hex_txt,
+                        &self.res.fmt_small,
+                        RectF::new(card.x + pad + 22.0, info_y, card.w - pad * 2.0 - 24.0, 20.0),
+                        rgba(0.92, 0.96, 1.0, 0.92),
+                    );
+                }
+                y += card_h + 8.0;
+            }
         }
-        y = self.draw_segmented_row(
-            11, x, row_w, y, tr(lang, "未読み込み時の背景", "Empty Screen Background"), cfg.empty_bg,
+        y = self.draw_segmented_row_ex(
+            11, x, row_w, y, tr(lang, "未読込時の背景", "Empty Background"),
+            tr(lang, "ファイル未読み込み時の画面背景スタイル", "Background style when no media is loaded"),
+            None, cfg.empty_bg,
             &[
                 (EmptyBgStyle::AnimatedGradient, EmptyBgStyle::AnimatedGradient.label(lang), HitId::SetEmptyBg(EmptyBgStyle::AnimatedGradient)),
                 (EmptyBgStyle::SolidDark, EmptyBgStyle::SolidDark.label(lang), HitId::SetEmptyBg(EmptyBgStyle::SolidDark)),
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            9, x, row_w, y, tr(lang, "コントロールを隠す", "Auto-hide Controls"), cfg.overlay_hide_ms,
+        y = self.draw_segmented_row_ex(
+            9, x, row_w, y, tr(lang, "操作バー自動非表示", "Auto-Hide Controls"),
+            tr(lang, "動画再生時にマウス静止後コントロールを隠すまでの時間", "Delay before hiding playback controls during video playback"),
+            None, cfg.overlay_hide_ms,
             &[
                 (500, tr(lang, "0.5秒", "0.5s"), HitId::SetOverlayHide(500)),
                 (900, tr(lang, "0.9秒", "0.9s"), HitId::SetOverlayHide(900)),
@@ -6116,8 +7893,10 @@ impl<'a> DrawCtx<'a> {
             ],
             body, st,
         );
-        y = self.draw_segmented_row(
-            14, x, row_w, y, tr(lang, "コントロールの位置", "Control Bar Position"), cfg.control_bar_pos,
+        y = self.draw_segmented_row_ex(
+            14, x, row_w, y, tr(lang, "操作バーの位置", "Control Bar Position"),
+            tr(lang, "動画再生時のフローティング操作バーの配置位置", "Dock edge for the floating playback control bar"),
+            None, cfg.control_bar_pos,
             &[
                 (ControlBarPosition::Bottom, ControlBarPosition::Bottom.label(lang), HitId::SetControlBarPos(ControlBarPosition::Bottom)),
                 (ControlBarPosition::Top, ControlBarPosition::Top.label(lang), HitId::SetControlBarPos(ControlBarPosition::Top)),
@@ -6127,40 +7906,40 @@ impl<'a> DrawCtx<'a> {
             body, st,
         );
 
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "表示・最適化オプション", "Display & Optimization"), true, body);
-        y = self.draw_toggle_row(
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "表示・最適化", "Display & Performance"), true, body);
+        y = self.draw_toggle_row_ex(
             x, row_w, y,
-            tr(lang, "動的な透過最適化", "Dynamic Transparency"),
-            tr(lang, "背景に動きがない時はブラー再計算を省略してGPU使用量を削減", "Skip blur recomputation on static frames to save GPU usage"),
-            cfg.dynamic_transparency, HitId::ToggleDynamicTransparency, body, st,
+            tr(lang, "動的な透過最適化", "Dynamic Blur Saving"),
+            tr(lang, "背景に動きがない時はブラー再計算を省いて GPU 負荷を削減", "Skip blur recomputation on static frames to save GPU usage"),
+            solid_reason, cfg.dynamic_transparency, HitId::ToggleDynamicTransparency, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "再生中の波形シークバー", "Wavy Playing Seekbar"),
-            tr(lang, "再生中のシークバー進行部分をAndroid風に滑らかに波打たせる", "Animate seekbar progress with a smooth Material-style wave"),
+            tr(lang, "波形シークバー", "Wavy Seekbar"),
+            tr(lang, "再生中のシークバー進行部分を滑らかに波打たせる", "Animate seekbar progress with a smooth wave while playing"),
             cfg.wavy_seekbar, HitId::ToggleWavySeekbar, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "サムネイルプレビュー", "Seek Thumbnail Preview"),
-            tr(lang, "シークバー上のカーソル位置をプレビュー", "Preview video frame when hovering over the seekbar"),
+            tr(lang, "シークサムネイル", "Seek Preview"),
+            tr(lang, "シークバー上のカーソル位置の動画フレームをプレビュー表示", "Show video frame thumbnail when hovering the seekbar"),
             cfg.thumbnail_preview, HitId::ToggleThumbPreview, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "画面内通知", "On-Screen Notifications"),
-            tr(lang, "音量や再生速度の変更時に表示", "Show floating pill feedback on volume, speed, and action changes"),
+            tr(lang, "画面内通知", "On-Screen Toast"),
+            tr(lang, "音量や速度変更・モード切替時に通知ピルを表示", "Show floating feedback pills when changing volume, speed, or modes"),
             cfg.osd_toast, HitId::ToggleOsdToast, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "再生中にタイトルバーを表示", "Show Title Pill"),
-            tr(lang, "画面左上にファイル名のピルを表示", "Display the current filename pill at the top-left"),
+            tr(lang, "タイトルバー表示", "Show Title Pill"),
+            tr(lang, "動画再生時に画面左上へファイル名ピルを表示", "Display the current filename pill at top-left during playback"),
             cfg.show_title_pill, HitId::ToggleShowTitlePill, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "常に最前面に表示", "Always on Top"),
+            tr(lang, "常に最前面", "Always on Top"),
             tr(lang, "他のウィンドウより前面に固定して表示", "Keep the player window above other windows"),
             cfg.always_on_top, HitId::ToggleAlwaysOnTop, body, st,
         );
@@ -6598,7 +8377,7 @@ impl<'a> DrawCtx<'a> {
         let lang = cfg.ui_language;
         let total_ext = VIDEO_EXTENSIONS.len() + AUDIO_EXTENSIONS.len() + IMAGE_EXTENSIONS.len();
         let status_extra = if st.status_msg.is_empty() { 0.0 } else { 14.0 };
-        let content_h = 792.0 + status_extra;
+        let content_h = 752.0 + status_extra;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -6623,9 +8402,9 @@ impl<'a> DrawCtx<'a> {
             }
             self.draw_text(
                 if st.is_registered {
-                    tr(lang, "Windows 既定のアプリ · 登録済み", "Windows Default Apps · Registered")
+                    tr(lang, "既定のアプリ · 登録済み", "Default Apps · Registered")
                 } else {
-                    tr(lang, "Windows 既定のアプリ · 未登録", "Windows Default Apps · Not Registered")
+                    tr(lang, "既定のアプリ · 未登録", "Default Apps · Not Registered")
                 },
                 &self.res.fmt_section,
                 RectF::new(x + 16.0, y, row_w - 16.0, 20.0),
@@ -6634,21 +8413,21 @@ impl<'a> DrawCtx<'a> {
         }
         y += 26.0;
 
-        let desc_r = RectF::new(x, y, row_w, 38.0);
+        let desc_r = RectF::new(x, y, row_w, 34.0);
         if desc_r.intersect(body).is_some() {
             let desc = if is_en(lang) {
-                format!("Registers {} video, audio, and image formats so you can set SimplePlayer in Windows Default Apps or \"Open With\".", total_ext)
+                format!("Registers {} video, audio, and image formats with Windows Default Apps.", total_ext)
             } else {
-                format!("動画・音声・画像の計 {} 形式を候補へ登録します。登録後、Windows 設定または「プログラムから開く」から既定に設定できます。", total_ext)
+                format!("動画・音声・画像の計 {} 形式を Windows の既定のアプリ候補へ登録します。", total_ext)
             };
             self.draw_text(
                 &desc,
                 &self.res.fmt_wrap,
                 desc_r,
-                rgba(0.88, 0.92, 0.97, 0.88),
+                rgba(0.88, 0.92, 0.97, 0.86),
             );
         }
-        y += 44.0;
+        y += 40.0;
 
         let gap = 8.0;
         let btn_w = (row_w - gap * 2.0) / 3.0;
@@ -6666,6 +8445,7 @@ impl<'a> DrawCtx<'a> {
             );
             if let Some(v) = r_reg.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsAssocRegister, rect: v });
+                st.hover_hints.push((v, tr(lang, "現在の実行ファイルパスで対応拡張子を Windows に登録", "Register supported formats for this executable in Windows").into(), false));
             }
 
             let win_primary = st.is_registered;
@@ -6678,6 +8458,7 @@ impl<'a> DrawCtx<'a> {
             );
             if let Some(v) = r_win.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsAssocOpenWin, rect: v });
+                st.hover_hints.push((v, tr(lang, "Windows 設定の「既定のアプリ」画面を開く", "Open Windows Default Apps settings").into(), false));
             }
 
             self.draw_button_bg(r_unreg, 17.0, st.hovered == Some(HitId::SettingsAssocUnregister), false, false, true, true);
@@ -6689,6 +8470,7 @@ impl<'a> DrawCtx<'a> {
             );
             if let Some(v) = r_unreg.intersect(body) {
                 st.hits.push(HitBox { id: HitId::SettingsAssocUnregister, rect: v });
+                st.hover_hints.push((v, tr(lang, "Windows への関連付け登録を解除", "Remove SimplePlayer file associations from Windows").into(), false));
             }
         }
         y += 42.0;
@@ -6704,8 +8486,10 @@ impl<'a> DrawCtx<'a> {
         }
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "スクリーンショット", "Screenshots"), true, body);
-        y = self.draw_segmented_row(
-            10, x, row_w, y, tr(lang, "保存形式", "Format"), cfg.screenshot_format,
+        y = self.draw_segmented_row_ex(
+            10, x, row_w, y, tr(lang, "保存形式", "Format"),
+            tr(lang, "スクリーンショット保存時の画像フォーマット", "Image format used when saving screenshots"),
+            None, cfg.screenshot_format,
             &[
                 (ScreenshotFormat::Png, ScreenshotFormat::Png.label(), HitId::SetScreenshotFormat(ScreenshotFormat::Png)),
                 (ScreenshotFormat::Jpg, ScreenshotFormat::Jpg.label(), HitId::SetScreenshotFormat(ScreenshotFormat::Jpg)),
@@ -6743,22 +8527,22 @@ impl<'a> DrawCtx<'a> {
         }
         y += 40.0;
 
-        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "システム・履歴", "System & Integration"), true, body);
+        y = self.draw_settings_section_header(x, y, row_w, tr(lang, "システム", "System"), true, body);
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "Windows メディアコントロール連携 (SMTC)", "Windows Media Controls (SMTC)"),
-            tr(lang, "Windows 11 音量パネル・ロック画面・メディアキーと連携", "Integrate with Windows 11 media flyout, lock screen, and media keys"),
+            tr(lang, "メディアコントロール連携 (SMTC)", "Windows Media Controls (SMTC)"),
+            tr(lang, "Windows 音量パネル・ロック画面・メディアキーと連携", "Integrate with Windows media flyout, lock screen, and media keys"),
             cfg.smtc_enabled, HitId::ToggleSmtc, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "単一ウィンドウで開く", "Single Instance Mode"),
+            tr(lang, "単一ウィンドウで開く", "Single Instance"),
             tr(lang, "別ファイルを開いた時に既存ウィンドウで切り替える", "Reuse the existing window when opening files from Explorer"),
             cfg.single_instance, HitId::ToggleSingleInstance, body, st,
         );
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "再生中のスリープを防止", "Prevent System Sleep"),
+            tr(lang, "再生中のスリープ防止", "Prevent System Sleep"),
             tr(lang, "動画再生中は画面消灯とシステムスリープを抑止", "Keep display and system awake during video playback"),
             cfg.prevent_sleep, HitId::TogglePreventSleep, body, st,
         );
@@ -6771,8 +8555,8 @@ impl<'a> DrawCtx<'a> {
         y = self.draw_settings_section_header(x, y, row_w, &upd_hdr, true, body);
         y = self.draw_toggle_row(
             x, row_w, y,
-            tr(lang, "起動時に自動で更新を確認", "Check for Updates on Startup"),
-            tr(lang, "オフのときは自動のネットワーク通信を行いません", "When off, no background network checks are made"),
+            tr(lang, "起動時に自動で更新確認", "Auto-Check Updates"),
+            tr(lang, "オフ時は自動のネットワーク通信を行いません", "When off, no automatic network connections are made"),
             cfg.auto_check_updates, HitId::ToggleAutoCheckUpdates, body, st,
         );
 
@@ -8518,20 +10302,132 @@ mod ui_snapshot_tests {
             c.save(&out_dir.join(fname));
         }
 
-        // 25. Settings Playback tab scrolled to bottom (shows toggles + subtitle section)
+        // 25. Settings Playback tab scrolled to bottom (shows Sleep Timer + subtitle section)
         {
             let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
             let mut st = SettingsState::default();
             st.open = true;
             st.tab = SettingsTab::Playback;
-            st.scroll_y = 999.0;
-            st.scroll_target = 999.0;
+            st.sleep_timer_active = true;
+            st.sleep_timer_remaining_sec = 24 * 60 + 15;
+            st.scroll_y = 9999.0;
+            st.scroll_target = 9999.0;
             let sw = 640.0;
             let sh = 560.0;
             c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
                 ctx.draw_settings_window(w, h, &cfg, cfg_path, &mut st);
             });
             c.save(&out_dir.join("25_settings_playback_scrolled.png"));
+        }
+
+        // 45-46. Settings Audio tab: Signal Path + EQ Studio (10-Band GEQ & Full Parametric EQ + Skip Silence)
+        {
+            let mut eq_cfg = cfg.clone();
+            eq_cfg.eq_custom_enabled = true;
+            eq_cfg.skip_silence_enabled = true;
+            eq_cfg.custom_eq = crate::eq::parse_eq_profile_text(
+                "Preamp: -4.2 dB\nFilter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.70\nFilter 2: ON PK Fc 250 Hz Gain -2.0 dB Q 1.20\nFilter 3: ON PK Fc 1000 Hz Gain 1.5 dB Q 1.41\nFilter 4: ON HSC Fc 8000 Hz Gain 3.0 dB Q 0.70\n",
+                "HD600 AutoEq",
+            )
+            .unwrap()
+            .remove(0);
+            eq_cfg.eq_profiles.push(eq_cfg.custom_eq.clone());
+            eq_cfg.active_eq_profile_idx = Some(0);
+
+            for (mode, scroll, fname) in [
+                (EqEditorMode::Graphic10, 620.0_f32, "45_settings_audio_eq_geq.png"),
+                (EqEditorMode::Parametric, 660.0_f32, "46_settings_audio_eq_peq.png"),
+            ] {
+                let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, eq_cfg.ui_theme, eq_cfg.glass_style);
+                let mut st = SettingsState::default();
+                st.open = true;
+                st.tab = SettingsTab::Audio;
+                st.eq_editor_mode = mode;
+                st.eq_selected_band = 0;
+                st.audio_signal_path = AudioSignalPathSnapshot {
+                    badge: SignalPathBadge::BitPerfectStrict,
+                    badge_text: "ビットパーフェクト (厳密) ✓".into(),
+                    detail_line: "96 kHz / 24-bit 整数  →  96 kHz / 32-bit 整数".into(),
+                    sub_line: "WASAPI 排他 · DSP バイパス · 音量 100% 固定".into(),
+                    dsp_bypassed: false,
+                    volume_locked_100: false,
+                };
+                st.scroll_y = scroll;
+                st.scroll_target = scroll;
+                let sw = 640.0;
+                let sh = 560.0;
+                c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                    ctx.draw_settings_window(w, h, &eq_cfg, cfg_path, &mut st);
+                });
+                c.save(&out_dir.join(fname));
+            }
+        }
+
+        // 47-49. v0.4.1 UI snapshots: Device dropdown + Bit-Perfect gray-out + LUFS/Limiter + Custom HSV picker
+        {
+            // 47. Audio tab with output device list expanded & Bit-Perfect Strict graying out DSP rows
+            let mut bp_cfg = cfg.clone();
+            bp_cfg.bit_perfect_mode = BitPerfectMode::Strict;
+            bp_cfg.audio_device = "wasapi/{dac-01}".into();
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, bp_cfg.ui_theme, bp_cfg.glass_style);
+            let mut st = SettingsState::default();
+            st.open = true;
+            st.tab = SettingsTab::Audio;
+            st.audio_device_dropdown_open = true;
+            st.audio_devices = vec![
+                AudioDeviceInfo { name: "wasapi/{dac-01}".into(), description: "USB Hi-Res DAC (WASAPI)".into() },
+                AudioDeviceInfo { name: "wasapi/{spk-02}".into(), description: "Studio Monitors (Realtek)".into() },
+                AudioDeviceInfo { name: "wasapi/{hp-03}".into(), description: "Headphones (Balanced Out)".into() },
+            ];
+            st.audio_signal_path = AudioSignalPathSnapshot {
+                badge: SignalPathBadge::BitPerfectStrict,
+                badge_text: "ビットパーフェクト (厳密) ✓".into(),
+                detail_line: "96 kHz / 24-bit 整数  →  96 kHz / 32-bit 整数".into(),
+                sub_line: "WASAPI 排他 · DSP バイパス · 音量 100% 固定".into(),
+                dsp_bypassed: true,
+                volume_locked_100: true,
+            };
+            let sw = 640.0;
+            let sh = 560.0;
+            c.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &bp_cfg, cfg_path, &mut st);
+            });
+            c.save(&out_dir.join("47_settings_audio_dropdown_bp.png"));
+
+            // 48. Audio tab scrolled to Loudness Norm (Track LUFS) + Peak Limiter + active hover hint
+            let mut norm_cfg = cfg.clone();
+            norm_cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
+            norm_cfg.loudness_target_lufs = -16;
+            norm_cfg.audio_limiter_enabled = true;
+            norm_cfg.audio_limiter_ceiling_db = -1.0;
+            let mut c2 = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 680, 1.0, SceneKind::VideoCity, norm_cfg.ui_theme, norm_cfg.glass_style);
+            let mut st2 = SettingsState::default();
+            st2.open = true;
+            st2.tab = SettingsTab::Audio;
+            st2.scroll_y = 1120.0;
+            st2.scroll_target = 1120.0;
+            st2.hover_cursor = Some((120.0, 140.0));
+            c2.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &norm_cfg, cfg_path, &mut st2);
+            });
+            c2.save(&out_dir.join("48_settings_audio_lufs_limiter.png"));
+
+            // 49. Appearance tab with Custom HSV Color Picker expanded
+            let mut col_cfg = cfg.clone();
+            col_cfg.accent_color = AccentColor::Custom;
+            col_cfg.custom_accent_rgb = [255, 92, 168];
+            let mut res3 = UiResources::new().unwrap();
+            res3.accent_rgb = col_cfg.resolved_accent_rgb(None);
+            let mut c3 = OffscreenCanvas::new(res3, 1120, 680, 1.0, SceneKind::VideoCity, col_cfg.ui_theme, col_cfg.glass_style);
+            let mut st3 = SettingsState::default();
+            st3.open = true;
+            st3.tab = SettingsTab::Appearance;
+            st3.accent_picker_open = true;
+            st3.accent_hue = 332.0;
+            c3.blit_glass_window_opts((1120.0 - sw) * 0.5, (680.0 - sh) * 0.5, sw, sh, 18.0, 3, false, None, |ctx, w, h, _| {
+                ctx.draw_settings_window(w, h, &col_cfg, cfg_path, &mut st3);
+            });
+            c3.save(&out_dir.join("49_settings_appearance_hsv_picker.png"));
         }
 
         // 26. Settings General tab scrolled to bottom (verifies full SettingsResetAll button unclipped!)
@@ -9985,5 +11881,44 @@ mod ui_snapshot_tests {
             drop(surf_o);
             drop(surf_c);
         }
+    }
+
+    #[test]
+    fn peq_all_24_bands_selectable_and_dynamic_rows() {
+        let mut cfg = AppConfig::default();
+        cfg.eq_custom_enabled = true;
+        cfg.custom_eq.bands = (0..EQ_MAX_BANDS)
+            .map(|i| crate::eq::EqBand::peaking(40.0 + i as f32 * 500.0, 1.5, 1.41))
+            .collect();
+        let mut st = SettingsState::default();
+        st.open = true;
+        st.tab = SettingsTab::Audio;
+        st.eq_editor_mode = EqEditorMode::Parametric;
+        st.eq_selected_band = 23;
+        st.scroll_y = 700.0;
+        st.scroll_target = 700.0;
+
+        let mut c = OffscreenCanvas::new(
+            UiResources::new().unwrap(),
+            1120,
+            680,
+            1.0,
+            SceneKind::VideoCity,
+            cfg.ui_theme,
+            cfg.glass_style,
+        );
+        c.blit_glass_window_opts(240.0, 60.0, 640.0, 560.0, 18.0, 3, false, None, |ctx, w, h, _| {
+            ctx.draw_settings_window(w, h, &cfg, "config.json", &mut st);
+        });
+        let band_hits: Vec<usize> = st
+            .hits
+            .iter()
+            .filter_map(|hb| match hb.id {
+                HitId::EqBandSelect(idx) => Some(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(band_hits.len(), EQ_MAX_BANDS, "All 24 PEQ bands must be clickable, got {:?}", band_hits);
+        assert!(band_hits.contains(&0) && band_hits.contains(&23));
     }
 }

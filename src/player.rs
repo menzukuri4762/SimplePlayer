@@ -1,10 +1,11 @@
 use crate::config::{
-    AppConfig, AudioQualityProfile, EqPreset, QualityProfile, ReplayGainMode, ScreenshotFormat,
-    UiLanguage, VideoColorParam,
+    build_sox_swresample_opt, compute_upsample_target_hz, AppConfig, AudioQualityProfile,
+    AudioUpsampleMode, BitPerfectMode, DsdOutputMode, LoudnessNormMode, QualityProfile,
+    ScreenshotFormat, UiLanguage, VideoColorParam,
 };
 use crate::mpv_ffi::*;
 use crate::playlist::{classify_path, is_animated_image_ext, MediaKind};
-use crate::ui_state::AudioDeviceInfo;
+use crate::ui_state::{AudioDeviceInfo, AudioSignalPathSnapshot, SignalPathBadge};
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,11 +191,167 @@ impl PlaybackState {
 pub enum PlayerNotification {
     FileLoaded,
     VideoReconfig,
+    AudioReconfig,
+    DopFallback,
+    UpsampleFallback,
     TimeChanged,
     StateChanged,
     PauseChanged,
     EndOfFile,
     PlaybackFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveAudioMode {
+    Normal,
+    Upsampling,
+    BitPerfectDspBypass,
+    BitPerfectStrict,
+    DsdDop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveAudioPlan {
+    pub active_mode: ActiveAudioMode,
+    pub audio_exclusive: bool,
+    pub wasapi_buffer: &'static str,
+    pub audio_spdif: &'static str,
+    pub audio_samplerate: i64,
+    pub af_format: Option<&'static str>,
+    pub audio_normalize_downmix: bool,
+    pub swresample_o: &'static str,
+    pub resample_cutoff: &'static str,
+    pub replaygain: &'static str,
+    pub allow_dsp_filters: bool,
+    pub lock_volume_100: bool,
+    pub lock_speed_1x: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSyncOutcome {
+    pub active_mode: ActiveAudioMode,
+    pub lock_volume_100: bool,
+    pub lock_speed_1x: bool,
+    pub reloaded_ao: bool,
+}
+
+pub fn is_dsd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff"))
+        .unwrap_or(false)
+}
+
+pub fn is_dsd_codec_name(codec: &str) -> bool {
+    let low = codec.trim().to_ascii_lowercase();
+    low.starts_with("dsd_") || low == "dsd" || low.contains("dop")
+}
+
+/// Single source of truth for resolving audio pipeline precedence:
+/// DSD (DoP) > Strict Bit-Perfect > DSP-Bypass Bit-Perfect > Upsampling / Normal.
+pub fn compute_effective_audio_plan(
+    cfg: &AppConfig,
+    is_dsd_track: bool,
+    dop_fallback: bool,
+    upsample_fallback: bool,
+    src_samplerate_hz: Option<i64>,
+) -> EffectiveAudioPlan {
+    let wasapi_buffer = cfg.wasapi_buffer_mode.mpv_value();
+
+    // 1. DSD over PCM (DoP) passthrough takes top precedence for DSD tracks
+    if is_dsd_track && cfg.dsd_output_mode == DsdOutputMode::Dop && !dop_fallback {
+        return EffectiveAudioPlan {
+            active_mode: ActiveAudioMode::DsdDop,
+            audio_exclusive: true,
+            wasapi_buffer,
+            audio_spdif: "dsd",
+            audio_samplerate: 0,
+            af_format: None,
+            audio_normalize_downmix: false,
+            swresample_o: "",
+            resample_cutoff: "0.96",
+            replaygain: "no",
+            allow_dsp_filters: false,
+            lock_volume_100: true,
+            lock_speed_1x: true,
+        };
+    }
+
+    // 2. Bit-Perfect modes (Strict 100% locked or Exclusive + DSP Bypass with app volume)
+    match cfg.bit_perfect_mode {
+        BitPerfectMode::Strict => {
+            return EffectiveAudioPlan {
+                active_mode: ActiveAudioMode::BitPerfectStrict,
+                audio_exclusive: true,
+                wasapi_buffer,
+                audio_spdif: "",
+                audio_samplerate: 0,
+                af_format: None,
+                audio_normalize_downmix: false,
+                swresample_o: "",
+                resample_cutoff: "0.96",
+                replaygain: "no",
+                allow_dsp_filters: false,
+                lock_volume_100: true,
+                lock_speed_1x: true,
+            };
+        }
+        BitPerfectMode::DspBypass => {
+            return EffectiveAudioPlan {
+                active_mode: ActiveAudioMode::BitPerfectDspBypass,
+                audio_exclusive: true,
+                wasapi_buffer,
+                audio_spdif: "",
+                audio_samplerate: 0,
+                af_format: None,
+                audio_normalize_downmix: false,
+                swresample_o: "",
+                resample_cutoff: "0.96",
+                replaygain: "no",
+                allow_dsp_filters: false,
+                lock_volume_100: false,
+                lock_speed_1x: false,
+            };
+        }
+        BitPerfectMode::Off => {}
+    }
+
+    // 3. Standard / High-Precision / Audio Upsampling path
+    let target_sr = if upsample_fallback {
+        0
+    } else {
+        compute_upsample_target_hz(
+            cfg.audio_upsample_mode,
+            cfg.audio_upsample_max_rate,
+            src_samplerate_hz,
+        )
+    };
+    let upsampling_active = target_sr > 0;
+    let swr = build_sox_swresample_opt(cfg.audio_quality, cfg.sox_filter_mode, upsampling_active);
+    let cutoff = if upsampling_active || cfg.audio_quality == AudioQualityProfile::HighPrecision {
+        "0.96"
+    } else {
+        "0.94"
+    };
+    EffectiveAudioPlan {
+        active_mode: if upsampling_active {
+            ActiveAudioMode::Upsampling
+        } else {
+            ActiveAudioMode::Normal
+        },
+        audio_exclusive: cfg.audio_exclusive,
+        wasapi_buffer,
+        audio_spdif: "",
+        audio_samplerate: target_sr,
+        af_format: cfg.audio_output_format.mpv_af_format(),
+        audio_normalize_downmix: true,
+        swresample_o: swr,
+        resample_cutoff: cutoff,
+        replaygain: cfg.replaygain.mpv_value(),
+        allow_dsp_filters: true,
+        lock_volume_100: false,
+        lock_speed_1x: false,
+    }
 }
 
 extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
@@ -265,6 +422,13 @@ pub struct Player {
     viewport_h: i32,
     stream_base_rotate: i32,
     hflip_vf_active: bool,
+    current_is_dsd: bool,
+    dop_fallback_for_file: bool,
+    upsample_fallback_for_file: bool,
+    src_audio_samplerate: Option<i64>,
+    track_lufs_gain_db: Option<f64>,
+    applied_plan: Option<EffectiveAudioPlan>,
+    applied_af_spec: String,
 }
 
 impl Player {
@@ -325,16 +489,49 @@ impl Player {
             api.set_opt_str(handle, "sub-scale", &format!("{:.2}", cfg.sub_scale));
             api.set_opt_str(handle, "audio-file-auto", "no");
             api.set_opt_str(handle, "audio-pitch-correction", if cfg.audio_pitch_correction { "yes" } else { "no" });
-            apply_audio_quality_opts(api, handle, cfg.audio_quality);
+            let init_plan = compute_effective_audio_plan(cfg, false, false, false, None);
+            api.set_opt_str(
+                handle,
+                "audio-normalize-downmix",
+                if init_plan.audio_normalize_downmix { "yes" } else { "no" },
+            );
+            api.set_opt_str(handle, "audio-swresample-o", init_plan.swresample_o);
+            api.set_opt_str(handle, "audio-resample-cutoff", init_plan.resample_cutoff);
             api.set_opt_str(handle, "gapless-audio", if cfg.gapless_audio { "yes" } else { "no" });
-            api.set_opt_str(handle, "replaygain", cfg.replaygain.mpv_value());
+            api.set_opt_str(handle, "replaygain", init_plan.replaygain);
             api.set_opt_str(handle, "replaygain-clip", "no");
-            api.set_opt_str(handle, "audio-exclusive", if cfg.audio_exclusive { "yes" } else { "no" });
+            api.set_opt_str(handle, "audio-exclusive", if init_plan.audio_exclusive { "yes" } else { "no" });
+            api.set_opt_str(handle, "wasapi-exclusive-buffer", init_plan.wasapi_buffer);
+            api.set_opt_str(handle, "audio-spdif", init_plan.audio_spdif);
+            if init_plan.audio_samplerate > 0 {
+                api.set_opt_i64(handle, "audio-samplerate", init_plan.audio_samplerate);
+            }
             let dev = cfg.audio_device.trim();
             if !dev.is_empty() && dev != "auto" {
                 api.set_opt_str(handle, "audio-device", dev);
             }
-            let init_af = compose_initial_af(cfg.loudness_norm, cfg.eq_preset);
+            let init_eq = if init_plan.allow_dsp_filters {
+                cfg.active_eq_lavfi_graph()
+            } else {
+                None
+            };
+            let init_norm = if init_plan.allow_dsp_filters {
+                cfg.effective_loudness_norm_mode()
+            } else {
+                LoudnessNormMode::Off
+            };
+            let init_lim = if init_plan.allow_dsp_filters && cfg.audio_limiter_enabled {
+                Some(cfg.limiter_linear_limit())
+            } else {
+                None
+            };
+            let init_af = compose_initial_af(
+                init_norm,
+                None,
+                init_lim,
+                init_eq.as_deref(),
+                init_plan.af_format,
+            );
             if !init_af.is_empty() {
                 api.set_opt_str(handle, "af", &init_af);
             }
@@ -344,8 +541,20 @@ impl Player {
             api.set_opt_i64(handle, "gamma", cfg.video_gamma.clamp(-100, 100) as i64);
             api.set_opt_str(handle, "video-sync", "audio");
             api.set_opt_str(handle, "hr-seek", if cfg.hr_seek { "yes" } else { "no" });
-            let init_vol = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
-            let init_mute = if cfg.remember_volume { cfg.muted } else { false };
+            let init_vol = if init_plan.lock_volume_100 {
+                100.0
+            } else if cfg.remember_volume {
+                cfg.volume
+            } else {
+                80.0_f64.min(cfg.volume_max)
+            };
+            let init_mute = if init_plan.lock_volume_100 {
+                false
+            } else if cfg.remember_volume {
+                cfg.muted
+            } else {
+                false
+            };
             api.set_opt_str(handle, "volume-max", &format!("{}", cfg.volume_max as i32));
             api.set_opt_str(handle, "volume", &format!("{:.1}", init_vol));
             api.set_opt_str(handle, "mute", if init_mute { "yes" } else { "no" });
@@ -473,9 +682,44 @@ impl Player {
             Self::create_instance(&api, video_hwnd, notify_hwnd, cfg, None)?
         };
 
+        let init_plan = compute_effective_audio_plan(cfg, false, false, false, None);
+        let init_eq = if init_plan.allow_dsp_filters {
+            cfg.active_eq_lavfi_graph()
+        } else {
+            None
+        };
+        let init_norm = if init_plan.allow_dsp_filters {
+            cfg.effective_loudness_norm_mode()
+        } else {
+            LoudnessNormMode::Off
+        };
+        let init_lim = if init_plan.allow_dsp_filters && cfg.audio_limiter_enabled {
+            Some(cfg.limiter_linear_limit())
+        } else {
+            None
+        };
+        let init_af = compose_initial_af(
+            init_norm,
+            None,
+            init_lim,
+            init_eq.as_deref(),
+            init_plan.af_format,
+        );
         let mut state = PlaybackState::default();
-        state.volume = if cfg.remember_volume { cfg.volume } else { 80.0_f64.min(cfg.volume_max) };
-        state.muted = if cfg.remember_volume { cfg.muted } else { false };
+        state.volume = if init_plan.lock_volume_100 {
+            100.0
+        } else if cfg.remember_volume {
+            cfg.volume
+        } else {
+            80.0_f64.min(cfg.volume_max)
+        };
+        state.muted = if init_plan.lock_volume_100 {
+            false
+        } else if cfg.remember_volume {
+            cfg.muted
+        } else {
+            false
+        };
         state.loop_file = cfg.loop_file;
 
         Ok(Self {
@@ -494,6 +738,13 @@ impl Player {
             viewport_h: cfg.window_h,
             stream_base_rotate: 0,
             hflip_vf_active: false,
+            current_is_dsd: false,
+            dop_fallback_for_file: false,
+            upsample_fallback_for_file: false,
+            src_audio_samplerate: None,
+            track_lufs_gain_db: None,
+            applied_plan: Some(init_plan),
+            applied_af_spec: init_af,
         })
     }
 
@@ -659,6 +910,42 @@ impl Player {
         }
     }
 
+    pub fn prepare_audio_for_file(&mut self, path: &Path, cfg: &AppConfig) -> AudioSyncOutcome {
+        self.current_is_dsd = is_dsd_path(path);
+        self.dop_fallback_for_file = false;
+        self.upsample_fallback_for_file = false;
+        self.src_audio_samplerate = None;
+        self.track_lufs_gain_db = None;
+        // Apply pre-load options (notably `audio-spdif=dsd` before loadfile so mpv selects ad_dop).
+        self.sync_audio_pipeline(cfg, false)
+    }
+
+    pub fn set_track_lufs_gain_db(&mut self, gain_db: Option<f64>, cfg: &AppConfig) {
+        let clean = gain_db.filter(|g| g.is_finite()).map(|g| g.clamp(-18.0, 12.0));
+        let changed = match (self.track_lufs_gain_db, clean) {
+            (Some(a), Some(b)) => (a - b).abs() >= 0.05,
+            (None, None) => false,
+            _ => true,
+        };
+        self.track_lufs_gain_db = clean;
+        if changed {
+            self.sync_audio_pipeline(cfg, false);
+        }
+    }
+
+    pub fn is_exclusive_output_active(&self) -> bool {
+        self.applied_plan
+            .as_ref()
+            .map(|p| p.audio_exclusive)
+            .unwrap_or(false)
+    }
+
+    pub fn load_file_with_config(&mut self, path: &Path, cfg: &AppConfig) -> AudioSyncOutcome {
+        let outcome = self.prepare_audio_for_file(path, cfg);
+        self.load_file(path);
+        outcome
+    }
+
     pub fn load_file(&mut self, path: &Path) {
         self.clear_vsr();
         self.vsr_failed_for_file = false;
@@ -711,6 +998,7 @@ impl Player {
                 "no"
             };
             self.api.set_prop_str(self.handle, "loop-file", mpv_loop);
+            self.state.paused = false;
             self.api.set_prop_flag(self.handle, "pause", false);
             let p_str = path.to_string_lossy();
             self.api.cmd_async(self.handle, &["loadfile", &p_str, "replace"]);
@@ -721,6 +1009,16 @@ impl Player {
         let p_str = path.to_string_lossy();
         unsafe {
             self.api.cmd_async(self.handle, &["sub-add", &p_str, "select"]);
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if !self.state.loaded || self.state.is_still_image {
+            return;
+        }
+        self.state.paused = paused;
+        unsafe {
+            self.api.set_prop_flag(self.handle, "pause", paused);
         }
     }
 
@@ -779,6 +1077,15 @@ impl Player {
         }
         if clamped > 0.0 && self.state.muted {
             self.set_mute(false);
+        }
+    }
+
+    /// Updates software volume without touching mute state (used by sleep fade-out & safe restore).
+    pub fn set_volume_preserve_mute(&mut self, vol: f64, max_vol: f64) {
+        let clamped = vol.clamp(0.0, max_vol);
+        self.state.volume = clamped;
+        unsafe {
+            self.api.set_prop_f64(self.handle, "volume", clamped);
         }
     }
 
@@ -907,59 +1214,412 @@ impl Player {
         self.set_sub_delay(self.state.sub_delay + delta_sec)
     }
 
-    pub fn set_loudness_norm(&self, enabled: bool) {
-        unsafe {
-            self.api.cmd(self.handle, &["af", "remove", "@norm"]);
-            if enabled {
-                self.api
-                    .cmd(self.handle, &["af", "add", "@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]"]);
-            }
-        }
+    pub fn reset_audio_fallbacks(&mut self) {
+        self.dop_fallback_for_file = false;
+        self.upsample_fallback_for_file = false;
     }
 
-    pub fn set_eq_preset(&self, preset: EqPreset) {
-        unsafe {
-            self.api.cmd(self.handle, &["af", "remove", "@eq"]);
-            if let Some(graph) = preset.lavfi_graph() {
-                let spec = format!("@eq:lavfi=[{}]", graph);
-                self.api.cmd(self.handle, &["af", "add", &spec]);
-            }
-        }
+    pub fn active_audio_mode(&self) -> ActiveAudioMode {
+        self.applied_plan
+            .as_ref()
+            .map(|p| p.active_mode)
+            .unwrap_or(ActiveAudioMode::Normal)
     }
 
-    pub fn set_audio_quality(&self, profile: AudioQualityProfile) {
-        unsafe {
-            match profile {
-                AudioQualityProfile::HighPrecision => {
-                    self.api.set_prop_str(self.handle, "audio-swresample-o", "resampler=soxr,precision=28");
-                    self.api.set_prop_str(self.handle, "audio-resample-cutoff", "0.96");
-                }
-                AudioQualityProfile::Standard => {
-                    self.api.set_prop_str(self.handle, "audio-swresample-o", "");
-                    self.api.set_prop_str(self.handle, "audio-resample-cutoff", "0.94");
-                }
-            }
-        }
+    pub fn is_volume_locked_100(&self) -> bool {
+        self.applied_plan
+            .as_ref()
+            .map(|p| p.lock_volume_100)
+            .unwrap_or(false)
     }
 
-    pub fn set_gapless_audio(&self, enabled: bool) {
+    pub fn is_speed_locked_1x(&self) -> bool {
+        self.applied_plan
+            .as_ref()
+            .map(|p| p.lock_speed_1x)
+            .unwrap_or(false)
+    }
+
+    /// Synchronizes all mpv audio options and filters from `AppConfig` and current track state.
+    /// Guarantees single-source-of-truth precedence (DoP > Bit-Perfect > Upsampling / Normal).
+    pub fn sync_audio_pipeline(
+        &mut self,
+        cfg: &AppConfig,
+        allow_ao_reload: bool,
+    ) -> AudioSyncOutcome {
+        let plan = compute_effective_audio_plan(
+            cfg,
+            self.current_is_dsd,
+            self.dop_fallback_for_file,
+            self.upsample_fallback_for_file,
+            self.src_audio_samplerate,
+        );
+        let prev = self.applied_plan.clone();
+        let eq_graph = if plan.allow_dsp_filters {
+            cfg.active_eq_lavfi_graph()
+        } else {
+            None
+        };
+        let norm_mode = if plan.allow_dsp_filters {
+            cfg.effective_loudness_norm_mode()
+        } else {
+            LoudnessNormMode::Off
+        };
+        let limiter_limit = if plan.allow_dsp_filters && cfg.audio_limiter_enabled {
+            Some(cfg.limiter_linear_limit())
+        } else {
+            None
+        };
+        let af_spec = compose_initial_af(
+            norm_mode,
+            self.track_lufs_gain_db,
+            limiter_limit,
+            eq_graph.as_deref(),
+            plan.af_format,
+        );
+
+        let need_ao_reload = match prev.as_ref() {
+            Some(p) => {
+                p.audio_exclusive != plan.audio_exclusive
+                    || p.wasapi_buffer != plan.wasapi_buffer
+                    || p.audio_spdif != plan.audio_spdif
+                    || p.audio_samplerate != plan.audio_samplerate
+                    || p.af_format != plan.af_format
+                    || p.swresample_o != plan.swresample_o
+                    || p.audio_normalize_downmix != plan.audio_normalize_downmix
+            }
+            None => true,
+        };
+        let need_audio_reload = match prev.as_ref() {
+            Some(p) => p.audio_spdif != plan.audio_spdif,
+            None => false,
+        };
+
         unsafe {
+            self.api.set_prop_str(
+                self.handle,
+                "audio-exclusive",
+                if plan.audio_exclusive { "yes" } else { "no" },
+            );
             self.api
-                .set_prop_str(self.handle, "gapless-audio", if enabled { "yes" } else { "no" });
-        }
-    }
-
-    pub fn set_replaygain(&self, mode: ReplayGainMode) {
-        unsafe {
-            self.api.set_prop_str(self.handle, "replaygain", mode.mpv_value());
+                .set_prop_str(self.handle, "wasapi-exclusive-buffer", plan.wasapi_buffer);
+            self.api
+                .set_prop_str(self.handle, "audio-spdif", plan.audio_spdif);
+            self.api
+                .set_prop_i64(self.handle, "audio-samplerate", plan.audio_samplerate);
+            self.api.set_prop_str(
+                self.handle,
+                "audio-normalize-downmix",
+                if plan.audio_normalize_downmix { "yes" } else { "no" },
+            );
+            self.api
+                .set_prop_str(self.handle, "audio-swresample-o", plan.swresample_o);
+            self.api
+                .set_prop_str(self.handle, "audio-resample-cutoff", plan.resample_cutoff);
+            self.api
+                .set_prop_str(self.handle, "replaygain", plan.replaygain);
             self.api.set_prop_str(self.handle, "replaygain-clip", "no");
+            self.api.set_prop_str(
+                self.handle,
+                "gapless-audio",
+                if cfg.gapless_audio { "yes" } else { "no" },
+            );
+
+            if af_spec != self.applied_af_spec {
+                self.api.set_prop_str(self.handle, "af", &af_spec);
+                self.applied_af_spec = af_spec;
+            }
+        }
+
+        if plan.lock_speed_1x && (self.state.speed - 1.0).abs() > 0.001 {
+            self.set_speed(1.0);
+        }
+
+        let mut reloaded_ao = false;
+        if allow_ao_reload && self.state.loaded && !self.state.is_still_image {
+            if need_audio_reload {
+                unsafe {
+                    self.api.cmd(self.handle, &["audio-reload"]);
+                }
+                reloaded_ao = true;
+            } else if need_ao_reload {
+                unsafe {
+                    self.api.cmd(self.handle, &["ao-reload"]);
+                }
+                reloaded_ao = true;
+            }
+        }
+
+        self.applied_plan = Some(plan.clone());
+        AudioSyncOutcome {
+            active_mode: plan.active_mode,
+            lock_volume_100: plan.lock_volume_100,
+            lock_speed_1x: plan.lock_speed_1x,
+            reloaded_ao,
         }
     }
 
-    pub fn set_audio_exclusive(&self, enabled: bool) {
-        unsafe {
-            self.api
-                .set_prop_str(self.handle, "audio-exclusive", if enabled { "yes" } else { "no" });
+    pub fn query_audio_signal_path(&self, cfg: &AppConfig) -> AudioSignalPathSnapshot {
+        let lang = cfg.ui_language;
+        let en = lang == UiLanguage::English;
+        let plan = self.applied_plan.clone().unwrap_or_else(|| {
+            compute_effective_audio_plan(
+                cfg,
+                self.current_is_dsd,
+                self.dop_fallback_for_file,
+                self.upsample_fallback_for_file,
+                self.src_audio_samplerate,
+            )
+        });
+
+        if !self.state.loaded || self.state.is_still_image {
+            let (badge, badge_text) = match cfg.bit_perfect_mode {
+                BitPerfectMode::Strict => (
+                    SignalPathBadge::BitPerfectStrict,
+                    if en { "Bit-Perfect (Strict 100%)" } else { "ビットパーフェクト (厳密 100%)" },
+                ),
+                BitPerfectMode::DspBypass => (
+                    SignalPathBadge::BitPerfectBypass,
+                    if en { "Bit-Perfect (DSP Bypass)" } else { "ビットパーフェクト (DSP バイパス)" },
+                ),
+                BitPerfectMode::Off => match cfg.audio_upsample_mode {
+                    AudioUpsampleMode::Off => {
+                        if cfg.dsd_output_mode == DsdOutputMode::Dop {
+                            (
+                                SignalPathBadge::DsdDop,
+                                if en { "Ready · DSD DoP Enabled" } else { "待機中 · DSD DoP 有効" },
+                            )
+                        } else {
+                            (
+                                SignalPathBadge::Idle,
+                                if en { "Ready · Native / Standard" } else { "待機中 · 標準出力" },
+                            )
+                        }
+                    }
+                    AudioUpsampleMode::IntegerMultiple => (
+                        SignalPathBadge::Upsampled,
+                        if en { "Ready · Integer SoX Upsampling" } else { "待機中 · 整数倍 SoX アップスケーリング" },
+                    ),
+                    _ => (
+                        SignalPathBadge::Upsampled,
+                        if en { "Ready · Fixed SoX Upsampling" } else { "待機中 · 固定レート SoX アップスケーリング" },
+                    ),
+                },
+            };
+            let detail_line = if cfg.bit_perfect_mode.is_active() {
+                if en {
+                    format!(
+                        "WASAPI Exclusive ({}) · Native Rate · DSP Bypassed",
+                        cfg.wasapi_buffer_mode.label(lang)
+                    )
+                } else {
+                    format!(
+                        "WASAPI 排他 ({}) · ネイティブ周波数 · DSP 全バイパス",
+                        cfg.wasapi_buffer_mode.label(lang)
+                    )
+                }
+            } else {
+                let mode_s = if cfg.audio_exclusive {
+                    if en { "WASAPI Exclusive" } else { "WASAPI 排他" }
+                } else if en {
+                    "WASAPI Shared"
+                } else {
+                    "WASAPI 共有"
+                };
+                let up_s = match cfg.audio_upsample_mode {
+                    AudioUpsampleMode::Off => if en { "Native Rate" } else { "ネイティブ周波数" }.to_string(),
+                    AudioUpsampleMode::IntegerMultiple => {
+                        if en {
+                            format!("Integer up to {}", cfg.audio_upsample_max_rate.label())
+                        } else {
+                            format!("整数倍 (上限 {})", cfg.audio_upsample_max_rate.label())
+                        }
+                    }
+                    other => other.label(lang).to_string(),
+                };
+                format!("{} · {} · {}", mode_s, up_s, cfg.sox_filter_mode.label(lang))
+            };
+            let sub_line = if cfg.dsd_output_mode == DsdOutputMode::Dop {
+                if en {
+                    "DSD files: DoP passthrough (WASAPI Exclusive)"
+                } else {
+                    "DSD ファイル再生時は DoP パススルー (WASAPI 排他) を自動優先"
+                }
+            } else if en {
+                "Play an audio or video file to inspect live hardware output"
+            } else {
+                "音声・動画を再生すると実際の入出力シグナルパスを表示します"
+            };
+            return AudioSignalPathSnapshot {
+                badge,
+                badge_text: badge_text.into(),
+                detail_line,
+                sub_line: sub_line.into(),
+                dsp_bypassed: !plan.allow_dsp_filters,
+                volume_locked_100: plan.lock_volume_100,
+            };
+        }
+
+        let d = self.query_media_details();
+        let in_sr = d.audio_samplerate.or(self.src_audio_samplerate);
+        let out_sr = d.out_audio_samplerate;
+        let in_fmt = describe_audio_sample_fmt(&d.audio_format, lang);
+        let out_fmt = describe_audio_sample_fmt(&d.out_audio_format, lang);
+        let ao_label = if d.current_ao.eq_ignore_ascii_case("wasapi") {
+            if d.audio_exclusive_active {
+                if en { "WASAPI Exclusive" } else { "WASAPI 排他" }
+            } else if en {
+                "WASAPI Shared"
+            } else {
+                "WASAPI 共有"
+            }
+        } else if !d.current_ao.is_empty() {
+            d.current_ao.as_str()
+        } else if plan.audio_exclusive {
+            if en { "WASAPI Exclusive" } else { "WASAPI 排他" }
+        } else if en {
+            "WASAPI Shared"
+        } else {
+            "WASAPI 共有"
+        };
+
+        let is_wasapi = d.current_ao.eq_ignore_ascii_case("wasapi");
+        let is_out_dop = is_wasapi
+            && (d.out_audio_format.to_ascii_lowercase().contains("spdif")
+                || d.out_audio_format.to_ascii_lowercase().contains("dop"));
+        let rates_match = match (in_sr, out_sr) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let no_af = d.active_af.trim().is_empty();
+        let vol_100 = (self.state.volume - 100.0).abs() < 0.05 && !self.state.muted;
+        let spd_1x = (self.state.speed - 1.0).abs() < 0.005;
+
+        let (badge, badge_text) = if self.dop_fallback_for_file || self.upsample_fallback_for_file {
+            (
+                SignalPathBadge::Fallback,
+                if self.dop_fallback_for_file {
+                    if en { "PCM Fallback (DoP Unsupported)" } else { "PCM フォールバック (DoP 非対応)" }
+                } else if en {
+                    "Native Fallback (Rate Unsupported)"
+                } else {
+                    "ネイティブ復帰 (レート非対応)"
+                },
+            )
+        } else if is_out_dop {
+            (
+                SignalPathBadge::DsdDop,
+                if en { "DSD DoP Passthrough ✓" } else { "DSD DoP パススルー ✓" },
+            )
+        } else if plan.active_mode == ActiveAudioMode::BitPerfectStrict
+            && is_wasapi
+            && d.audio_exclusive_active
+            && rates_match
+            && no_af
+            && vol_100
+            && spd_1x
+        {
+            (
+                SignalPathBadge::BitPerfectStrict,
+                if en { "Bit-Perfect (Strict) ✓" } else { "ビットパーフェクト (厳密) ✓" },
+            )
+        } else if plan.active_mode == ActiveAudioMode::BitPerfectDspBypass
+            && is_wasapi
+            && d.audio_exclusive_active
+            && rates_match
+            && no_af
+        {
+            (
+                SignalPathBadge::BitPerfectBypass,
+                if en { "Bit-Perfect (DSP Bypass) ✓" } else { "ビットパーフェクト (DSP バイパス) ✓" },
+            )
+        } else if let (Some(i), Some(o)) = (in_sr, out_sr) {
+            if o > i {
+                (
+                    SignalPathBadge::Upsampled,
+                    if en { "SoX Upsampling Active" } else { "SoX アップスケーリング動作中" },
+                )
+            } else {
+                (
+                    SignalPathBadge::Standard,
+                    if d.audio_exclusive_active {
+                        if en { "WASAPI Exclusive" } else { "WASAPI 排他出力" }
+                    } else if en {
+                        "Standard Output"
+                    } else {
+                        "通常出力"
+                    },
+                )
+            }
+        } else {
+            (
+                SignalPathBadge::Standard,
+                if en { "Active Output" } else { "出力中" },
+            )
+        };
+
+        let fmt_khz = |hz: i64| -> String {
+            let k = hz as f64 / 1000.0;
+            if (k - k.round()).abs() < 0.05 {
+                format!("{:.0} kHz", k)
+            } else {
+                format!("{:.1} kHz", k)
+            }
+        };
+        let in_part = match (in_sr, in_fmt.is_empty()) {
+            (Some(s), false) => format!("{} / {}", fmt_khz(s), in_fmt),
+            (Some(s), true) => fmt_khz(s),
+            (None, false) => in_fmt,
+            (None, true) => "-".into(),
+        };
+        let out_part = match (out_sr, out_fmt.is_empty()) {
+            (Some(s), false) => format!("{} / {}", fmt_khz(s), out_fmt),
+            (Some(s), true) => fmt_khz(s),
+            (None, false) => out_fmt,
+            (None, true) => "-".into(),
+        };
+        let detail_line = format!("{}  →  {}", in_part, out_part);
+
+        let mut tags: Vec<String> = vec![ao_label.to_string()];
+        if let (Some(i), Some(o)) = (in_sr, out_sr) {
+            if o > i && i > 0 {
+                if o % i == 0 {
+                    tags.push(format!("{}× {}", o / i, cfg.sox_filter_mode.label(lang)));
+                } else {
+                    tags.push(cfg.sox_filter_mode.label(lang).to_string());
+                }
+            }
+        }
+        if !plan.allow_dsp_filters {
+            tags.push(if en { "DSP Bypassed" } else { "DSP バイパス" }.into());
+        } else {
+            match cfg.effective_loudness_norm_mode() {
+                LoudnessNormMode::TrackLufs => {
+                    if let Some(g) = self.track_lufs_gain_db {
+                        tags.push(format!("LUFS {:+.1} dB", g));
+                    } else {
+                        tags.push(format!("LUFS {} dB", cfg.loudness_target_lufs));
+                    }
+                }
+                LoudnessNormMode::Dynamic => {
+                    tags.push(if en { "Dynamic Norm" } else { "動的正規化" }.into());
+                }
+                LoudnessNormMode::Off => {}
+            }
+            if cfg.audio_limiter_enabled {
+                tags.push(format!("Limiter {:.1} dB", cfg.audio_limiter_ceiling_db));
+            }
+        }
+        if plan.lock_volume_100 {
+            tags.push(if en { "Vol 100% Locked" } else { "音量 100% 固定" }.into());
+        }
+        AudioSignalPathSnapshot {
+            badge,
+            badge_text: badge_text.into(),
+            detail_line,
+            sub_line: tags.join(" · "),
+            dsp_bypassed: !plan.allow_dsp_filters,
+            volume_locked_100: plan.lock_volume_100,
         }
     }
 
@@ -1335,10 +1995,60 @@ impl Player {
                             self.vsr_failed_for_file = true;
                             self.vsr_consecutive_failures += 1;
                         }
+
+                        // Detect DoP passthrough rejection or upsampling rate rejection and safely fall back
+                        if log.log_level <= 30 {
+                            let low_pre = prefix.to_ascii_lowercase();
+                            let low_txt = text.to_ascii_lowercase();
+                            let active_mode = self.active_audio_mode();
+                            let is_cplayer_ao_fail = low_pre == "cplayer"
+                                && low_txt.contains("could not open/initialize audio");
+                            let is_ao_prefix = low_pre.contains("wasapi")
+                                || low_pre.starts_with("ao")
+                                || low_pre.contains("spdif");
+                            let is_dop_specific = low_txt.contains("unsuitable for dop")
+                                || low_txt.contains("spdif initialization failed")
+                                || is_cplayer_ao_fail;
+                            let is_severe_ao_err = is_ao_prefix
+                                && log.log_level <= 20
+                                && (low_txt.contains("fail")
+                                    || low_txt.contains("error")
+                                    || low_txt.contains("unsupported")
+                                    || low_txt.contains("format not supported"));
+                            if active_mode == ActiveAudioMode::DsdDop
+                                && !self.dop_fallback_for_file
+                                && (is_dop_specific || is_severe_ao_err)
+                            {
+                                self.dop_fallback_for_file = true;
+                                out.push(PlayerNotification::DopFallback);
+                            } else if active_mode == ActiveAudioMode::Upsampling
+                                && !self.upsample_fallback_for_file
+                                && (is_cplayer_ao_fail
+                                    || ((is_ao_prefix || low_pre.contains("swresample"))
+                                        && log.log_level <= 20
+                                        && (low_txt.contains("fail")
+                                            || low_txt.contains("error")
+                                            || low_txt.contains("unsupported")
+                                            || low_txt.contains("format not supported"))))
+                            {
+                                self.upsample_fallback_for_file = true;
+                                out.push(PlayerNotification::UpsampleFallback);
+                            }
+                        }
                     }
                 }
                 MPV_EVENT_FILE_LOADED => {
                     self.refresh_tracks();
+                    unsafe {
+                        if let Some(sr) = self.api.get_prop_i64(self.handle, "audio-params/samplerate").filter(|&v| v > 0) {
+                            self.src_audio_samplerate = Some(sr);
+                        }
+                        if let Some(cn) = self.api.get_prop_str(self.handle, "audio-codec-name") {
+                            if is_dsd_codec_name(&cn) {
+                                self.current_is_dsd = true;
+                            }
+                        }
+                    }
                     let has_real_video = self
                         .state
                         .tracks
@@ -1417,6 +2127,23 @@ impl Player {
                     }
                     need_vsr_sync = true;
                     out.push(PlayerNotification::VideoReconfig);
+                }
+                MPV_EVENT_AUDIO_RECONFIG => {
+                    unsafe {
+                        if let Some(sr) = self
+                            .api
+                            .get_prop_i64(self.handle, "audio-params/samplerate")
+                            .filter(|&v| v > 0)
+                        {
+                            self.src_audio_samplerate = Some(sr);
+                        }
+                        if let Some(cn) = self.api.get_prop_str(self.handle, "audio-codec-name") {
+                            if is_dsd_codec_name(&cn) {
+                                self.current_is_dsd = true;
+                            }
+                        }
+                    }
+                    out.push(PlayerNotification::AudioReconfig);
                 }
                 MPV_EVENT_END_FILE => {
                     if !ev.data.is_null() {
@@ -1580,29 +2307,44 @@ fn persistent_shader_cache_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("SimplePlayer_scache")
 }
 
-fn compose_initial_af(loudness_norm: bool, eq_preset: EqPreset) -> String {
+fn compose_initial_af(
+    norm_mode: LoudnessNormMode,
+    track_lufs_gain_db: Option<f64>,
+    limiter_limit: Option<f64>,
+    eq_graph: Option<&str>,
+    af_format: Option<&'static str>,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(graph) = eq_preset.lavfi_graph() {
-        parts.push(format!("@eq:lavfi=[{}]", graph));
+    if let Some(graph) = eq_graph {
+        if !graph.trim().is_empty() {
+            parts.push(format!("@eq:lavfi=[{}]", graph));
+        }
     }
-    if loudness_norm {
-        parts.push("@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]".to_string());
+    match norm_mode {
+        LoudnessNormMode::TrackLufs => {
+            if let Some(gain) = track_lufs_gain_db.filter(|g| g.is_finite() && g.abs() >= 0.05) {
+                parts.push(format!(
+                    "@norm:lavfi=[volume=volume={:.2}dB:precision=float]",
+                    gain.clamp(-18.0, 12.0)
+                ));
+            }
+        }
+        LoudnessNormMode::Dynamic => {
+            parts.push("@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]".to_string());
+        }
+        LoudnessNormMode::Off => {}
+    }
+    if let Some(lim) = limiter_limit.filter(|v| v.is_finite()) {
+        let clamped = lim.clamp(0.0625, 0.999);
+        parts.push(format!(
+            "@lim:lavfi=[alimiter=limit={:.5}:attack=2:release=50:level=disabled:asc=true]",
+            clamped
+        ));
+    }
+    if let Some(fmt) = af_format {
+        parts.push(format!("@fmt:format={}", fmt));
     }
     parts.join(",")
-}
-
-unsafe fn apply_audio_quality_opts(api: &MpvApi, h: *mut MpvHandle, p: AudioQualityProfile) {
-    api.set_opt_str(h, "audio-normalize-downmix", "yes");
-    match p {
-        AudioQualityProfile::HighPrecision => {
-            api.set_opt_str(h, "audio-swresample-o", "resampler=soxr,precision=28");
-            api.set_opt_str(h, "audio-resample-cutoff", "0.96");
-        }
-        AudioQualityProfile::Standard => {
-            api.set_opt_str(h, "audio-swresample-o", "");
-            api.set_opt_str(h, "audio-resample-cutoff", "0.94");
-        }
-    }
 }
 
 unsafe fn apply_quality_profile_opts(api: &MpvApi, h: *mut MpvHandle, p: QualityProfile) {
@@ -1727,6 +2469,14 @@ pub struct MpvMediaDetails {
     pub audio_hr_channels: String,
     pub audio_format: String,
     pub audio_bitrate: Option<f64>,
+    pub out_audio_samplerate: Option<i64>,
+    pub out_audio_channels: Option<i64>,
+    pub out_audio_hr_channels: String,
+    pub out_audio_format: String,
+    pub current_ao: String,
+    pub audio_exclusive_active: bool,
+    pub audio_spdif_active: String,
+    pub active_af: String,
     pub tag_title: String,
     pub tag_artist: String,
     pub tag_album: String,
@@ -1778,6 +2528,14 @@ impl Player {
             d.audio_hr_channels = gs("audio-params/hr-channels");
             d.audio_format = gs("audio-params/format");
             d.audio_bitrate = gf("audio-bitrate").filter(|&v| v.is_finite() && v > 0.0);
+            d.out_audio_samplerate = gi("audio-out-params/samplerate").filter(|&v| v > 0);
+            d.out_audio_channels = gi("audio-out-params/channel-count").filter(|&v| v > 0);
+            d.out_audio_hr_channels = gs("audio-out-params/hr-channels");
+            d.out_audio_format = gs("audio-out-params/format");
+            d.current_ao = gs("current-ao");
+            d.audio_exclusive_active = gs("audio-exclusive").eq_ignore_ascii_case("yes");
+            d.audio_spdif_active = gs("audio-spdif");
+            d.active_af = gs("af");
 
             d.tag_title = gs("metadata/by-key/title");
             d.tag_artist = gs("metadata/by-key/artist");
@@ -1904,7 +2662,18 @@ pub fn describe_hdr_transfer(gamma: &str, primaries: &str) -> String {
 
 pub fn describe_audio_sample_fmt(fmt: &str, lang: UiLanguage) -> String {
     let en = lang == UiLanguage::English;
-    match fmt.to_ascii_lowercase().as_str() {
+    let low = fmt.to_ascii_lowercase();
+    if low.contains("dop") || low == "spdif-dsd" {
+        return if en { "DSD (DoP Passthrough)" } else { "DSD (DoP パススルー)" }.into();
+    }
+    if low.starts_with("spdif-") {
+        return if en {
+            format!("Bitstream ({})", low.trim_start_matches("spdif-").to_ascii_uppercase())
+        } else {
+            format!("ビットストリーム ({})", low.trim_start_matches("spdif-").to_ascii_uppercase())
+        };
+    }
+    match low.as_str() {
         "u8" | "u8p" => if en { "8-bit Integer" } else { "8-bit 整数" }.into(),
         "s16" | "s16p" => if en { "16-bit Integer" } else { "16-bit 整数" }.into(),
         "s24" | "s24p" => if en { "24-bit Integer" } else { "24-bit 整数" }.into(),
@@ -2272,5 +3041,214 @@ mod e2e_tests {
         assert_eq!(describe_channels(1, "mono", UiLanguage::English), "1ch (Mono)");
         assert_eq!(describe_channels(6, "5.1", UiLanguage::Japanese), "6ch (5.1)");
         assert_eq!(describe_channels(6, "5.1", UiLanguage::English), "6ch (5.1)");
+        assert_eq!(describe_audio_sample_fmt("spdif-dsd", UiLanguage::English), "DSD (DoP Passthrough)");
+        assert_eq!(describe_audio_sample_fmt("spdif-dsd", UiLanguage::Japanese), "DSD (DoP パススルー)");
+    }
+
+    #[test]
+    fn effective_audio_plan_precedence_matrix() {
+        use crate::config::{
+            AudioOutputFormat, AudioUpsampleMaxRate, EqPreset, ReplayGainMode, SoxFilterMode,
+            WasapiBufferMode,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.eq_preset = EqPreset::Rock;
+        cfg.loudness_norm = true;
+        cfg.replaygain = ReplayGainMode::Track;
+        cfg.audio_upsample_mode = AudioUpsampleMode::IntegerMultiple;
+        cfg.audio_upsample_max_rate = AudioUpsampleMaxRate::K384;
+        cfg.sox_filter_mode = SoxFilterMode::Ultra33;
+        cfg.audio_output_format = AudioOutputFormat::Int32;
+        cfg.wasapi_buffer_mode = WasapiBufferMode::Safe50ms;
+        cfg.dsd_output_mode = DsdOutputMode::Dop;
+
+        // 1. DSD + DoP takes top priority over everything
+        let dop = compute_effective_audio_plan(&cfg, true, false, false, Some(2_822_400));
+        assert_eq!(dop.active_mode, ActiveAudioMode::DsdDop);
+        assert!(dop.audio_exclusive);
+        assert_eq!(dop.audio_spdif, "dsd");
+        assert_eq!(dop.audio_samplerate, 0);
+        assert_eq!(dop.af_format, None);
+        assert!(!dop.allow_dsp_filters);
+        assert!(dop.lock_volume_100);
+        assert!(dop.lock_speed_1x);
+        assert!(!dop.audio_normalize_downmix);
+        assert_eq!(dop.replaygain, "no");
+        assert_eq!(dop.wasapi_buffer, "50000");
+
+        // 2. DoP fallback drops back to PCM/Upsampling cleanly
+        let dop_fb = compute_effective_audio_plan(&cfg, true, true, false, Some(88_200));
+        assert_eq!(dop_fb.active_mode, ActiveAudioMode::Upsampling);
+        assert_eq!(dop_fb.audio_spdif, "");
+        assert_eq!(dop_fb.audio_samplerate, 352_800);
+        assert!(dop_fb.allow_dsp_filters);
+
+        // 3. Strict Bit-Perfect bypasses upsampling, EQ, ReplayGain, format, downmix and locks volume/speed
+        cfg.bit_perfect_mode = BitPerfectMode::Strict;
+        let strict = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(strict.active_mode, ActiveAudioMode::BitPerfectStrict);
+        assert!(strict.audio_exclusive);
+        assert_eq!(strict.audio_samplerate, 0);
+        assert_eq!(strict.af_format, None);
+        assert!(!strict.allow_dsp_filters);
+        assert!(strict.lock_volume_100);
+        assert!(strict.lock_speed_1x);
+        assert!(!strict.audio_normalize_downmix);
+        assert_eq!(strict.replaygain, "no");
+
+        // 4. DSP Bypass Bit-Perfect bypasses DSP & upsampling while allowing app volume/speed
+        cfg.bit_perfect_mode = BitPerfectMode::DspBypass;
+        let bp = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(bp.active_mode, ActiveAudioMode::BitPerfectDspBypass);
+        assert!(bp.audio_exclusive);
+        assert_eq!(bp.audio_samplerate, 0);
+        assert_eq!(bp.af_format, None);
+        assert!(!bp.allow_dsp_filters);
+        assert!(!bp.lock_volume_100);
+        assert!(!bp.lock_speed_1x);
+
+        // 5. Normal + Upsampling enables SoX Ultra33, integer multiple, format filter, and DSP
+        cfg.bit_perfect_mode = BitPerfectMode::Off;
+        let up = compute_effective_audio_plan(&cfg, false, false, false, Some(44_100));
+        assert_eq!(up.active_mode, ActiveAudioMode::Upsampling);
+        assert_eq!(up.audio_samplerate, 352_800);
+        assert_eq!(up.af_format, Some("s32"));
+        assert_eq!(up.swresample_o, "resampler=soxr,precision=33,cheby=1");
+        assert!(up.allow_dsp_filters);
+
+        // 6. Upsample fallback returns to native rate
+        let up_fb = compute_effective_audio_plan(&cfg, false, false, true, Some(44_100));
+        assert_eq!(up_fb.active_mode, ActiveAudioMode::Normal);
+        assert_eq!(up_fb.audio_samplerate, 0);
+
+        // DSD path & codec helpers
+        assert!(is_dsd_path(Path::new("track.dsf")));
+        assert!(is_dsd_path(Path::new("track.DFF")));
+        assert!(!is_dsd_path(Path::new("track.flac")));
+        assert!(is_dsd_codec_name("dsd_lsbf_planar"));
+        assert!(is_dsd_codec_name("dsd_msbf"));
+        assert!(!is_dsd_codec_name("flac"));
+    }
+
+    #[test]
+    fn live_libmpv_sox_upsampling_and_format_reset_e2e() {
+        let Ok(api) = MpvApi::load() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("sp_phase1_e2e_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav = dir.join("tone_44k.wav");
+        // Write 1.5s stereo 16-bit 44.1kHz PCM WAV
+        let sr: u32 = 44_100;
+        let frames: u32 = 66_150;
+        let data_bytes: u32 = frames * 4;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 0.05).sin() * 4000.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav, &buf).unwrap();
+
+        unsafe {
+            let h = (api.create)();
+            assert!(!h.is_null());
+            assert_eq!(api.set_opt_str(h, "ao", "null"), 0);
+            assert_eq!(api.set_opt_str(h, "vo", "null"), 0);
+            assert_eq!(api.set_opt_str(h, "keep-open", "yes"), 0);
+            assert_eq!(api.set_opt_str(h, "audio-swresample-o", "resampler=soxr,precision=33,cheby=1"), 0);
+            assert_eq!(api.set_opt_i64(h, "audio-samplerate", 176_400), 0);
+            assert_eq!(api.set_opt_str(h, "af", "@fmt:format=s32"), 0);
+            assert_eq!(api.set_opt_str(h, "wasapi-exclusive-buffer", "50000"), 0);
+            assert_eq!((api.initialize)(h), 0);
+
+            let p = wav.to_string_lossy().replace('\\', "/");
+            assert!(api.cmd(h, &["loadfile", &p, "replace"]) >= 0);
+            let mut got_reconfig = false;
+            for _ in 0..120 {
+                let ev = (api.wait_event)(h, 0.02);
+                if !ev.is_null() && (*ev).event_id == MPV_EVENT_PLAYBACK_RESTART {
+                    got_reconfig = true;
+                    break;
+                }
+            }
+            assert!(got_reconfig, "mpv should start playback with SoX Ultra33 + 176.4kHz + s32");
+            assert_eq!(api.get_prop_i64(h, "audio-params/samplerate"), Some(44_100));
+            assert_eq!(api.get_prop_i64(h, "audio-out-params/samplerate"), Some(176_400));
+            assert_eq!(api.get_prop_str(h, "audio-out-params/format").as_deref(), Some("s32"));
+
+            // Reset to Bit-Perfect native path
+            assert_eq!(api.set_prop_i64(h, "audio-samplerate", 0), 0);
+            assert_eq!(api.set_prop_str(h, "af", ""), 0);
+            assert_eq!(api.set_prop_str(h, "audio-normalize-downmix", "no"), 0);
+            assert!(api.cmd(h, &["ao-reload"]) >= 0);
+            for _ in 0..40 {
+                let _ = (api.wait_event)(h, 0.01);
+            }
+            assert_eq!(api.get_prop_i64(h, "audio-out-params/samplerate"), Some(44_100));
+            assert_eq!(api.get_prop_str(h, "audio-out-params/format").as_deref(), Some("s16"));
+
+            // Confirm DoP option is accepted by bundled libmpv
+            assert_eq!(api.set_prop_str(h, "audio-spdif", "dsd"), 0);
+            assert_eq!(api.set_prop_str(h, "audio-spdif", ""), 0);
+
+            // Confirm custom PEQ (with shelves + HPF) & GraphicEQ (firequalizer) play cleanly
+            let peq = crate::eq::parse_eq_profile_text(
+                "Preamp: -4.0 dB\nFilter 1: ON LSC Fc 105 Hz Gain 4.0 dB Q 0.70\nFilter 2: ON PK Fc 1000 Hz Gain -2.0 dB Q 1.40\nFilter 3: ON HSC Fc 8000 Hz Gain 2.5 dB Q 0.70\n",
+                "TestPEQ",
+            )
+            .unwrap()
+            .remove(0);
+            let peq_af = compose_initial_af(
+                LoudnessNormMode::TrackLufs,
+                Some(3.5),
+                Some(0.89125),
+                peq.to_lavfi_graph().as_deref(),
+                None,
+            );
+            assert!(peq_af.contains("@eq:lavfi=["), "peq_af={}", peq_af);
+            assert!(peq_af.contains("@norm:lavfi=[volume=volume=3.50dB:precision=float]"), "peq_af={}", peq_af);
+            assert!(peq_af.contains("@lim:lavfi=[alimiter=limit=0.89125"), "peq_af={}", peq_af);
+            assert_eq!(api.set_prop_str(h, "af", &peq_af), 0);
+            for _ in 0..20 {
+                let _ = (api.wait_event)(h, 0.01);
+            }
+            assert!(api.get_prop_i64(h, "audio-out-params/samplerate").is_some());
+
+            let geq = crate::eq::parse_eq_profile_text(
+                "GraphicEQ: 20 -0.5; 63 2.0; 250 -1.0; 1000 0.5; 8000 2.5; 16000 1.0",
+                "TestGEQ",
+            )
+            .unwrap()
+            .remove(0);
+            let geq_af = compose_initial_af(
+                LoudnessNormMode::Off,
+                None,
+                None,
+                geq.to_lavfi_graph().as_deref(),
+                None,
+            );
+            assert_eq!(api.set_prop_str(h, "af", &geq_af), 0);
+            for _ in 0..20 {
+                let _ = (api.wait_event)(h, 0.01);
+            }
+            assert!(api.get_prop_i64(h, "audio-out-params/samplerate").is_some());
+
+            (api.terminate_destroy)(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

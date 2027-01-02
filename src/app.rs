@@ -1,6 +1,9 @@
 use crate::audio_meter::AudioVisualizer;
 use crate::config::*;
 use crate::dialogs;
+use crate::eq::{
+    import_profiles_from_path, norm_to_freq, norm_to_q, EqBand, EqProfile, EQ_MAX_BANDS,
+};
 use crate::file_assoc;
 use crate::glass;
 use crate::glass_shader::GlassPassParams;
@@ -20,6 +23,9 @@ use crate::player::{
     format_file_size, Player, PlayerNotification, WM_APP_MPV_RENDER, WM_APP_MPV_WAKEUP,
 };
 use crate::playlist::{classify_path, is_animated_image_ext, is_subtitle_path, MediaKind, Playlist};
+use crate::silence::{
+    compute_track_lufs_gain_db, SilenceBounds, SilenceCacheKey, SilenceWorker, WM_APP_SILENCE_READY,
+};
 use crate::smtc::{
     SmtcController, SMTC_CMD_NEXT, SMTC_CMD_PAUSE, SMTC_CMD_PLAY, SMTC_CMD_PREV, SMTC_CMD_STOP,
     WM_APP_SMTC_CMD,
@@ -76,6 +82,7 @@ const TIMER_ANIM: usize = 9;
 const TIMER_INFO_REFRESH: usize = 10;
 const TIMER_SLIDESHOW: usize = 11;
 const TIMER_AUTO_UPDATE: usize = 12;
+const TIMER_SLEEP_TICK: usize = 13;
 
 const WM_APP_SYNC_GEOM: u32 = 0x8000 + 103;
 const WM_APP_OPEN_DIALOG: u32 = 0x8000 + 104;
@@ -235,6 +242,43 @@ enum PendingDialog {
     PickScreenshotDir,
     ExportConfig,
     ImportConfig,
+    ImportEqProfile,
+    ExportEqProfile,
+}
+
+#[derive(Debug, Clone)]
+struct SleepTimerRuntime {
+    end_at: Instant,
+    waiting_track_end: bool,
+    fade_origin_vol: Option<f64>,
+    loop_one_overridden: bool,
+    last_drawn_rem_sec: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreloadModeRollback {
+    expected_kind: MediaKind,
+    prev_mode: Option<bool>,
+    prev_active_snap: ModePlaybackState,
+    prev_audio_state: Option<ModePlaybackState>,
+    prev_video_state: Option<ModePlaybackState>,
+}
+
+pub(crate) fn compute_track_end_fade_sec(configured_fade_sec: u32, eff_end_sec: f64) -> f64 {
+    let cfg = (configured_fade_sec.clamp(5, 120)) as f64;
+    if !eff_end_sec.is_finite() || eff_end_sec <= 0.5 {
+        return cfg;
+    }
+    cfg.min((eff_end_sec * 0.45).max(1.5))
+}
+
+pub(crate) fn compute_sleep_fade_volume(origin_vol: f64, remaining_sec: f64, fade_sec: f64) -> f64 {
+    if !origin_vol.is_finite() || origin_vol <= 0.0 || !fade_sec.is_finite() || fade_sec <= 0.0 {
+        return 0.0;
+    }
+    let ratio = (remaining_sec / fade_sec).clamp(0.0, 1.0);
+    // Gentle perceptual curve (ratio^1.35) so volume drops smoothly to silence without abrupt cutoff
+    (origin_vol * ratio.powf(1.35)).clamp(0.0, origin_vol)
 }
 
 /// Lock-free window flags readable from synchronous Win32 callbacks (WM_NCCALCSIZE / WM_NCHITTEST)
@@ -306,6 +350,15 @@ struct App {
     audio_meta: AudioMeta,
     meta_worker: Option<MetaWorker>,
     meta_generation: u64,
+    silence_worker: Option<SilenceWorker>,
+    silence_generation: u64,
+    active_silence_bounds: Option<SilenceBounds>,
+    silence_head_applied: bool,
+    silence_tail_suppressed: bool,
+    silence_tail_triggered: bool,
+    sleep_timer: Option<SleepTimerRuntime>,
+    last_active_media_mode: Option<bool>,
+    preload_mode_rollback: Option<PreloadModeRollback>,
     ui: UiState,
     pre_fs_rect: RECT,
     pre_fs_maximized: bool,
@@ -354,6 +407,8 @@ struct App {
     menu_screen_rect: RECT,
     submenu_item_rects: Vec<RectF>,
     pending_dialog: Option<PendingDialog>,
+    saved_pre_lock_volume: Option<(f64, bool)>,
+    pending_eq_apply_at: Option<Instant>,
 }
 
 impl App {
@@ -443,31 +498,900 @@ impl App {
         }
     }
 
+    fn start_sleep_timer(&mut self, minutes: u32) {
+        let mins = minutes.clamp(1, 480);
+        self.config.sleep_timer_last_min = mins;
+        self.restore_sleep_timer_side_effects();
+        let dur = Duration::from_secs(mins as u64 * 60);
+        self.sleep_timer = Some(SleepTimerRuntime {
+            end_at: Instant::now() + dur,
+            waiting_track_end: false,
+            fade_origin_vol: None,
+            loop_one_overridden: false,
+            last_drawn_rem_sec: mins * 60,
+        });
+        unsafe {
+            let _ = SetTimer(self.main_hwnd, TIMER_SLEEP_TICK, 100, None);
+        }
+        self.sync_sleep_timer_ui_state();
+        self.schedule_config_save();
+        let lang = self.config.ui_language;
+        let msg = if is_en(lang) {
+            format!("Sleep timer set for {} min", mins)
+        } else {
+            format!("スリープタイマーを {} 分後に設定しました", mins)
+        };
+        self.show_toast(msg);
+        if self.ui.settings.open {
+            self.draw_settings();
+        }
+    }
+
+    fn restore_sleep_timer_side_effects(&mut self) {
+        let (orig_vol, loop_ovr) = if let Some(st) = self.sleep_timer.as_mut() {
+            let v = st.fade_origin_vol.take();
+            let lo = st.loop_one_overridden;
+            st.loop_one_overridden = false;
+            (v, lo)
+        } else {
+            return;
+        };
+        if let Some(orig) = orig_vol {
+            if !self.is_audio_volume_locked() {
+                let max_v = self.config.volume_max;
+                let v = orig.clamp(0.0, max_v);
+                if let Some(p) = self.player.as_mut() {
+                    p.set_volume_preserve_mute(v, max_v);
+                }
+                self.ui.anim.vol_display.set_target(v as f32);
+            }
+        }
+        if loop_ovr {
+            if let Some(p) = self.player.as_mut() {
+                p.set_loop(self.config.loop_mode == LoopMode::One);
+            }
+        }
+    }
+
+    fn cancel_sleep_timer(&mut self, toast: bool) {
+        if self.sleep_timer.is_none() {
+            return;
+        }
+        self.restore_sleep_timer_side_effects();
+        self.sleep_timer = None;
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SLEEP_TICK);
+        }
+        self.sync_sleep_timer_ui_state();
+        if toast {
+            self.show_toast(self.t("スリープタイマーを解除しました", "Sleep timer canceled"));
+        }
+        if self.ui.settings.open {
+            self.draw_settings();
+        }
+    }
+
+    fn finish_sleep_timer_pause(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            if p.state.loaded && !p.state.is_still_image && !p.state.paused {
+                p.set_paused(true);
+            }
+        }
+        self.restore_sleep_timer_side_effects();
+        self.sleep_timer = None;
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SLEEP_TICK);
+        }
+        self.sync_sleep_timer_ui_state();
+        self.update_vis_timer();
+        self.update_sleep_inhibition();
+        self.sync_smtc();
+        self.wake_overlay();
+        self.show_toast(self.t("スリープタイマーにより再生を一時停止しました", "Playback paused by sleep timer"));
+        self.sync_floating_geometry_and_draw();
+        if self.ui.settings.open {
+            self.draw_settings();
+        }
+    }
+
+    fn sync_sleep_timer_ui_state(&mut self) {
+        if let Some(st) = self.sleep_timer.as_ref() {
+            self.ui.settings.sleep_timer_active = true;
+            self.ui.settings.sleep_timer_waiting_track_end = st.waiting_track_end;
+            self.ui.settings.sleep_timer_remaining_sec = st
+                .end_at
+                .saturating_duration_since(Instant::now())
+                .as_secs() as u32;
+        } else {
+            self.ui.settings.sleep_timer_active = false;
+            self.ui.settings.sleep_timer_waiting_track_end = false;
+            self.ui.settings.sleep_timer_remaining_sec = 0;
+        }
+    }
+
+    fn on_sleep_timer_option_changed(&mut self) {
+        let Some(st_copy) = self.sleep_timer.clone() else {
+            return;
+        };
+        // If Finish-Track is turned OFF while already waiting for track end, pause immediately
+        if st_copy.waiting_track_end && !self.config.sleep_timer_finish_track {
+            self.finish_sleep_timer_pause();
+            return;
+        }
+        // If fade-out was disabled or switched from direct-countdown fade to track-end wait, restore volume
+        let should_restore_fade = !self.config.sleep_timer_fade_out
+            || (!st_copy.waiting_track_end && self.config.sleep_timer_finish_track);
+        if should_restore_fade {
+            let orig = self.sleep_timer.as_mut().and_then(|s| s.fade_origin_vol.take());
+            if let Some(v_orig) = orig {
+                if !self.is_audio_volume_locked() {
+                    let max_v = self.config.volume_max;
+                    let v = v_orig.clamp(0.0, max_v);
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_volume_preserve_mute(v, max_v);
+                    }
+                    self.ui.anim.vol_display.set_target(v as f32);
+                }
+            }
+        }
+    }
+
+    fn on_sleep_timer_tick(&mut self) {
+        let Some(st_copy) = self.sleep_timer.clone() else {
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, TIMER_SLEEP_TICK);
+            }
+            return;
+        };
+
+        let now = Instant::now();
+        let (is_playing_media, is_muted) = self
+            .player
+            .as_ref()
+            .map(|p| (p.state.loaded && !p.state.is_still_image && !p.state.paused && !p.state.eof_reached, p.state.muted))
+            .unwrap_or((false, false));
+        let vol_locked = self.is_audio_volume_locked();
+
+        if !st_copy.waiting_track_end {
+            let rem_sec = st_copy.end_at.saturating_duration_since(now).as_secs_f64();
+            if rem_sec > 0.0 {
+                // Direct countdown fade-out only when Finish-Current-Track is OFF and not muted/locked
+                if self.config.sleep_timer_fade_out
+                    && !self.config.sleep_timer_finish_track
+                    && is_playing_media
+                    && !is_muted
+                    && !vol_locked
+                {
+                    let fade_sec = self.config.sleep_timer_fade_sec.clamp(5, 120) as f64;
+                    if rem_sec <= fade_sec {
+                        let orig = if let Some(v) = st_copy.fade_origin_vol {
+                            v
+                        } else {
+                            let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
+                            if let Some(st) = self.sleep_timer.as_mut() {
+                                st.fade_origin_vol = Some(cur);
+                            }
+                            cur
+                        };
+                        let target_v = compute_sleep_fade_volume(orig, rem_sec, fade_sec);
+                        let max_v = self.config.volume_max;
+                        if let Some(p) = self.player.as_mut() {
+                            if (p.state.volume - target_v).abs() >= 0.2 {
+                                p.set_volume_preserve_mute(target_v, max_v);
+                                self.ui.anim.vol_display.set_target(target_v as f32);
+                            }
+                        }
+                    }
+                }
+                let rem_u32 = rem_sec.ceil() as u32;
+                let changed = self
+                    .sleep_timer
+                    .as_mut()
+                    .map(|s| {
+                        let c = s.last_drawn_rem_sec != rem_u32;
+                        s.last_drawn_rem_sec = rem_u32;
+                        c
+                    })
+                    .unwrap_or(false);
+                self.sync_sleep_timer_ui_state();
+                if changed && self.ui.settings.open && self.ui.settings.tab == SettingsTab::Playback {
+                    self.draw_settings();
+                }
+                return;
+            }
+
+            // Timer expired!
+            if self.config.sleep_timer_finish_track && is_playing_media {
+                let need_loop_override = self.config.loop_mode == LoopMode::One;
+                if let Some(st) = self.sleep_timer.as_mut() {
+                    st.waiting_track_end = true;
+                    st.loop_one_overridden = need_loop_override;
+                }
+                if need_loop_override {
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_loop(false);
+                    }
+                }
+                self.sync_sleep_timer_ui_state();
+                self.show_toast(self.t(
+                    "スリープタイマー満了：現在の曲の最後で一時停止します",
+                    "Sleep timer reached: pausing at end of current track",
+                ));
+                if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Playback {
+                    self.draw_settings();
+                }
+                return;
+            }
+            self.finish_sleep_timer_pause();
+            return;
+        }
+
+        // Waiting for current track to end: if playback already paused/ended, finalize immediately
+        if !is_playing_media {
+            self.finish_sleep_timer_pause();
+            return;
+        }
+        // Guard against single-file loop re-arming during track-end wait (e.g., manual track change or mode switch)
+        if self.player.as_ref().map(|p| p.state.loop_file).unwrap_or(false) {
+            if let Some(st) = self.sleep_timer.as_mut() {
+                st.loop_one_overridden = true;
+            }
+            if let Some(p) = self.player.as_mut() {
+                p.set_loop(false);
+            }
+        }
+
+        // Fade out gently at the end of the current track when both options are enabled (respecting mute/lock)
+        if self.config.sleep_timer_fade_out && !is_muted && !vol_locked {
+            let (time_pos, dur) = self
+                .player
+                .as_ref()
+                .map(|p| (p.state.time_pos, p.state.duration))
+                .unwrap_or((0.0, 0.0));
+            let eff_end = if self.config.skip_silence_enabled && !self.silence_tail_suppressed {
+                self.active_silence_bounds
+                    .and_then(|b| b.trim_end)
+                    .filter(|&te| te > 0.5 && te <= dur.max(te))
+                    .unwrap_or(dur)
+            } else {
+                dur
+            };
+            if eff_end > 1.0 && time_pos.is_finite() {
+                let track_rem = (eff_end - time_pos).max(0.0);
+                if track_rem <= 0.08 {
+                    self.finish_sleep_timer_pause();
+                    return;
+                }
+                let eff_fade = compute_track_end_fade_sec(self.config.sleep_timer_fade_sec, eff_end);
+                if track_rem <= eff_fade {
+                    let orig = if let Some(v) = st_copy.fade_origin_vol {
+                        v
+                    } else {
+                        let cur = self.player.as_ref().map(|p| p.state.volume).unwrap_or(self.config.volume);
+                        if let Some(st) = self.sleep_timer.as_mut() {
+                            st.fade_origin_vol = Some(cur);
+                        }
+                        cur
+                    };
+                    let target_v = compute_sleep_fade_volume(orig, track_rem, eff_fade);
+                    let max_v = self.config.volume_max;
+                    if let Some(p) = self.player.as_mut() {
+                        if (p.state.volume - target_v).abs() >= 0.2 {
+                            p.set_volume_preserve_mute(target_v, max_v);
+                            self.ui.anim.vol_display.set_target(target_v as f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_silence_analysis_for_current(&mut self, path: &Path) {
+        self.silence_generation = self.silence_generation.wrapping_add(1);
+        self.active_silence_bounds = None;
+        self.silence_head_applied = false;
+        self.silence_tail_suppressed = false;
+        self.silence_tail_triggered = false;
+        let path_str = path.to_string_lossy();
+        let kind = self
+            .player
+            .as_ref()
+            .filter(|p| p.state.loaded && p.state.file_path == path_str.as_ref())
+            .map(|p| p.state.media_kind)
+            .or_else(|| classify_path(path));
+        let want_silence = self.config.skip_silence_enabled && kind == Some(MediaKind::Audio);
+        let want_loudness = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs
+            && matches!(kind, Some(MediaKind::Audio) | Some(MediaKind::Video));
+        if !want_silence && !want_loudness {
+            return;
+        }
+        let key = SilenceCacheKey {
+            path: path.to_path_buf(),
+            threshold_db: self.config.skip_silence_threshold_db,
+            min_ms: self.config.skip_silence_min_ms,
+            want_silence,
+            want_loudness,
+        };
+        let sw = self
+            .silence_worker
+            .get_or_insert_with(|| SilenceWorker::new(Arc::clone(&self.mpv_api), self.main_hwnd));
+        let cached_hit = sw.request(self.silence_generation, key, true);
+        // Opportunistically prefetch next track so subsequent track starts with 0ms delay
+        let len = self.playlist.items.len();
+        if len > 1 {
+            let next_idx = if self.config.loop_mode == LoopMode::All {
+                (self.playlist.index + 1) % len
+            } else if self.playlist.index + 1 < len {
+                self.playlist.index + 1
+            } else {
+                len
+            };
+            if let Some(next_path) = self.playlist.items.get(next_idx) {
+                let nkind = classify_path(next_path);
+                let n_sil = self.config.skip_silence_enabled && nkind == Some(MediaKind::Audio);
+                let n_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs
+                    && matches!(nkind, Some(MediaKind::Audio) | Some(MediaKind::Video));
+                if n_sil || n_lufs {
+                    let nkey = SilenceCacheKey {
+                        path: next_path.clone(),
+                        threshold_db: self.config.skip_silence_threshold_db,
+                        min_ms: self.config.skip_silence_min_ms,
+                        want_silence: n_sil,
+                        want_loudness: n_lufs,
+                    };
+                    let _ = sw.request(self.silence_generation, nkey, false);
+                }
+            }
+        }
+        if let Some(cached) = cached_hit {
+            self.active_silence_bounds = Some(cached);
+            if want_loudness {
+                self.apply_track_lufs_from_bounds(cached);
+            }
+        }
+    }
+
+    fn apply_track_lufs_from_bounds(&mut self, bounds: SilenceBounds) {
+        if self.config.effective_loudness_norm_mode() != LoudnessNormMode::TrackLufs {
+            return;
+        }
+        let gain_opt = bounds.integrated_lufs.map(|lufs| {
+            compute_track_lufs_gain_db(
+                lufs,
+                bounds.sample_peak_dbfs,
+                self.config.loudness_target_lufs as f64,
+                self.config.audio_limiter_enabled,
+            )
+        });
+        if let Some(p) = self.player.as_mut() {
+            p.set_track_lufs_gain_db(gain_opt, &self.config);
+        }
+        self.refresh_audio_signal_path();
+        if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
+            self.dirty_settings = true;
+        }
+    }
+
+    fn capture_mode_playback_state(&self, prev_slot: Option<ModePlaybackState>) -> ModePlaybackState {
+        let (vol, muted) = if let Some((ov, om)) = self.saved_pre_lock_volume {
+            (ov, om)
+        } else if let Some(fade_orig) = self.sleep_timer.as_ref().and_then(|s| s.fade_origin_vol) {
+            let m = self.player.as_ref().map(|p| p.state.muted).unwrap_or(self.config.muted);
+            (fade_orig, m)
+        } else if let Some(p) = self.player.as_ref() {
+            (p.state.volume, p.state.muted)
+        } else {
+            (self.config.volume, self.config.muted)
+        };
+        let speed = if self.is_audio_speed_locked() {
+            prev_slot.map(|s| s.playback_speed).unwrap_or(1.0)
+        } else {
+            self.player.as_ref().map(|p| p.state.speed).unwrap_or(1.0)
+        };
+        ModePlaybackState {
+            volume: vol,
+            muted,
+            shuffle: self.config.shuffle,
+            loop_mode: self.config.loop_mode,
+            end_action: self.config.end_action,
+            playback_speed: speed,
+        }
+        .sanitized(self.config.volume_max)
+    }
+
+    fn apply_mode_playback_state(&mut self, st: ModePlaybackState) {
+        let st = st.sanitized(self.config.volume_max);
+        self.config.volume = st.volume;
+        self.config.muted = st.muted;
+        self.config.shuffle = st.shuffle;
+        self.config.loop_mode = st.loop_mode;
+        self.config.end_action = st.end_action;
+        self.config.loop_file = st.loop_mode == LoopMode::One;
+        self.playlist.set_shuffle(st.shuffle);
+
+        let max_v = self.config.volume_max;
+        let vol_locked = self.is_audio_volume_locked();
+        let spd_locked = self.is_audio_speed_locked();
+        let waiting_sleep = self
+            .sleep_timer
+            .as_ref()
+            .map(|s| s.waiting_track_end)
+            .unwrap_or(false);
+
+        if vol_locked {
+            self.saved_pre_lock_volume = Some((st.volume, st.muted));
+        } else {
+            if let Some(p) = self.player.as_mut() {
+                p.set_volume_preserve_mute(st.volume, max_v);
+                p.set_mute(st.muted);
+            }
+            self.ui.anim.vol_display.set_target(st.volume as f32);
+        }
+        if waiting_sleep && st.loop_mode == LoopMode::One {
+            if let Some(s) = self.sleep_timer.as_mut() {
+                s.loop_one_overridden = true;
+            }
+            if let Some(p) = self.player.as_mut() {
+                p.set_loop(false);
+            }
+        } else {
+            if waiting_sleep {
+                if let Some(s) = self.sleep_timer.as_mut() {
+                    s.loop_one_overridden = false;
+                }
+            }
+            if let Some(p) = self.player.as_mut() {
+                p.set_loop(st.loop_mode == LoopMode::One);
+            }
+        }
+        if !spd_locked {
+            if let Some(p) = self.player.as_mut() {
+                p.set_speed(st.playback_speed);
+            }
+        }
+        self.update_vis_timer();
+        if self.ui.settings.open {
+            self.seed_settings_controls();
+            self.dirty_settings = true;
+        }
+    }
+
+    fn sync_active_playback_state_to_config(&mut self) {
+        if let Some(p) = self.player.as_ref() {
+            if self.config.remember_volume {
+                if let Some((orig_vol, orig_muted)) = self.saved_pre_lock_volume {
+                    self.config.volume = orig_vol;
+                    self.config.muted = orig_muted;
+                } else if let Some(fade_orig) = self.sleep_timer.as_ref().and_then(|s| s.fade_origin_vol) {
+                    self.config.volume = fade_orig;
+                    self.config.muted = p.state.muted;
+                } else {
+                    self.config.volume = p.state.volume;
+                    self.config.muted = p.state.muted;
+                }
+            }
+            if !self
+                .sleep_timer
+                .as_ref()
+                .map(|s| s.loop_one_overridden)
+                .unwrap_or(false)
+            {
+                self.config.loop_file = p.state.loop_file;
+            }
+        }
+        if self.config.separate_mode_playback_state {
+            if let Some(is_aud) = self.last_active_media_mode {
+                let prev_slot = if is_aud {
+                    self.config.audio_mode_state
+                } else {
+                    self.config.video_mode_state
+                };
+                let snap = self.capture_mode_playback_state(prev_slot);
+                if is_aud {
+                    self.config.audio_mode_state = Some(snap);
+                } else {
+                    self.config.video_mode_state = Some(snap);
+                }
+            }
+        }
+    }
+
+    fn on_playback_speed_changed(&mut self, _speed: f64) {
+        if self.config.separate_mode_playback_state {
+            if let Some(is_aud) = self.last_active_media_mode {
+                let prev_slot = if is_aud {
+                    self.config.audio_mode_state
+                } else {
+                    self.config.video_mode_state
+                };
+                let snap = self.capture_mode_playback_state(prev_slot);
+                if is_aud {
+                    self.config.audio_mode_state = Some(snap);
+                } else {
+                    self.config.video_mode_state = Some(snap);
+                }
+            }
+            self.schedule_config_save();
+        }
+    }
+
+    fn is_dsp_bypassed(&self) -> bool {
+        self.config.bit_perfect_mode.is_active()
+            || self
+                .player
+                .as_ref()
+                .map(|p| p.active_audio_mode() == crate::player::ActiveAudioMode::DsdDop)
+                .unwrap_or(false)
+    }
+
+    fn sync_mode_playback_state_for_kind(&mut self, kind: MediaKind) {
+        if kind == MediaKind::Image {
+            return;
+        }
+        let target_is_audio = kind == MediaKind::Audio;
+        let prev_mode = self.last_active_media_mode;
+        self.last_active_media_mode = Some(target_is_audio);
+        if !self.config.separate_mode_playback_state {
+            return;
+        }
+        if let Some(prev_is_audio) = prev_mode {
+            if prev_is_audio == target_is_audio {
+                return;
+            }
+            // Save outgoing mode state before switching
+            let prev_slot = if prev_is_audio {
+                self.config.audio_mode_state
+            } else {
+                self.config.video_mode_state
+            };
+            let snap = self.capture_mode_playback_state(prev_slot);
+            if prev_is_audio {
+                self.config.audio_mode_state = Some(snap);
+            } else {
+                self.config.video_mode_state = Some(snap);
+            }
+            // Restore target mode state if previously stored; otherwise snapshot current as its initial state
+            let next_opt = if target_is_audio {
+                self.config.audio_mode_state
+            } else {
+                self.config.video_mode_state
+            };
+            if let Some(next_st) = next_opt {
+                self.apply_mode_playback_state(next_st);
+            } else {
+                let init_snap = self.capture_mode_playback_state(None);
+                if target_is_audio {
+                    self.config.audio_mode_state = Some(init_snap);
+                } else {
+                    self.config.video_mode_state = Some(init_snap);
+                }
+            }
+            self.schedule_config_save();
+        } else {
+            // First media load in this session: if target mode already has saved state, restore it
+            let saved_opt = if target_is_audio {
+                self.config.audio_mode_state
+            } else {
+                self.config.video_mode_state
+            };
+            if let Some(st) = saved_opt {
+                self.apply_mode_playback_state(st);
+            } else {
+                let init_snap = self.capture_mode_playback_state(None);
+                if target_is_audio {
+                    self.config.audio_mode_state = Some(init_snap);
+                } else {
+                    self.config.video_mode_state = Some(init_snap);
+                }
+            }
+        }
+    }
+
+    fn try_apply_leading_silence_skip(&mut self) {
+        if !self.config.skip_silence_enabled || self.silence_head_applied {
+            return;
+        }
+        let Some(bounds) = self.active_silence_bounds else {
+            return;
+        };
+        let Some(ts) = bounds.trim_start else {
+            self.silence_head_applied = true;
+            return;
+        };
+        if let Some(p) = self.player.as_mut() {
+            if p.state.loaded
+                && p.state.media_kind == MediaKind::Audio
+                && !p.state.is_still_image
+                && p.state.time_pos < ts - 0.08
+            {
+                self.silence_head_applied = true;
+                p.seek_absolute(ts);
+            } else if p.state.loaded {
+                self.silence_head_applied = true;
+            }
+        }
+    }
+
+    fn mark_manual_seek(&mut self, approx_target_sec: Option<f64>) {
+        self.silence_head_applied = true;
+        if let (Some(target), Some(te)) = (
+            approx_target_sec,
+            self.active_silence_bounds.and_then(|b| b.trim_end),
+        ) {
+            if target >= te - 0.5 {
+                self.silence_tail_suppressed = true;
+            } else {
+                self.silence_tail_suppressed = false;
+                self.silence_tail_triggered = false;
+            }
+        }
+    }
+
+    fn handle_track_end_or_tail_skip(&mut self, from_tail_silence: bool) -> bool {
+        if self
+            .sleep_timer
+            .as_ref()
+            .map(|s| s.waiting_track_end)
+            .unwrap_or(false)
+        {
+            self.finish_sleep_timer_pause();
+            return true;
+        }
+        self.update_vis_timer();
+        if self.config.loop_mode == LoopMode::One {
+            if from_tail_silence {
+                let start_pos = self
+                    .active_silence_bounds
+                    .and_then(|b| b.trim_start)
+                    .unwrap_or(0.0);
+                // Keep `silence_tail_triggered = true` until `TimeChanged` observes position < trim_end - 0.5s
+                if let Some(p) = self.player.as_mut() {
+                    p.seek_absolute(start_pos);
+                    p.set_paused(false);
+                }
+            }
+            return false;
+        }
+        if self.config.loop_mode == LoopMode::All {
+            if self.playlist.items.len() > 1 {
+                self.next_file();
+            } else if let Some(p) = self.player.as_mut() {
+                if from_tail_silence {
+                    let start_pos = self
+                        .active_silence_bounds
+                        .and_then(|b| b.trim_start)
+                        .unwrap_or(0.0);
+                    if let Some(p) = self.player.as_mut() {
+                        p.seek_absolute(start_pos);
+                        p.set_paused(false);
+                    }
+                } else {
+                    p.restart_from_start();
+                }
+            }
+            return false;
+        }
+        if self.config.end_action == EndAction::NextFile && self.playlist.has_next() {
+            self.next_file();
+            return false;
+        }
+        if from_tail_silence {
+            if let Some(p) = self.player.as_mut() {
+                p.set_paused(true);
+            }
+        }
+        self.wake_overlay();
+        true
+    }
+
+    fn apply_audio_volume_lock(&mut self, lock_100: bool, warn_if_boost: bool) {
+        if lock_100 {
+            let newly_locked = self.saved_pre_lock_volume.is_none();
+            // If sleep fade was in progress, preserve the pre-fade original volume instead of the faded level
+            let sleep_orig = self
+                .sleep_timer
+                .as_mut()
+                .and_then(|s| s.fade_origin_vol.take());
+            let mut paused_for_safety = false;
+            if let Some(p) = self.player.as_mut() {
+                let prev_vol = sleep_orig.unwrap_or(p.state.volume);
+                let prev_muted = p.state.muted;
+                if newly_locked {
+                    self.saved_pre_lock_volume = Some((prev_vol, prev_muted));
+                }
+                if newly_locked
+                    && warn_if_boost
+                    && p.state.loaded
+                    && !p.state.is_still_image
+                    && !p.state.paused
+                    && (prev_vol < 99.5 || prev_muted)
+                {
+                    p.set_paused(true);
+                    paused_for_safety = true;
+                }
+                let eff_max = self.config.volume_max.max(100.0);
+                if (p.state.volume - 100.0).abs() > 0.05 {
+                    p.set_volume(100.0, eff_max);
+                }
+                if p.state.muted {
+                    p.set_mute(false);
+                }
+            }
+            self.ui.anim.vol_display.set_target(100.0);
+            if paused_for_safety {
+                self.show_toast(self.t(
+                    "厳密ビットパーフェクト／DoP のため一時停止し音量を 100% に固定しました（DAC側で調整してください）",
+                    "Paused for safety: volume locked to 100% for Strict Bit-Perfect / DoP (adjust on your DAC)",
+                ));
+            }
+        } else if let Some((orig_vol, orig_muted)) = self.saved_pre_lock_volume.take() {
+            let max_v = self.config.volume_max;
+            let restore_vol = orig_vol.clamp(0.0, max_v);
+            if let Some(p) = self.player.as_mut() {
+                p.set_volume_preserve_mute(restore_vol, max_v);
+                p.set_mute(orig_muted);
+            }
+            self.ui.anim.vol_display.set_target(restore_vol as f32);
+        }
+    }
+
+    fn flush_pending_eq_apply(&mut self) {
+        if self.pending_eq_apply_at.take().is_some() {
+            self.sync_audio_pipeline_live(false, false);
+        }
+    }
+
+    fn refresh_audio_signal_path(&mut self) {
+        if let Some(p) = self.player.as_ref() {
+            self.ui.settings.audio_signal_path = p.query_audio_signal_path(&self.config);
+        }
+    }
+
+    fn sync_audio_pipeline_live(&mut self, allow_ao_reload: bool, warn_on_vol_lock: bool) {
+        let was_speed_locked = self.is_audio_speed_locked();
+        let outcome = if let Some(p) = self.player.as_mut() {
+            Some(p.sync_audio_pipeline(&self.config, allow_ao_reload))
+        } else {
+            None
+        };
+        if let Some(out) = outcome {
+            self.apply_audio_volume_lock(out.lock_volume_100, warn_on_vol_lock);
+            if was_speed_locked && !out.lock_speed_1x && self.config.separate_mode_playback_state {
+                if let Some(is_aud) = self.last_active_media_mode {
+                    let stored_spd = if is_aud {
+                        self.config.audio_mode_state.map(|s| s.playback_speed)
+                    } else {
+                        self.config.video_mode_state.map(|s| s.playback_speed)
+                    };
+                    if let Some(spd) = stored_spd {
+                        if let Some(p) = self.player.as_mut() {
+                            p.set_speed(spd);
+                        }
+                    }
+                }
+            }
+        }
+        self.refresh_audio_signal_path();
+        self.refresh_media_info_if_open();
+    }
+
+    fn is_audio_volume_locked(&self) -> bool {
+        self.player
+            .as_ref()
+            .map(|p| p.is_volume_locked_100())
+            .unwrap_or(false)
+    }
+
+    fn is_audio_speed_locked(&self) -> bool {
+        self.player
+            .as_ref()
+            .map(|p| p.is_speed_locked_1x())
+            .unwrap_or(false)
+    }
+
     fn apply_full_config_live(&mut self) {
+        let mut imported_mode_speed: Option<f64> = None;
+        if self.config.separate_mode_playback_state {
+            if let Some(is_aud) = self.last_active_media_mode {
+                let slot = if is_aud {
+                    self.config.audio_mode_state
+                } else {
+                    self.config.video_mode_state
+                };
+                if let Some(st) = slot {
+                    let st = st.sanitized(self.config.volume_max);
+                    self.config.volume = st.volume;
+                    self.config.muted = st.muted;
+                    self.config.shuffle = st.shuffle;
+                    self.config.loop_mode = st.loop_mode;
+                    self.config.end_action = st.end_action;
+                    self.config.loop_file = st.loop_mode == LoopMode::One;
+                    imported_mode_speed = Some(st.playback_speed);
+                }
+            }
+        }
         self.playlist.set_sort(self.config.playlist_sort_by, self.config.playlist_sort_asc);
         self.playlist.set_shuffle(self.config.shuffle);
         self.visualizer.set_process_loopback(self.config.process_loopback);
         self.visualizer.set_loopback_needed(false);
+        self.ui.settings.audio_device_dropdown_open = false;
+        self.ui.settings.audio_device_dropdown_scroll = 0.0;
+        self.ui.settings.accent_picker_open = self.config.accent_color == AccentColor::Custom;
+        {
+            let (cr, cg, cb) = (
+                self.config.custom_accent_rgb[0] as f32 / 255.0,
+                self.config.custom_accent_rgb[1] as f32 / 255.0,
+                self.config.custom_accent_rgb[2] as f32 / 255.0,
+            );
+            let (ch, _, _) = rgb_to_hsv(cr, cg, cb);
+            self.ui.settings.accent_hue = ch;
+        }
+        self.active_silence_bounds = None;
+        self.silence_head_applied = false;
+        self.silence_tail_suppressed = false;
+        self.silence_tail_triggered = false;
         self.canvas_bg_key = None;
         WIN_FLAGS.with(|f| f.always_on_top.set(self.config.always_on_top));
+
+        let waiting_sleep = self
+            .sleep_timer
+            .as_ref()
+            .map(|s| s.waiting_track_end)
+            .unwrap_or(false);
+        let want_loop = self.config.loop_mode == LoopMode::One || self.config.loop_file;
+        let max_v = self.config.volume_max;
+        let cfg_vol = self.config.volume.clamp(0.0, max_v);
+        let cfg_muted = self.config.muted;
+        let is_track_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs;
         if let Some(p) = self.player.as_mut() {
-            p.set_volume_max(self.config.volume_max);
-            p.set_loop(self.config.loop_file);
+            p.reset_audio_fallbacks();
+            p.set_volume_max(max_v);
+            if self.saved_pre_lock_volume.is_some() {
+                self.saved_pre_lock_volume = Some((cfg_vol, cfg_muted));
+            } else {
+                p.set_volume_preserve_mute(cfg_vol, max_v);
+                p.set_mute(cfg_muted);
+                self.ui.anim.vol_display.set_target(cfg_vol as f32);
+            }
+            if waiting_sleep && want_loop {
+                if let Some(st) = self.sleep_timer.as_mut() {
+                    st.loop_one_overridden = true;
+                }
+                p.set_loop(false);
+            } else {
+                if waiting_sleep {
+                    if let Some(st) = self.sleep_timer.as_mut() {
+                        st.loop_one_overridden = false;
+                    }
+                }
+                p.set_loop(want_loop);
+            }
+            if !is_track_lufs {
+                p.set_track_lufs_gain_db(None, &self.config);
+            }
             p.apply_quality_profile(self.config.quality_profile);
             p.set_hwdec(self.config.hwdec_enabled);
             p.set_audio_pitch_correction(self.config.audio_pitch_correction);
-            p.set_loudness_norm(self.config.loudness_norm);
-            p.set_audio_quality(self.config.audio_quality);
-            p.set_gapless_audio(self.config.gapless_audio);
-            p.set_replaygain(self.config.replaygain);
-            p.set_audio_exclusive(self.config.audio_exclusive);
             p.set_audio_device(&self.config.audio_device);
-            p.set_eq_preset(self.config.eq_preset);
             p.apply_video_color_all(&self.config);
             p.set_hr_seek(self.config.hr_seek);
             p.set_sub_scale(self.config.sub_scale);
             p.set_sub_auto_load(self.config.sub_auto_load);
         }
+        self.sync_audio_pipeline_live(true, true);
+        if let Some(spd) = imported_mode_speed {
+            if !self.is_audio_speed_locked() {
+                if let Some(p) = self.player.as_mut() {
+                    p.set_speed(spd);
+                }
+            }
+        }
+        if self.config.skip_silence_enabled || is_track_lufs {
+            if let Some(cur) = self.playlist.current().cloned() {
+                self.request_silence_analysis_for_current(&cur);
+            }
+        }
+        self.on_sleep_timer_option_changed();
         if let Some(smtc) = self.smtc.as_mut() {
             smtc.set_enabled(self.config.smtc_enabled);
         }
@@ -603,8 +1527,15 @@ impl App {
             && self
                 .player
                 .as_ref()
-                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .map(|p| !p.state.paused && !p.state.eof_reached && !p.state.muted && p.state.volume > 0.05)
                 .unwrap_or(false)
+    }
+
+    fn is_audio_vis_decaying(&self) -> bool {
+        self.in_audio_layout()
+            && self.config.audio_visualizer
+            && !self.is_minimized()
+            && self.visualizer.has_visual_energy()
     }
 
     fn current_monitor_work_area(&self) -> RECT {
@@ -1016,8 +1947,10 @@ impl App {
             || self.dirty_info
             || self.dirty_menu
             || self.cursor_dirty
+            || self.pending_eq_apply_at.is_some()
             || self.is_wavy_active()
             || self.is_audio_vis_active()
+            || self.is_audio_vis_decaying()
             || (self.is_unified_video() && self.res.has_canvas_luma_in_flight())
         {
             16
@@ -1774,6 +2707,7 @@ impl App {
 
     fn on_anim_tick(&mut self) {
         if self.is_minimized() {
+            self.flush_pending_eq_apply();
             self.dirty_main = false;
             self.dirty_settings = false;
             self.dirty_playlist = false;
@@ -1783,6 +2717,14 @@ impl App {
             self.ensure_anim_timer();
             return;
         }
+        // Debounced live EQ filter application while dragging sliders (avoids audio crackles)
+        if let Some(t) = self.pending_eq_apply_at {
+            if t.elapsed().as_millis() >= 45 {
+                self.pending_eq_apply_at = None;
+                self.sync_audio_pipeline_live(false, false);
+            }
+        }
+
         // Expire toast smoothly into dissolve
         if self.ui.toast.is_some() && self.ui.toast_active().is_none() {
             self.ui.anim.toast_alpha.set_target(0.0);
@@ -1794,16 +2736,20 @@ impl App {
         let _anim_active = self.ui.anim.tick();
         let wavy_vis = wavy_target && self.ui.anim.seek_wave_amp.value > 0.01;
 
-        let vis_active = self.is_audio_vis_active()
-            && self.player.as_ref().map(|p| !p.state.muted).unwrap_or(false);
+        let vis_active = self.is_audio_vis_active();
+        let force_dummy_vis = self
+            .player
+            .as_ref()
+            .map(|p| p.is_exclusive_output_active())
+            .unwrap_or(false);
         let mut vis_dirty = false;
         if self.in_audio_layout() && self.config.audio_visualizer {
-            if vis_active
-                || self.visualizer.bars.iter().any(|&v| v > 0.004)
-                || self.visualizer.spectrum.iter().any(|&v| v > 0.004)
-                || self.visualizer.waveform.iter().any(|&v| v.abs() > 0.004)
-            {
-                self.visualizer.tick(vis_active, self.config.audio_vis_style);
+            if vis_active || self.visualizer.has_visual_energy() {
+                self.visualizer.tick(vis_active, self.config.audio_vis_style, force_dummy_vis);
+                self.ui.vis_dummy_fallback = self.visualizer.dummy_fallback_active;
+                vis_dirty = true;
+            } else if self.ui.vis_dummy_fallback {
+                self.ui.vis_dummy_fallback = false;
                 vis_dirty = true;
             }
         }
@@ -2834,15 +3780,30 @@ impl App {
     fn update_vis_timer(&mut self) {
         self.update_sleep_inhibition();
         let should_run = self.is_audio_vis_active();
+        let excl_active = self
+            .player
+            .as_ref()
+            .map(|p| p.is_exclusive_output_active())
+            .unwrap_or(false);
         let need_loopback = should_run
+            && !excl_active
             && matches!(
                 self.config.audio_vis_style,
                 AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
             );
         self.visualizer.set_loopback_needed(need_loopback);
-        if !should_run && self.in_audio_layout() {
-            self.visualizer.tick(false, self.config.audio_vis_style);
-            self.dirty_main = true;
+        if !self.config.audio_visualizer {
+            self.visualizer.reset_visual_energy();
+            self.ui.vis_dummy_fallback = false;
+            if self.in_audio_layout() {
+                self.dirty_main = true;
+            }
+        } else if !should_run && self.in_audio_layout() {
+            if self.visualizer.has_visual_energy() {
+                self.dirty_main = true;
+            } else {
+                self.ui.vis_dummy_fallback = false;
+            }
         }
         self.ensure_anim_timer();
     }
@@ -3084,13 +4045,73 @@ impl App {
             return;
         }
 
+        // If a sleep fade had lowered volume before manual track switch, restore volume for the new track
+        let fade_restore = self
+            .sleep_timer
+            .as_mut()
+            .and_then(|st| st.fade_origin_vol.take());
+        if let Some(orig) = fade_restore {
+            if !self.is_audio_volume_locked() {
+                let max_v = self.config.volume_max;
+                let v = orig.clamp(0.0, max_v);
+                if let Some(p) = self.player.as_mut() {
+                    p.set_volume_preserve_mute(v, max_v);
+                }
+                self.ui.anim.vol_display.set_target(v as f32);
+            }
+        }
+
+        // Apply separate audio/video mode playback state before loading so volume/speed/loop
+        // are already set prior to Bit-Perfect/DoP safety checks.
+        let prev_mode = self.last_active_media_mode;
+        let was_speed_locked = self.is_audio_speed_locked();
+        let prev_audio_st = self.config.audio_mode_state;
+        let prev_video_st = self.config.video_mode_state;
+        let prev_active_snap = self.capture_mode_playback_state(match prev_mode {
+            Some(true) => prev_audio_st,
+            Some(false) => prev_video_st,
+            None => None,
+        });
+        self.preload_mode_rollback = Some(PreloadModeRollback {
+            expected_kind: kind,
+            prev_mode,
+            prev_active_snap,
+            prev_audio_state: prev_audio_st,
+            prev_video_state: prev_video_st,
+        });
+        self.sync_mode_playback_state_for_kind(kind);
+
         self.active_still_image = None;
         self.image_gen += 1;
-        if let Some(p) = self.player.as_mut() {
+        let pre_outcome = if let Some(p) = self.player.as_mut() {
             self.video_frame_valid = false;
             self.res.invalidate_canvas();
-            p.load_file(path);
+            Some(p.load_file_with_config(path, &self.config))
+        } else {
+            None
+        };
+        if let Some(out) = pre_outcome {
+            self.apply_audio_volume_lock(out.lock_volume_100, true);
+            // If previous track was speed-locked (e.g. DSD DoP) or mode switched, apply stored target speed now that new lock state is known
+            if self.config.separate_mode_playback_state
+                && !out.lock_speed_1x
+                && kind != MediaKind::Image
+                && (prev_mode != Some(kind == MediaKind::Audio) || was_speed_locked)
+            {
+                let target_spd = if kind == MediaKind::Audio {
+                    self.config.audio_mode_state.map(|s| s.playback_speed)
+                } else {
+                    self.config.video_mode_state.map(|s| s.playback_speed)
+                };
+                if let Some(spd) = target_spd {
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_speed(spd);
+                    }
+                }
+            }
         }
+        self.request_silence_analysis_for_current(path);
+        self.refresh_audio_signal_path();
         self.apply_layout_for_kind(kind);
         self.update_window_title(path);
         self.wake_overlay();
@@ -3362,6 +4383,8 @@ impl App {
                     self.prev_file();
                 } else {
                     let step = self.config.seek_step_sec;
+                    let est = self.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(-step);
                     }
@@ -3373,6 +4396,8 @@ impl App {
                     self.next_file();
                 } else {
                     let step = self.config.seek_step_sec;
+                    let est = self.player.as_ref().map(|p| p.state.time_pos + step);
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(step);
                     }
@@ -3382,6 +4407,8 @@ impl App {
             Action::SeekBackFine => {
                 if !self.is_still_image() {
                     let step = self.config.seek_fine_sec;
+                    let est = self.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(-step);
                     }
@@ -3391,6 +4418,8 @@ impl App {
             Action::SeekForwardFine => {
                 if !self.is_still_image() {
                     let step = self.config.seek_fine_sec;
+                    let est = self.player.as_ref().map(|p| p.state.time_pos + step);
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(step);
                     }
@@ -3400,6 +4429,8 @@ impl App {
             Action::LongSeekBack => {
                 if !self.is_still_image() {
                     let step = self.config.edge_seek_sec;
+                    let est = self.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(-step);
                     }
@@ -3409,6 +4440,8 @@ impl App {
             Action::LongSeekForward => {
                 if !self.is_still_image() {
                     let step = self.config.edge_seek_sec;
+                    let est = self.player.as_ref().map(|p| p.state.time_pos + step);
+                    self.mark_manual_seek(est);
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(step);
                     }
@@ -3440,6 +4473,13 @@ impl App {
                 self.adjust_volume(-step);
             }
             Action::Mute => {
+                if self.is_audio_volume_locked() {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は音量 100% 固定です（DAC側で調整してください）",
+                        "Volume is locked at 100% in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 let muted = if let Some(p) = self.player.as_mut() {
                     p.toggle_mute();
                     p.state.muted
@@ -3448,6 +4488,7 @@ impl App {
                 };
                 self.config.muted = muted;
                 self.schedule_config_save();
+                self.update_vis_timer();
                 self.show_toast(if muted {
                     self.t("ミュート", "Muted")
                 } else {
@@ -3456,14 +4497,40 @@ impl App {
                 self.sync_floating_geometry_and_draw();
             }
             Action::ToggleLoudnessNorm => {
-                let next = !self.config.loudness_norm;
-                self.config.loudness_norm = next;
-                self.ui.anim.set_toggle_target(14, next);
-                if let Some(p) = self.player.as_ref() {
-                    p.set_loudness_norm(next);
+                let next_mode = if self.config.effective_loudness_norm_mode() == LoudnessNormMode::Off {
+                    LoudnessNormMode::TrackLufs
+                } else {
+                    LoudnessNormMode::Off
+                };
+                self.config.set_loudness_norm_mode(next_mode);
+                self.ui.anim.seg_pos[32].set_target(match next_mode {
+                    LoudnessNormMode::Off => 0.0,
+                    LoudnessNormMode::TrackLufs => 1.0,
+                    LoudnessNormMode::Dynamic => 2.0,
+                });
+                if next_mode == LoudnessNormMode::TrackLufs {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                } else if let Some(p) = self.player.as_mut() {
+                    p.set_track_lufs_gain_db(None, &self.config);
                 }
+                self.sync_audio_pipeline_live(false, false);
                 self.schedule_config_save();
-                self.show_toast(fmt_loudness_toast(lang, next));
+                let bypassed = self.is_dsp_bypassed();
+                let mut msg = match next_mode {
+                    LoudnessNormMode::TrackLufs => format!(
+                        "{}: {} ({} LUFS)",
+                        tr(lang, "音量正規化", "Loudness Norm"),
+                        next_mode.label(lang),
+                        self.config.loudness_target_lufs
+                    ),
+                    _ => fmt_loudness_toast(lang, false),
+                };
+                if bypassed && next_mode != LoudnessNormMode::Off {
+                    msg.push_str(tr(lang, "（ビットパーフェクト／DoP 中はバイパス）", " (bypassed in Bit-Perfect / DoP)"));
+                }
+                self.show_toast(msg);
                 if self.ui.settings.open {
                     self.draw_settings();
                 }
@@ -3598,22 +4665,57 @@ impl App {
                     LoopMode::All => EndAction::LoopAll,
                     LoopMode::One => EndAction::LoopOne,
                 };
-                if let Some(p) = self.player.as_mut() {
-                    p.set_loop(next_mode == LoopMode::One);
+                let waiting_sleep = self
+                    .sleep_timer
+                    .as_ref()
+                    .map(|s| s.waiting_track_end)
+                    .unwrap_or(false);
+                if waiting_sleep && next_mode == LoopMode::One {
+                    if let Some(st) = self.sleep_timer.as_mut() {
+                        st.loop_one_overridden = true;
+                    }
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_loop(false);
+                    }
+                } else {
+                    if waiting_sleep {
+                        if let Some(st) = self.sleep_timer.as_mut() {
+                            st.loop_one_overridden = false;
+                        }
+                    }
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_loop(next_mode == LoopMode::One);
+                    }
                 }
                 self.schedule_config_save();
                 self.show_toast(format!("{}: {}", self.t("ループ", "Loop"), next_mode.label(lang)));
                 self.sync_floating_geometry_and_draw();
             }
             Action::SpeedUp => {
+                if self.is_audio_speed_locked() {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は再生速度 1.00x 固定です",
+                        "Speed is locked at 1.00x in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(step)).unwrap_or(1.0);
+                self.on_playback_speed_changed(s);
                 self.show_toast(format!("{}: {:.2}x", self.t("再生速度", "Speed"), s));
                 self.sync_floating_geometry_and_draw();
             }
             Action::SpeedDown => {
+                if self.is_audio_speed_locked() {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は再生速度 1.00x 固定です",
+                        "Speed is locked at 1.00x in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(-step)).unwrap_or(1.0);
+                self.on_playback_speed_changed(s);
                 self.show_toast(format!("{}: {:.2}x", self.t("再生速度", "Speed"), s));
                 self.sync_floating_geometry_and_draw();
             }
@@ -3621,6 +4723,7 @@ impl App {
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(1.0);
                 }
+                self.on_playback_speed_changed(1.0);
                 self.show_toast(format!("{}: 1.00x", self.t("再生速度", "Speed")));
                 self.sync_floating_geometry_and_draw();
             }
@@ -3713,6 +4816,13 @@ impl App {
     }
 
     fn adjust_volume(&mut self, delta: f64) {
+        if self.is_audio_volume_locked() {
+            self.show_toast(self.t(
+                "厳密ビットパーフェクト／DoP 中は音量 100% 固定です（DAC側で調整してください）",
+                "Volume is locked at 100% in Strict Bit-Perfect / DoP mode",
+            ));
+            return;
+        }
         let max_v = self.config.volume_max;
         let (vol, muted) = if let Some(p) = self.player.as_mut() {
             let next = p.state.volume + delta;
@@ -3725,6 +4835,7 @@ impl App {
         self.config.muted = muted;
         self.ui.anim.vol_display.set_target(vol as f32);
         self.schedule_config_save();
+        self.update_vis_timer();
         self.show_toast(format!("{}: {}%", self.t("音量", "Volume"), vol.round() as i32));
         self.sync_floating_geometry_and_draw();
         self.ensure_anim_timer();
@@ -4437,6 +5548,41 @@ impl App {
                 push(&mut arows, tr(lang, "音声ビットレート", "Audio Bitrate"), format_bitrate_bps(bps));
             }
 
+            // Verified live signal path (input vs actual hardware output)
+            let sig = player.query_audio_signal_path(&self.config);
+            if !sig.badge_text.is_empty() {
+                push(&mut arows, tr(lang, "シグナルパス", "Signal Path"), sig.badge_text);
+            }
+            if let Some(out_hz) = details.out_audio_samplerate {
+                let okhz = out_hz as f64 / 1000.0;
+                let out_sr_str = if (okhz - okhz.round()).abs() < 0.01 {
+                    format!("{:.0} kHz ({} Hz)", okhz, out_hz)
+                } else {
+                    format!("{:.1} kHz ({} Hz)", okhz, out_hz)
+                };
+                push(&mut arows, tr(lang, "実出力周波数", "Output Sample Rate"), out_sr_str);
+            }
+            let real_out_fmt = describe_audio_sample_fmt(&details.out_audio_format, lang);
+            if !real_out_fmt.is_empty() {
+                let ao_mode = if details.current_ao.eq_ignore_ascii_case("wasapi") {
+                    if details.audio_exclusive_active {
+                        tr(lang, "WASAPI 排他", "WASAPI Exclusive")
+                    } else {
+                        tr(lang, "WASAPI 共有", "WASAPI Shared")
+                    }
+                } else if !details.current_ao.is_empty() {
+                    details.current_ao.as_str()
+                } else {
+                    ""
+                };
+                let val = if ao_mode.is_empty() {
+                    real_out_fmt
+                } else {
+                    format!("{} ({})", real_out_fmt, ao_mode)
+                };
+                push(&mut arows, tr(lang, "実出力形式 / 経路", "Actual Output"), val);
+            }
+
             let atracks: Vec<_> = pb.tracks.iter().filter(|t| t.kind == "audio").collect();
             if atracks.len() > 1 {
                 let sel = atracks
@@ -4707,13 +5853,19 @@ impl App {
             });
         }
         if loaded && !is_still {
+            let speed_locked = self.is_audio_speed_locked();
+            let dsp_bypassed = self.is_dsp_bypassed();
             items.push(MenuEntry {
                 label: format!("{} ({:.2}x)", tr(lang, "再生速度", "Speed"), pb.speed),
                 shortcut: String::new(),
                 checked: false,
-                has_submenu: true,
-                enabled: true,
-                command: MenuCommand::SubMenu(SubMenuKind::Speed),
+                has_submenu: !speed_locked,
+                enabled: !speed_locked,
+                command: if speed_locked {
+                    MenuCommand::Disabled
+                } else {
+                    MenuCommand::SubMenu(SubMenuKind::Speed)
+                },
             });
             items.push(MenuEntry {
                 label: tr(lang, "音声トラック", "Audio Track").into(),
@@ -4732,12 +5884,34 @@ impl App {
                 command: MenuCommand::SubMenu(SubMenuKind::AudioDevices),
             });
             items.push(MenuEntry {
-                label: format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), self.config.eq_preset.label(lang)),
+                label: format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), self.config.active_eq_display_name()),
                 shortcut: String::new(),
-                checked: self.config.eq_preset != EqPreset::Flat,
+                checked: !dsp_bypassed && (self.config.eq_custom_enabled || self.config.eq_preset != EqPreset::Flat),
+                has_submenu: !dsp_bypassed,
+                enabled: !dsp_bypassed,
+                command: if dsp_bypassed {
+                    MenuCommand::Disabled
+                } else {
+                    MenuCommand::SubMenu(SubMenuKind::Equalizer)
+                },
+            });
+            let sleep_lbl = if let Some(st) = self.sleep_timer.as_ref() {
+                if st.waiting_track_end {
+                    format!("{}: {}", tr(lang, "スリープタイマー", "Sleep Timer"), tr(lang, "曲終了待ち", "End of Track"))
+                } else {
+                    let r = st.end_at.saturating_duration_since(Instant::now()).as_secs();
+                    format!("{}: {:02}:{:02}", tr(lang, "スリープタイマー", "Sleep Timer"), r / 60, r % 60)
+                }
+            } else {
+                tr(lang, "スリープタイマー", "Sleep Timer").into()
+            };
+            items.push(MenuEntry {
+                label: sleep_lbl,
+                shortcut: String::new(),
+                checked: self.sleep_timer.is_some(),
                 has_submenu: true,
                 enabled: true,
-                command: MenuCommand::SubMenu(SubMenuKind::Equalizer),
+                command: MenuCommand::SubMenu(SubMenuKind::SleepTimer),
             });
             if !is_audio {
                 items.push(MenuEntry {
@@ -4768,10 +5942,18 @@ impl App {
             items.push(MenuEntry {
                 label: tr(lang, "音量正規化", "Loudness Normalization").into(),
                 shortcut: key_of(Action::ToggleLoudnessNorm),
-                checked: self.config.loudness_norm,
+                checked: !dsp_bypassed && self.config.effective_loudness_norm_mode().is_active(),
                 has_submenu: false,
-                enabled: true,
+                enabled: !dsp_bypassed,
                 command: MenuCommand::ToggleLoudnessNorm,
+            });
+            items.push(MenuEntry {
+                label: tr(lang, "爆音抑制リミッター", "Peak Limiter").into(),
+                shortcut: String::new(),
+                checked: !dsp_bypassed && self.config.audio_limiter_enabled,
+                has_submenu: false,
+                enabled: !dsp_bypassed,
+                command: MenuCommand::ToggleAudioLimiter,
             });
             items.push(MenuEntry { label: String::new(), shortcut: String::new(), checked: false, has_submenu: false, enabled: false, command: MenuCommand::Separator });
             if !is_audio {
@@ -4999,17 +6181,106 @@ impl App {
                     })
                     .collect()
             }
-            SubMenuKind::Equalizer => EqPreset::ALL
-                .iter()
-                .map(|&preset| MenuEntry {
-                    label: preset.label(lang).into(),
+            SubMenuKind::Equalizer => {
+                let mut entries: Vec<MenuEntry> = EqPreset::ALL
+                    .iter()
+                    .map(|&preset| MenuEntry {
+                        label: preset.label(lang).into(),
+                        shortcut: String::new(),
+                        checked: !self.config.eq_custom_enabled && self.config.eq_preset == preset,
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SetEqPreset(preset),
+                    })
+                    .collect();
+                entries.push(MenuEntry {
+                    label: String::new(),
                     shortcut: String::new(),
-                    checked: self.config.eq_preset == preset,
+                    checked: false,
+                    has_submenu: false,
+                    enabled: false,
+                    command: MenuCommand::Separator,
+                });
+                entries.push(MenuEntry {
+                    label: format!(
+                        "{} ({})",
+                        tr(lang, "カスタム", "Custom"),
+                        self.config.custom_eq.name
+                    ),
+                    shortcut: String::new(),
+                    checked: self.config.eq_custom_enabled && self.config.active_eq_profile_idx.is_none(),
                     has_submenu: false,
                     enabled: true,
-                    command: MenuCommand::SetEqPreset(preset),
-                })
-                .collect(),
+                    command: MenuCommand::SelectEqCustom,
+                });
+                for (idx, prof) in self.config.eq_profiles.iter().take(16).enumerate() {
+                    entries.push(MenuEntry {
+                        label: prof.name.clone(),
+                        shortcut: String::new(),
+                        checked: self.config.eq_custom_enabled && self.config.active_eq_profile_idx == Some(idx),
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SelectEqProfile(idx),
+                    });
+                }
+                entries
+            }
+            SubMenuKind::SleepTimer => {
+                let mut v = Vec::new();
+                for &mins in &[15u32, 30, 45, 60, 90] {
+                    v.push(MenuEntry {
+                        label: if is_en(lang) { format!("{} min", mins) } else { format!("{} 分後に一時停止", mins) },
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SleepTimerStart(mins),
+                    });
+                }
+                v.push(MenuEntry {
+                    label: String::new(),
+                    shortcut: String::new(),
+                    checked: false,
+                    has_submenu: false,
+                    enabled: false,
+                    command: MenuCommand::Separator,
+                });
+                v.push(MenuEntry {
+                    label: tr(lang, "再生中の曲を最後まで再生", "Finish Current Track").into(),
+                    shortcut: String::new(),
+                    checked: self.config.sleep_timer_finish_track,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::ToggleSleepFinishTrack,
+                });
+                v.push(MenuEntry {
+                    label: tr(lang, "徐々に音量を下げる（フェードアウト）", "Fade Out Volume").into(),
+                    shortcut: String::new(),
+                    checked: self.config.sleep_timer_fade_out,
+                    has_submenu: false,
+                    enabled: true,
+                    command: MenuCommand::ToggleSleepFadeOut,
+                });
+                if self.sleep_timer.is_some() {
+                    v.push(MenuEntry {
+                        label: String::new(),
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: false,
+                        command: MenuCommand::Separator,
+                    });
+                    v.push(MenuEntry {
+                        label: tr(lang, "スリープタイマーを解除", "Cancel Sleep Timer").into(),
+                        shortcut: String::new(),
+                        checked: false,
+                        has_submenu: false,
+                        enabled: true,
+                        command: MenuCommand::SleepTimerCancel,
+                    });
+                }
+                v
+            }
             SubMenuKind::VideoColor => {
                 let mut v = Vec::new();
                 for &param in VideoColorParam::ALL {
@@ -5284,12 +6555,55 @@ impl App {
             MenuCommand::SubDelayMinus => self.execute_action(Action::SubDelayMinus),
             MenuCommand::SubDelayReset => self.execute_action(Action::SubDelayReset),
             MenuCommand::ToggleLoudnessNorm => self.execute_action(Action::ToggleLoudnessNorm),
+            MenuCommand::ToggleAudioLimiter => {
+                self.config.audio_limiter_enabled = !self.config.audio_limiter_enabled;
+                self.ui.anim.set_toggle_target(24, self.config.audio_limiter_enabled);
+                if let Some(bounds) = self.active_silence_bounds.filter(|b| b.integrated_lufs.is_some()) {
+                    self.apply_track_lufs_from_bounds(bounds);
+                } else if self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                }
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                let lang = self.config.ui_language;
+                let mut msg = if self.config.audio_limiter_enabled {
+                    format!(
+                        "{}: {} ({:.1} dB)",
+                        tr(lang, "爆音抑制リミッター", "Peak Limiter"),
+                        tr(lang, "オン", "On"),
+                        self.config.audio_limiter_ceiling_db
+                    )
+                } else {
+                    format!(
+                        "{}: {}",
+                        tr(lang, "爆音抑制リミッター", "Peak Limiter"),
+                        tr(lang, "オフ", "Off")
+                    )
+                };
+                if self.is_dsp_bypassed() && self.config.audio_limiter_enabled {
+                    msg.push_str(tr(lang, "（ビットパーフェクト／DoP 中はバイパス）", " (bypassed in Bit-Perfect / DoP)"));
+                }
+                self.show_toast(msg);
+                if self.ui.settings.open {
+                    self.draw_settings();
+                }
+            }
             MenuCommand::CopyImage => self.execute_action(Action::CopyImage),
             MenuCommand::ToggleSlideshow => self.execute_action(Action::ToggleSlideshow),
             MenuCommand::SetSpeed(sp) => {
+                if self.is_audio_speed_locked() && (sp - 1.0).abs() > 0.001 {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は再生速度 1.00x 固定です",
+                        "Speed is locked at 1.00x in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(sp);
                 }
+                self.on_playback_speed_changed(sp);
                 self.show_toast(format!("{}: {:.2}x", self.t("再生速度", "Speed"), sp));
                 self.sync_floating_geometry_and_draw();
             }
@@ -5306,13 +6620,56 @@ impl App {
                 self.select_audio_device_by_name(dev_name, true);
             }
             MenuCommand::SetEqPreset(preset) => {
+                self.config.eq_custom_enabled = false;
                 self.config.eq_preset = preset;
-                if let Some(p) = self.player.as_ref() {
-                    p.set_eq_preset(preset);
-                }
+                self.sync_audio_pipeline_live(false, false);
                 self.schedule_config_save();
                 let lang = self.config.ui_language;
-                self.show_toast(format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), preset.label(lang)));
+                let mut msg = format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), preset.label(lang));
+                if self.is_dsp_bypassed() && preset != EqPreset::Flat {
+                    msg.push_str(tr(lang, "（ビットパーフェクト／DoP 中はバイパス）", " (bypassed in Bit-Perfect / DoP)"));
+                }
+                self.show_toast(msg);
+            }
+            MenuCommand::SelectEqCustom => {
+                self.activate_custom_eq_mode();
+                let lang = self.config.ui_language;
+                let mut msg = format!("{}: {}", tr(lang, "イコライザ", "Equalizer"), self.config.active_eq_display_name());
+                if self.is_dsp_bypassed() {
+                    msg.push_str(tr(lang, "（ビットパーフェクト／DoP 中はバイパス）", " (bypassed in Bit-Perfect / DoP)"));
+                }
+                self.show_toast(msg);
+            }
+            MenuCommand::SelectEqProfile(idx) => {
+                self.select_eq_profile_index(idx, true);
+            }
+            MenuCommand::SleepTimerStart(mins) => {
+                self.start_sleep_timer(mins);
+            }
+            MenuCommand::SleepTimerCancel => {
+                self.cancel_sleep_timer(true);
+            }
+            MenuCommand::ToggleSleepFinishTrack => {
+                self.config.sleep_timer_finish_track = !self.config.sleep_timer_finish_track;
+                self.ui.anim.set_toggle_target(22, self.config.sleep_timer_finish_track);
+                self.on_sleep_timer_option_changed();
+                self.schedule_config_save();
+                self.show_toast(if self.config.sleep_timer_finish_track {
+                    self.t("スリープ時: 曲の最後まで再生 オン", "Sleep Timer: Finish Current Track On")
+                } else {
+                    self.t("スリープ時: 曲の最後まで再生 オフ", "Sleep Timer: Finish Current Track Off")
+                });
+            }
+            MenuCommand::ToggleSleepFadeOut => {
+                self.config.sleep_timer_fade_out = !self.config.sleep_timer_fade_out;
+                self.ui.anim.set_toggle_target(23, self.config.sleep_timer_fade_out);
+                self.on_sleep_timer_option_changed();
+                self.schedule_config_save();
+                self.show_toast(if self.config.sleep_timer_fade_out {
+                    self.t("スリープ時: フェードアウト オン", "Sleep Timer: Fade Out On")
+                } else {
+                    self.t("スリープ時: フェードアウト オフ", "Sleep Timer: Fade Out Off")
+                });
             }
             MenuCommand::AdjustVideoColor(param, delta) => {
                 let cur = self.config.video_color_value(param);
@@ -5421,10 +6778,82 @@ impl App {
             WindowCornerStyle::MatchUi => 1.0,
             WindowCornerStyle::Square => 2.0,
         };
+        let bp_i = match self.config.bit_perfect_mode {
+            BitPerfectMode::Off => 0.0,
+            BitPerfectMode::DspBypass => 1.0,
+            BitPerfectMode::Strict => 2.0,
+        };
+        let wbuf_i = match self.config.wasapi_buffer_mode {
+            WasapiBufferMode::Default => 0.0,
+            WasapiBufferMode::Min => 1.0,
+            WasapiBufferMode::Safe50ms => 2.0,
+        };
+        let up_i = match self.config.audio_upsample_mode {
+            AudioUpsampleMode::Off => 0.0,
+            AudioUpsampleMode::IntegerMultiple => 1.0,
+            AudioUpsampleMode::Fixed96k => 2.0,
+            AudioUpsampleMode::Fixed192k => 3.0,
+            AudioUpsampleMode::Fixed384k => 4.0,
+        };
+        let upmax_i = match self.config.audio_upsample_max_rate {
+            AudioUpsampleMaxRate::K96 => 0.0,
+            AudioUpsampleMaxRate::K192 => 1.0,
+            AudioUpsampleMaxRate::K384 => 2.0,
+            AudioUpsampleMaxRate::K768 => 3.0,
+        };
+        let sox_i = match self.config.sox_filter_mode {
+            SoxFilterMode::Standard => 0.0,
+            SoxFilterMode::Chebyshev => 1.0,
+            SoxFilterMode::Ultra33 => 2.0,
+        };
+        let afmt_i = match self.config.audio_output_format {
+            AudioOutputFormat::Auto => 0.0,
+            AudioOutputFormat::Float32 => 1.0,
+            AudioOutputFormat::Int32 => 2.0,
+        };
+        let dsd_i = match self.config.dsd_output_mode {
+            DsdOutputMode::Pcm => 0.0,
+            DsdOutputMode::Dop => 1.0,
+        };
+        let sil_db_i = match self.config.skip_silence_threshold_db {
+            v if v <= -55 => 0.0,
+            v if v <= -45 => 1.0,
+            _ => 2.0,
+        };
+        let sil_ms_i = match self.config.skip_silence_min_ms {
+            v if v <= 200 => 0.0,
+            v if v <= 375 => 1.0,
+            _ => 2.0,
+        };
+        let fade_i = match self.config.sleep_timer_fade_sec {
+            v if v <= 12 => 0.0,
+            v if v <= 22 => 1.0,
+            v if v <= 45 => 2.0,
+            _ => 3.0,
+        };
+        let norm_i = match self.config.effective_loudness_norm_mode() {
+            LoudnessNormMode::Off => 0.0,
+            LoudnessNormMode::TrackLufs => 1.0,
+            LoudnessNormMode::Dynamic => 2.0,
+        };
+        let lufs_i = match self.config.loudness_target_lufs {
+            v if v >= -15 => 0.0,
+            v if v >= -17 => 1.0,
+            v if v >= -20 => 2.0,
+            _ => 3.0,
+        };
+        let lim_db10 = (self.config.audio_limiter_ceiling_db * 10.0).round() as i32;
+        let lim_i = match lim_db10 {
+            v if v >= -7 => 0.0,
+            v if v >= -20 => 1.0,
+            v if v >= -45 => 2.0,
+            _ => 3.0,
+        };
         self.ui.anim.seed_segments(&[
             seek_i, fine_i, vstep_i, vmax_i, end_i, start_i, qual_i, theme_i, glass_i, hide_i,
             ss_i, empty_i, speed_i, sub_i, pos_i, edge_i, vis_i, lang_i, ss_int_i, aqual_i, rg_i,
-            corner_i,
+            corner_i, bp_i, wbuf_i, up_i, upmax_i, sox_i, afmt_i, dsd_i, sil_db_i, sil_ms_i, fade_i,
+            norm_i, lufs_i, lim_i,
         ]);
         self.ui.anim.seed_toggles(&[
             self.config.thumbnail_preview,
@@ -5447,7 +6876,12 @@ impl App {
             self.config.single_instance,
             self.config.auto_check_updates,
             self.config.gapless_audio,
-            self.config.audio_exclusive,
+            self.config.audio_exclusive || self.config.bit_perfect_mode.is_active(),
+            self.config.skip_silence_enabled,
+            self.config.sleep_timer_finish_track,
+            self.config.sleep_timer_fade_out,
+            self.config.audio_limiter_enabled,
+            self.config.separate_mode_playback_state,
         ]);
         self.ui.anim.settings_scroll_y.snap(self.ui.settings.scroll_y);
         self.ui.settings.scroll_target = self.ui.settings.scroll_y;
@@ -5469,13 +6903,17 @@ impl App {
             HitId::ToggleEdgeDblClickSeek => self.config.edge_dblclick_seek,
             HitId::ToggleDynamicTransparency => self.config.dynamic_transparency,
             HitId::ToggleWavySeekbar => self.config.wavy_seekbar,
-            HitId::ToggleLoudnessNorm => self.config.loudness_norm,
             HitId::ToggleProcessLoopback => self.config.process_loopback,
             HitId::ToggleSmtc => self.config.smtc_enabled,
             HitId::ToggleSingleInstance => self.config.single_instance,
             HitId::ToggleAutoCheckUpdates => self.config.auto_check_updates,
             HitId::ToggleGaplessAudio => self.config.gapless_audio,
             HitId::ToggleAudioExclusive => self.config.audio_exclusive,
+            HitId::ToggleSkipSilence => self.config.skip_silence_enabled,
+            HitId::ToggleSleepFinishTrack => self.config.sleep_timer_finish_track,
+            HitId::ToggleSleepFadeOut => self.config.sleep_timer_fade_out,
+            HitId::ToggleAudioLimiter => self.config.audio_limiter_enabled,
+            HitId::ToggleSeparateModeState => self.config.separate_mode_playback_state,
             _ => false,
         }
     }
@@ -5513,9 +6951,11 @@ impl App {
             dev_name.trim().to_string()
         };
         self.config.audio_device = clean.clone();
-        if let Some(p) = self.player.as_ref() {
+        if let Some(p) = self.player.as_mut() {
+            p.reset_audio_fallbacks();
             p.set_audio_device(&clean);
         }
+        self.sync_audio_pipeline_live(true, false);
         self.schedule_config_save();
         if toast {
             if clean != "auto" && self.ui.settings.audio_devices.is_empty() {
@@ -5535,6 +6975,98 @@ impl App {
             };
             self.show_toast(format!("{}: {}", tr(lang, "出力デバイス", "Audio Device"), disp));
         }
+    }
+
+    fn activate_custom_eq_mode(&mut self) {
+        if !self.config.eq_custom_enabled {
+            // Seed custom EQ from current built-in preset if custom EQ is still completely flat
+            if self.config.eq_preset != EqPreset::Flat && self.config.custom_eq.is_effectively_flat() {
+                self.config.custom_eq = EqProfile::from_preset(self.config.eq_preset);
+                self.config.active_eq_profile_idx = None;
+            }
+            self.config.eq_custom_enabled = true;
+        }
+        self.sync_audio_pipeline_live(false, false);
+        self.schedule_config_save();
+    }
+
+    fn select_eq_profile_index(&mut self, idx: usize, toast: bool) {
+        if let Some(prof) = self.config.eq_profiles.get(idx).cloned() {
+            let name = prof.name.clone();
+            self.config.custom_eq = prof;
+            self.config.active_eq_profile_idx = Some(idx);
+            self.config.eq_custom_enabled = true;
+            if self.ui.settings.eq_selected_band >= self.config.custom_eq.bands.len() {
+                self.ui.settings.eq_selected_band = 0;
+            }
+            self.sync_audio_pipeline_live(false, false);
+            self.schedule_config_save();
+            if toast {
+                let lang = self.config.ui_language;
+                let mut msg = format!("{}: {}", tr(lang, "EQ プロファイル", "EQ Profile"), name);
+                if self.is_dsp_bypassed() {
+                    msg.push_str(tr(lang, "（ビットパーフェクト／DoP 中はバイパス）", " (bypassed in Bit-Perfect / DoP)"));
+                }
+                self.show_toast(msg);
+            }
+        }
+    }
+
+    fn ensure_custom_eq_for_edit(&mut self) {
+        if !self.config.eq_custom_enabled {
+            self.config.custom_eq = EqProfile::from_preset(self.config.eq_preset);
+            self.config.active_eq_profile_idx = None;
+            self.config.eq_custom_enabled = true;
+            if self.ui.settings.eq_selected_band >= self.config.custom_eq.bands.len() {
+                self.ui.settings.eq_selected_band = 0;
+            }
+        }
+    }
+
+    fn update_eq_slider_from_pt(&mut self, kind: EqSliderKind, rect: RectF, dx: f32, dy: f32) {
+        self.ensure_custom_eq_for_edit();
+        match kind {
+            EqSliderKind::Preamp => {
+                let frac = ((dx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = -18.0 + frac * 30.0;
+                let snapped = if raw.abs() < 0.35 { 0.0 } else { (raw * 2.0).round() * 0.5 };
+                self.config.custom_eq.auto_preamp = false;
+                self.config.custom_eq.preamp_db = snapped.clamp(-18.0, 12.0);
+            }
+            EqSliderKind::GeqBand(slot) => {
+                let frac = (1.0 - (dy - rect.y) / rect.h.max(1.0)).clamp(0.0, 1.0);
+                let raw = -12.0 + frac * 24.0;
+                let snapped = if raw.abs() < 0.35 { 0.0 } else { (raw * 2.0).round() * 0.5 };
+                self.config.custom_eq.set_geq_band_gain(slot, snapped.clamp(-12.0, 12.0));
+            }
+            EqSliderKind::PeqFreq(bi) => {
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let frac = ((dx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                    b.freq_hz = norm_to_freq(frac);
+                }
+            }
+            EqSliderKind::PeqGain(bi) => {
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let frac = ((dx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                    let raw = -18.0 + frac * 36.0;
+                    b.gain_db = if raw.abs() < 0.35 { 0.0 } else { (raw * 2.0).round() * 0.5 };
+                }
+            }
+            EqSliderKind::PeqQ(bi) => {
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let frac = ((dx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                    b.q = norm_to_q(frac);
+                }
+            }
+        }
+        self.pending_eq_apply_at = Some(Instant::now());
+        self.schedule_config_save();
+        if self.last_settings_draw.elapsed().as_millis() >= 12 {
+            self.draw_settings();
+        } else {
+            self.dirty_settings = true;
+        }
+        self.ensure_anim_timer();
     }
 
     fn update_video_color_from_x(&mut self, param: VideoColorParam, track: RectF, dx: f32) {
@@ -5565,9 +7097,11 @@ impl App {
         let old_idx = Self::settings_tab_index(self.ui.settings.tab);
         let new_idx = Self::settings_tab_index(tab);
         self.ui.settings.tab = tab;
+        self.ui.settings.audio_device_dropdown_open = false;
         self.ui.settings.capturing_action = None;
         self.ui.settings.confirm_reset_all = false;
         self.ui.settings.key_status_msg.clear();
+        self.ui.settings.active_hint = None;
         self.ui.settings.scroll_y = 0.0;
         self.ui.settings.scroll_target = 0.0;
         self.ui.anim.settings_scroll_y.snap(0.0);
@@ -5590,6 +7124,9 @@ impl App {
             || self.ui.settings.dragging_seg.is_some()
             || self.ui.settings.dragging_toggle.is_some()
             || self.ui.settings.dragging_color.is_some()
+            || self.ui.settings.dragging_eq.is_some()
+            || self.ui.settings.dragging_accent_sv
+            || self.ui.settings.dragging_accent_hue
             || self.ui.settings.dragging_cbar.is_some();
         self.ui.settings.dragging_scroll = false;
         self.ui.settings.dragging_tab = false;
@@ -5600,7 +7137,11 @@ impl App {
         self.ui.settings.dragging_seg = None;
         self.ui.settings.dragging_toggle = None;
         self.ui.settings.dragging_color = None;
+        self.ui.settings.dragging_eq = None;
+        self.ui.settings.dragging_accent_sv = false;
+        self.ui.settings.dragging_accent_hue = false;
         self.ui.settings.dragging_cbar = None;
+        self.flush_pending_eq_apply();
         self.ui.anim.settings_tab_press.snap(0.0);
         self.ui.anim.settings_tab_stretch.snap(0.0);
         for p in &mut self.ui.anim.seg_press {
@@ -5625,6 +7166,18 @@ impl App {
         self.close_playlist_panel();
         self.reset_settings_drags(false);
         self.ui.settings.open = true;
+        self.ui.settings.audio_device_dropdown_open = false;
+        self.ui.settings.hover_cursor = None;
+        self.ui.settings.active_hint = None;
+        let (cr, cg, cb) = (
+            self.config.custom_accent_rgb[0] as f32 / 255.0,
+            self.config.custom_accent_rgb[1] as f32 / 255.0,
+            self.config.custom_accent_rgb[2] as f32 / 255.0,
+        );
+        let (ch, cs, _) = rgb_to_hsv(cr, cg, cb);
+        if cs > 0.01 {
+            self.ui.settings.accent_hue = ch;
+        }
         self.ui.settings.cbar_edit_audio = self.in_audio_layout();
         self.ui.settings.capturing_action = None;
         self.ui.settings.selected_key_action = None;
@@ -5635,6 +7188,8 @@ impl App {
         self.ui.settings.update_status = self.ui.update_status.clone();
         self.ui.settings.status_msg.clear();
         self.refresh_audio_devices();
+        self.refresh_audio_signal_path();
+        self.sync_sleep_timer_ui_state();
 
         let tab_idx = Self::settings_tab_index(self.ui.settings.tab);
         self.ui.anim.settings_tab_pos.snap(tab_idx);
@@ -5687,6 +7242,9 @@ impl App {
         }
         self.reset_settings_drags(true);
         self.ui.settings.open = false;
+        self.ui.settings.audio_device_dropdown_open = false;
+        self.ui.settings.hover_cursor = None;
+        self.ui.settings.active_hint = None;
         self.ui.settings.capturing_action = None;
         self.ui.settings.confirm_reset_all = false;
         self.ui.settings.key_status_msg.clear();
@@ -5761,13 +7319,61 @@ impl App {
 
     fn sync_accent_color(&mut self) {
         self.res.album_accent_rgb = self.audio_meta.accent_rgb;
-        self.res.accent_rgb = match self.config.accent_color {
-            AccentColor::Album => self
-                .audio_meta
-                .accent_rgb
-                .unwrap_or_else(|| AccentColor::Blue.base_rgb()),
-            c => c.base_rgb(),
-        };
+        self.res.accent_rgb = self.config.resolved_accent_rgb(self.audio_meta.accent_rgb);
+    }
+
+    fn update_custom_accent_from_hsv(&mut self, h: f32, s: f32, v: f32) {
+        let (r, g, b) = hsv_to_rgb(h, s, v);
+        self.config.accent_color = AccentColor::Custom;
+        self.config.custom_accent_rgb = [
+            (r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (b * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+        self.sync_accent_color();
+        self.schedule_config_save();
+        self.redraw_control_bar_surfaces();
+        if self.ui.playlist_panel.open {
+            self.draw_playlist_panel();
+        }
+        if self.ui.info_panel.open {
+            self.draw_info_panel();
+        }
+        if self.last_settings_draw.elapsed().as_millis() >= 12 {
+            self.draw_settings();
+        } else {
+            self.dirty_settings = true;
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn update_accent_sv_from_pt(&mut self, dx: f32, dy: f32) {
+        let r = self.ui.settings.accent_sv_rect;
+        if r.w < 1.0 || r.h < 1.0 {
+            return;
+        }
+        let sat = ((dx - r.x) / r.w).clamp(0.0, 1.0);
+        let val = (1.0 - (dy - r.y) / r.h).clamp(0.0, 1.0);
+        let hue = self.ui.settings.accent_hue;
+        self.update_custom_accent_from_hsv(hue, sat, val);
+    }
+
+    fn update_accent_hue_from_y(&mut self, dy: f32) {
+        let r = self.ui.settings.accent_hue_rect;
+        if r.h < 1.0 {
+            return;
+        }
+        let hue = (((dy - r.y) / r.h).clamp(0.0, 0.999) * 360.0).rem_euclid(360.0);
+        self.ui.settings.accent_hue = hue;
+        let (cr, cg, cb) = (
+            self.config.custom_accent_rgb[0] as f32 / 255.0,
+            self.config.custom_accent_rgb[1] as f32 / 255.0,
+            self.config.custom_accent_rgb[2] as f32 / 255.0,
+        );
+        let (_, cur_s, cur_v) = rgb_to_hsv(cr, cg, cb);
+        let s = if cur_s < 0.05 { 0.78 } else { cur_s };
+        let v = if cur_v < 0.12 { 0.95 } else { cur_v };
+        self.update_custom_accent_from_hsv(hue, s, v);
     }
 
     fn redraw_control_bar_surfaces(&mut self) {
@@ -5777,6 +7383,205 @@ impl App {
             self.draw_video_canvas(false);
         } else if self.is_loaded() {
             self.draw_bottom_bar();
+        }
+    }
+
+    fn handle_settings_lbutton_down(&mut self, hwnd: HWND, x: i32, y: i32) {
+        if !self.ui.settings.open {
+            return;
+        }
+        let s = dpi_scale_for(hwnd);
+        let dx = x as f32 / s;
+        let dy = y as f32 / s;
+
+        // Close audio device dropdown when clicking outside the dropdown & its trigger,
+        // consuming the click so shifting layout below never triggers an unintended setting.
+        if self.ui.settings.audio_device_dropdown_open {
+            let hit_now = self.ui.settings.hit_test(dx, dy);
+            let in_dd = matches!(
+                hit_now,
+                Some(HitId::AudioDeviceDropdownToggle)
+                    | Some(HitId::AudioDeviceSelect(_))
+                    | Some(HitId::AudioDeviceRefresh)
+            ) || self.ui.settings.audio_device_dropdown_rect.contains(dx, dy);
+            if !in_dd {
+                self.ui.settings.audio_device_dropdown_open = false;
+                self.draw_settings();
+                return;
+            }
+        }
+
+        // 0. Custom Accent HSV Color Picker drag (gate start on clipped hit-test so scrolled-out picker never steals tab bar clicks)
+        if self.ui.settings.accent_picker_open {
+            match self.ui.settings.hit_test(dx, dy) {
+                Some(HitId::AccentPickerSv) if self.ui.settings.accent_sv_rect.w > 1.0 => {
+                    self.ui.settings.dragging_accent_sv = true;
+                    self.update_accent_sv_from_pt(dx, dy);
+                    unsafe { SetCapture(hwnd); }
+                    return;
+                }
+                Some(HitId::AccentPickerHue) if self.ui.settings.accent_hue_rect.w > 1.0 => {
+                    self.ui.settings.dragging_accent_hue = true;
+                    self.update_accent_hue_from_y(dy);
+                    unsafe { SetCapture(hwnd); }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Draggable Settings Tab Bar pill (5 tabs)
+        let tb = self.ui.settings.tab_bar_rect;
+        if tb.w > 1.0 && tb.contains(dx, dy) {
+            let seg_w = ((tb.w - 6.0) / 5.0).max(1.0);
+            let cur_pos = self.ui.anim.settings_tab_pos.value;
+            let pill_x = tb.x + 3.0 + cur_pos * seg_w;
+            let on_active = dx >= pill_x && dx <= pill_x + seg_w;
+            let grab_off = if on_active {
+                dx - (pill_x + seg_w * 0.5)
+            } else {
+                0.0
+            };
+            self.ui.settings.dragging_tab = true;
+            self.ui.settings.tab_drag_grab_off = grab_off;
+            self.ui.settings.tab_drag_pos = cur_pos;
+            self.ui.settings.tab_drag_vel = 0.0;
+            self.ui.settings.tab_drag_down_x = dx;
+            self.ui.settings.tab_drag_last_x = dx;
+            self.ui.settings.tab_drag_last_t = Some(Instant::now());
+            self.ui.settings.tab_drag_on_active = on_active;
+            self.ui.settings.tab_drag_moved = false;
+            if on_active {
+                self.ui.anim.settings_tab_press.set_target(1.0);
+            }
+            unsafe { SetCapture(hwnd); }
+            self.draw_settings();
+            self.ensure_anim_timer();
+            return;
+        }
+
+        // 2. Draggable Segmented Controls
+        if let Some((ri, seg_box, ids)) = self.ui.settings.seg_tracks.iter().find(|(_, r, _)| r.contains(dx, dy)).cloned() {
+            let n = ids.len().max(1);
+            let iw = ((seg_box.w - 4.0) / n as f32).max(1.0);
+            let cur_pos = self.ui.anim.seg_pos.get(ri).map(|sp| sp.value).unwrap_or(0.0);
+            let pill_x = seg_box.x + 2.0 + cur_pos * iw;
+            let on_active = dx >= pill_x && dx <= pill_x + iw;
+            let grab_off = if on_active {
+                dx - (pill_x + iw * 0.5)
+            } else {
+                0.0
+            };
+            self.ui.settings.dragging_seg = Some(SegDragState {
+                row_idx: ri,
+                rect: seg_box,
+                ids,
+                drag_pos: cur_pos,
+                grab_off,
+                down_x: dx,
+                on_active,
+                moved: false,
+            });
+            if on_active {
+                if let Some(sp) = self.ui.anim.seg_press.get_mut(ri) {
+                    sp.set_target(1.0);
+                }
+            }
+            unsafe { SetCapture(hwnd); }
+            self.draw_settings();
+            self.ensure_anim_timer();
+            return;
+        }
+
+        // 3. Draggable iOS 26 Toggle Switches (expand grab area slightly)
+        if let Some((ai, id, sw)) = self.ui.settings.toggle_tracks.iter().find(|(_, _, r)| {
+            RectF::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0).contains(dx, dy)
+        }).cloned() {
+            let cur_t = self.ui.anim.toggle_t.get(ai).map(|v| v.value).unwrap_or(0.0);
+            self.ui.settings.dragging_toggle = Some(ToggleDragState {
+                anim_idx: ai,
+                id,
+                rect: sw,
+                drag_t: cur_t,
+                down_x: dx,
+                moved: false,
+            });
+            if let Some(tp) = self.ui.anim.toggle_press.get_mut(ai) {
+                tp.set_target(1.0);
+            }
+            unsafe { SetCapture(hwnd); }
+            self.draw_settings();
+            self.ensure_anim_timer();
+            return;
+        }
+
+        // 3b. Draggable Video Color Sliders
+        if let Some((param, track)) = self
+            .ui
+            .settings
+            .color_tracks
+            .iter()
+            .find(|(_, r)| r.contains(dx, dy))
+            .copied()
+        {
+            self.ui.settings.dragging_color = Some((param, track));
+            self.update_video_color_from_x(param, track, dx);
+            unsafe { SetCapture(hwnd); }
+            return;
+        }
+
+        // 3c. Draggable EQ Sliders (GEQ vertical faders, Preamp & PEQ horizontal sliders)
+        if let Some((kind, rect)) = self
+            .ui
+            .settings
+            .eq_sliders
+            .iter()
+            .find(|(_, r)| r.contains(dx, dy))
+            .copied()
+        {
+            self.ui.settings.dragging_eq = Some((kind, rect));
+            self.update_eq_slider_from_pt(kind, rect, dx, dy);
+            unsafe { SetCapture(hwnd); }
+            return;
+        }
+
+        if let Some(hit) = self.ui.settings.hit_test(dx, dy) {
+            if let HitId::ControlBarPreviewItem(idx) | HitId::ControlBarTrayItem(idx) = hit {
+                let from_tray = matches!(hit, HitId::ControlBarTrayItem(_));
+                let list = if self.ui.settings.cbar_edit_audio {
+                    &self.config.audio_control_bar_items
+                } else {
+                    &self.config.control_bar_items
+                };
+                if let Some(slot) = list.get(idx) {
+                    self.ui.settings.dragging_cbar = Some(ControlBarDragState {
+                        slot_idx: idx,
+                        item: slot.item,
+                        from_tray,
+                        cursor_x: dx,
+                        cursor_y: dy,
+                        down_x: dx,
+                        down_y: dy,
+                        moved: false,
+                        over_tray: false,
+                        drop_zone: slot.zone,
+                        drop_insert_in_zone: 0,
+                        drop_indicator_x: None,
+                    });
+                    unsafe { SetCapture(hwnd); }
+                    self.draw_settings();
+                    self.ensure_anim_timer();
+                    return;
+                }
+            }
+            self.handle_settings_click(hit, dy, false);
+        } else {
+            self.ui.settings.capturing_action = None;
+            self.ui.settings.confirm_reset_all = false;
+            self.draw_settings();
+            // Allow dragging settings window by header or empty chrome
+            self.drag_hwnd_origin = Some((hwnd, x, y));
+            unsafe { SetCapture(hwnd); }
         }
     }
 
@@ -5881,11 +7686,88 @@ impl App {
                 self.draw_settings();
                 self.ensure_anim_timer();
             }
-            HitId::ToggleLoudnessNorm => {
-                self.config.loudness_norm = !self.config.loudness_norm;
-                self.ui.anim.set_toggle_target(14, self.config.loudness_norm);
-                if let Some(p) = self.player.as_ref() {
-                    p.set_loudness_norm(self.config.loudness_norm);
+            HitId::SetLoudnessNormMode(mode) => {
+                self.config.set_loudness_norm_mode(mode);
+                self.ui.anim.seg_pos[32].set_target(match mode {
+                    LoudnessNormMode::Off => 0.0,
+                    LoudnessNormMode::TrackLufs => 1.0,
+                    LoudnessNormMode::Dynamic => 2.0,
+                });
+                if mode == LoudnessNormMode::TrackLufs {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                } else if let Some(p) = self.player.as_mut() {
+                    p.set_track_lufs_gain_db(None, &self.config);
+                }
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetLoudnessTargetLufs(lufs) => {
+                self.config.loudness_target_lufs = lufs.clamp(-30, -6);
+                self.ui.anim.seg_pos[33].set_target(match lufs {
+                    v if v >= -15 => 0.0,
+                    v if v >= -17 => 1.0,
+                    v if v >= -20 => 2.0,
+                    _ => 3.0,
+                });
+                if let Some(bounds) = self.active_silence_bounds.filter(|b| b.integrated_lufs.is_some()) {
+                    self.apply_track_lufs_from_bounds(bounds);
+                } else if self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleAudioLimiter => {
+                self.config.audio_limiter_enabled = !self.config.audio_limiter_enabled;
+                self.ui.anim.set_toggle_target(24, self.config.audio_limiter_enabled);
+                if let Some(bounds) = self.active_silence_bounds.filter(|b| b.integrated_lufs.is_some()) {
+                    self.apply_track_lufs_from_bounds(bounds);
+                } else if self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                }
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioLimiterCeiling(db10) => {
+                self.config.audio_limiter_ceiling_db = (db10 as f32 / 10.0).clamp(-12.0, -0.1);
+                self.ui.anim.seg_pos[34].set_target(match db10 {
+                    v if v >= -7 => 0.0,
+                    v if v >= -20 => 1.0,
+                    v if v >= -45 => 2.0,
+                    _ => 3.0,
+                });
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleSeparateModeState => {
+                self.config.separate_mode_playback_state = !self.config.separate_mode_playback_state;
+                self.ui.anim.set_toggle_target(25, self.config.separate_mode_playback_state);
+                if self.config.separate_mode_playback_state {
+                    let is_aud = self.last_active_media_mode.unwrap_or_else(|| self.in_audio_layout());
+                    let prev_slot = if is_aud {
+                        self.config.audio_mode_state
+                    } else {
+                        self.config.video_mode_state
+                    };
+                    let snap = self.capture_mode_playback_state(prev_slot);
+                    if is_aud {
+                        self.config.audio_mode_state = Some(snap);
+                    } else {
+                        self.config.video_mode_state = Some(snap);
+                    }
                 }
                 self.schedule_config_save();
                 self.draw_settings();
@@ -5897,9 +7779,10 @@ impl App {
                     AudioQualityProfile::Standard => 0.0,
                     AudioQualityProfile::HighPrecision => 1.0,
                 });
-                if let Some(p) = self.player.as_ref() {
-                    p.set_audio_quality(prof);
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
                 }
+                self.sync_audio_pipeline_live(true, false);
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
@@ -5907,9 +7790,103 @@ impl App {
             HitId::ToggleGaplessAudio => {
                 self.config.gapless_audio = !self.config.gapless_audio;
                 self.ui.anim.set_toggle_target(19, self.config.gapless_audio);
-                if let Some(p) = self.player.as_ref() {
-                    p.set_gapless_audio(self.config.gapless_audio);
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleSkipSilence => {
+                self.config.skip_silence_enabled = !self.config.skip_silence_enabled;
+                self.ui.anim.set_toggle_target(21, self.config.skip_silence_enabled);
+                if self.config.skip_silence_enabled {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                } else {
+                    if let Some(b) = self.active_silence_bounds.as_mut() {
+                        b.trim_start = None;
+                        b.trim_end = None;
+                    }
+                    self.silence_head_applied = false;
+                    self.silence_tail_suppressed = false;
+                    self.silence_tail_triggered = false;
                 }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSkipSilenceThreshold(db) => {
+                self.config.skip_silence_threshold_db = db.clamp(-70, -25);
+                self.ui.anim.seg_pos[29].set_target(match db {
+                    v if v <= -55 => 0.0,
+                    v if v <= -45 => 1.0,
+                    _ => 2.0,
+                });
+                if self.config.skip_silence_enabled {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSkipSilenceMinMs(ms) => {
+                self.config.skip_silence_min_ms = ms.clamp(100, 2000);
+                self.ui.anim.seg_pos[30].set_target(match ms {
+                    v if v <= 200 => 0.0,
+                    v if v <= 375 => 1.0,
+                    _ => 2.0,
+                });
+                if self.config.skip_silence_enabled {
+                    if let Some(cur) = self.playlist.current().cloned() {
+                        self.request_silence_analysis_for_current(&cur);
+                    }
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SleepTimerStart(mins) => {
+                self.start_sleep_timer(mins);
+            }
+            HitId::SleepTimerAdjustMin(delta) => {
+                let next = (self.config.sleep_timer_last_min as i32 + delta).clamp(1, 480) as u32;
+                self.config.sleep_timer_last_min = next;
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::SleepTimerStartCustom => {
+                let mins = self.config.sleep_timer_last_min;
+                self.start_sleep_timer(mins);
+            }
+            HitId::SleepTimerCancel => {
+                self.cancel_sleep_timer(true);
+            }
+            HitId::ToggleSleepFinishTrack => {
+                self.config.sleep_timer_finish_track = !self.config.sleep_timer_finish_track;
+                self.ui.anim.set_toggle_target(22, self.config.sleep_timer_finish_track);
+                self.on_sleep_timer_option_changed();
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleSleepFadeOut => {
+                self.config.sleep_timer_fade_out = !self.config.sleep_timer_fade_out;
+                self.ui.anim.set_toggle_target(23, self.config.sleep_timer_fade_out);
+                self.on_sleep_timer_option_changed();
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSleepFadeSec(sec) => {
+                self.config.sleep_timer_fade_sec = sec.clamp(5, 120);
+                self.ui.anim.seg_pos[31].set_target(match sec {
+                    v if v <= 12 => 0.0,
+                    v if v <= 22 => 1.0,
+                    v if v <= 45 => 2.0,
+                    _ => 3.0,
+                });
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
@@ -5921,9 +7898,7 @@ impl App {
                     ReplayGainMode::Track => 1.0,
                     ReplayGainMode::Album => 2.0,
                 });
-                if let Some(p) = self.player.as_ref() {
-                    p.set_replaygain(mode);
-                }
+                self.sync_audio_pipeline_live(false, false);
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
@@ -5931,48 +7906,336 @@ impl App {
             HitId::ToggleAudioExclusive => {
                 self.config.audio_exclusive = !self.config.audio_exclusive;
                 self.ui.anim.set_toggle_target(20, self.config.audio_exclusive);
-                if let Some(p) = self.player.as_ref() {
-                    p.set_audio_exclusive(self.config.audio_exclusive);
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
                 }
+                self.sync_audio_pipeline_live(true, false);
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
             }
-            HitId::AudioDevicePrev | HitId::AudioDeviceNext => {
-                if self.ui.settings.audio_devices.is_empty() {
+            HitId::SetBitPerfectMode(mode) => {
+                self.config.bit_perfect_mode = mode;
+                self.ui.anim.seg_pos[22].set_target(match mode {
+                    BitPerfectMode::Off => 0.0,
+                    BitPerfectMode::DspBypass => 1.0,
+                    BitPerfectMode::Strict => 2.0,
+                });
+                self.ui
+                    .anim
+                    .set_toggle_target(20, self.config.audio_exclusive || mode.is_active());
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, true);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetWasapiBufferMode(mode) => {
+                self.config.wasapi_buffer_mode = mode;
+                self.ui.anim.seg_pos[23].set_target(match mode {
+                    WasapiBufferMode::Default => 0.0,
+                    WasapiBufferMode::Min => 1.0,
+                    WasapiBufferMode::Safe50ms => 2.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioUpsampleMode(mode) => {
+                self.config.audio_upsample_mode = mode;
+                self.ui.anim.seg_pos[24].set_target(match mode {
+                    AudioUpsampleMode::Off => 0.0,
+                    AudioUpsampleMode::IntegerMultiple => 1.0,
+                    AudioUpsampleMode::Fixed96k => 2.0,
+                    AudioUpsampleMode::Fixed192k => 3.0,
+                    AudioUpsampleMode::Fixed384k => 4.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioUpsampleMaxRate(rate) => {
+                self.config.audio_upsample_max_rate = rate;
+                self.ui.anim.seg_pos[25].set_target(match rate {
+                    AudioUpsampleMaxRate::K96 => 0.0,
+                    AudioUpsampleMaxRate::K192 => 1.0,
+                    AudioUpsampleMaxRate::K384 => 2.0,
+                    AudioUpsampleMaxRate::K768 => 3.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetSoxFilterMode(mode) => {
+                self.config.sox_filter_mode = mode;
+                self.ui.anim.seg_pos[26].set_target(match mode {
+                    SoxFilterMode::Standard => 0.0,
+                    SoxFilterMode::Chebyshev => 1.0,
+                    SoxFilterMode::Ultra33 => 2.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetAudioOutputFormat(fmt) => {
+                self.config.audio_output_format = fmt;
+                self.ui.anim.seg_pos[27].set_target(match fmt {
+                    AudioOutputFormat::Auto => 0.0,
+                    AudioOutputFormat::Float32 => 1.0,
+                    AudioOutputFormat::Int32 => 2.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, false);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetDsdOutputMode(mode) => {
+                self.config.dsd_output_mode = mode;
+                self.ui.anim.seg_pos[28].set_target(match mode {
+                    DsdOutputMode::Pcm => 0.0,
+                    DsdOutputMode::Dop => 1.0,
+                });
+                if let Some(p) = self.player.as_mut() {
+                    p.reset_audio_fallbacks();
+                }
+                self.sync_audio_pipeline_live(true, true);
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::AudioDeviceDropdownToggle => {
+                let next = !self.ui.settings.audio_device_dropdown_open;
+                if next {
                     self.refresh_audio_devices();
+                    self.ui.settings.audio_device_dropdown_scroll = 0.0;
                 }
-                let devs = &self.ui.settings.audio_devices;
-                if !devs.is_empty() {
-                    let cur = if self.config.audio_device.trim().is_empty() {
-                        "auto"
-                    } else {
-                        self.config.audio_device.trim()
-                    };
-                    let idx = devs.iter().position(|d| d.name == cur).unwrap_or(0);
-                    let next_idx = if matches!(hit, HitId::AudioDeviceNext) {
-                        (idx + 1) % devs.len()
-                    } else if idx == 0 {
-                        devs.len() - 1
-                    } else {
-                        idx - 1
-                    };
-                    let chosen = devs[next_idx].name.clone();
-                    self.select_audio_device_by_name(chosen, false);
-                    self.draw_settings();
-                }
+                self.ui.settings.audio_device_dropdown_open = next;
+                self.draw_settings();
+            }
+            HitId::AudioDeviceSelect(sel_id) => {
+                let chosen = if sel_id == 0 {
+                    "auto".to_string()
+                } else {
+                    self.ui
+                        .settings
+                        .audio_devices
+                        .get(sel_id - 1)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "auto".to_string())
+                };
+                self.ui.settings.audio_device_dropdown_open = false;
+                self.select_audio_device_by_name(chosen, false);
+                self.draw_settings();
             }
             HitId::AudioDeviceRefresh => {
                 self.refresh_audio_devices();
                 self.draw_settings();
             }
             HitId::SetEqPreset(preset) => {
+                self.config.eq_custom_enabled = false;
                 self.config.eq_preset = preset;
-                if let Some(p) = self.player.as_ref() {
-                    p.set_eq_preset(preset);
-                }
+                self.ui.settings.eq_status_msg.clear();
+                self.sync_audio_pipeline_live(false, false);
                 self.schedule_config_save();
                 self.draw_settings();
+            }
+            HitId::SetEqCustom => {
+                self.ui.settings.eq_status_msg.clear();
+                self.activate_custom_eq_mode();
+                self.draw_settings();
+            }
+            HitId::EqEditorTab(mode) => {
+                self.ui.settings.eq_editor_mode = mode;
+                if mode == EqEditorMode::Parametric
+                    && self.ui.settings.eq_selected_band >= self.config.custom_eq.bands.len()
+                {
+                    self.ui.settings.eq_selected_band = 0;
+                }
+                self.draw_settings();
+            }
+            HitId::EqProfilePrev | HitId::EqProfileNext => {
+                let len = self.config.eq_profiles.len();
+                if len > 0 {
+                    let next_idx = match self.config.active_eq_profile_idx {
+                        Some(cur) => {
+                            if matches!(hit, HitId::EqProfileNext) {
+                                (cur + 1) % len
+                            } else if cur == 0 {
+                                len - 1
+                            } else {
+                                cur - 1
+                            }
+                        }
+                        None => 0,
+                    };
+                    self.select_eq_profile_index(next_idx, false);
+                    self.draw_settings();
+                } else {
+                    self.ui.settings.eq_status_msg = self
+                        .t("保存済みプロファイルがありません（保存または読込を行ってください）", "No saved profiles yet (click Save or Import)")
+                        .into();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqProfileSave => {
+                self.ensure_custom_eq_for_edit();
+                let mut prof = self.config.custom_eq.clone();
+                if prof.name.trim().is_empty() || prof.name == "Custom" {
+                    prof.name = format!("Custom {}", self.config.eq_profiles.len() + 1);
+                }
+                let saved_name = prof.name.clone();
+                let idx = self.config.add_or_replace_eq_profile(prof);
+                self.config.custom_eq.name = saved_name.clone();
+                self.config.active_eq_profile_idx = Some(idx);
+                self.ui.settings.eq_status_msg = format!(
+                    "{}: {}",
+                    self.t("プロファイルを保存しました", "Saved EQ profile"),
+                    saved_name
+                );
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::EqProfileImport => {
+                self.request_dialog(PendingDialog::ImportEqProfile);
+            }
+            HitId::EqProfileExport => {
+                self.request_dialog(PendingDialog::ExportEqProfile);
+            }
+            HitId::EqProfileDelete => {
+                if let Some(idx) = self.config.active_eq_profile_idx {
+                    if idx < self.config.eq_profiles.len() {
+                        let removed = self.config.eq_profiles.remove(idx);
+                        self.config.active_eq_profile_idx = None;
+                        self.ui.settings.eq_status_msg = format!(
+                            "{}: {}",
+                            self.t("プロファイルを削除しました", "Deleted EQ profile"),
+                            removed.name
+                        );
+                        self.schedule_config_save();
+                        self.draw_settings();
+                    }
+                }
+            }
+            HitId::EqProfileReset => {
+                self.config.custom_eq.reset_flat();
+                self.config.eq_custom_enabled = true;
+                self.config.active_eq_profile_idx = None;
+                self.ui.settings.eq_selected_band = 0;
+                self.ui.settings.eq_status_msg = self.t("カスタム EQ をフラットに戻しました", "Custom EQ reset to flat").into();
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::EqToggleAutoPreamp => {
+                self.ensure_custom_eq_for_edit();
+                self.config.custom_eq.auto_preamp = !self.config.custom_eq.auto_preamp;
+                self.sync_audio_pipeline_live(false, false);
+                self.schedule_config_save();
+                self.draw_settings();
+            }
+            HitId::EqBandSelect(bi) => {
+                let len = if self.config.eq_custom_enabled {
+                    self.config.custom_eq.bands.len()
+                } else {
+                    EqProfile::from_preset(self.config.eq_preset).bands.len()
+                };
+                if bi < len {
+                    self.ui.settings.eq_selected_band = bi;
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandAdd => {
+                self.ensure_custom_eq_for_edit();
+                if self.config.custom_eq.bands.len() < EQ_MAX_BANDS {
+                    self.config.custom_eq.bands.push(EqBand::peaking(1000.0, 0.0, 1.41));
+                    self.ui.settings.eq_selected_band = self.config.custom_eq.bands.len() - 1;
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandRemove => {
+                self.ensure_custom_eq_for_edit();
+                let len = self.config.custom_eq.bands.len();
+                if len > 1 {
+                    let idx = self.ui.settings.eq_selected_band.min(len - 1);
+                    self.config.custom_eq.bands.remove(idx);
+                    self.ui.settings.eq_selected_band = idx.min(self.config.custom_eq.bands.len() - 1);
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandToggleEnabled(bi) => {
+                self.ensure_custom_eq_for_edit();
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    b.enabled = !b.enabled;
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandSetType(bi, ft) => {
+                self.ensure_custom_eq_for_edit();
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    b.filter_type = ft;
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandStepFreq(bi, dir) => {
+                self.ensure_custom_eq_for_edit();
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let factor = if dir > 0 { 1.06_f32 } else { 1.0 / 1.06_f32 };
+                    let next = (b.freq_hz * factor).clamp(20.0, 20_000.0);
+                    b.freq_hz = if next < 100.0 { next.round() } else { (next / 5.0).round() * 5.0 };
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandStepGain(bi, dir) => {
+                self.ensure_custom_eq_for_edit();
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let next = (b.gain_db + dir as f32 * 0.5).clamp(-18.0, 18.0);
+                    b.gain_db = (next * 2.0).round() * 0.5;
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
+            }
+            HitId::EqBandStepQ(bi, dir) => {
+                self.ensure_custom_eq_for_edit();
+                if let Some(b) = self.config.custom_eq.bands.get_mut(bi) {
+                    let factor = if dir > 0 { 1.12_f32 } else { 1.0 / 1.12_f32 };
+                    b.q = ((b.q * factor).clamp(0.10, 18.0) * 100.0).round() / 100.0;
+                    self.sync_audio_pipeline_live(false, false);
+                    self.schedule_config_save();
+                    self.draw_settings();
+                }
             }
             HitId::VideoColorStep(param, delta) => {
                 let cur = self.config.video_color_value(param);
@@ -6076,7 +8339,26 @@ impl App {
                 self.ensure_anim_timer();
             }
             HitId::SetAccentColor(ac) => {
-                self.config.accent_color = ac;
+                if ac == AccentColor::Custom {
+                    if self.config.accent_color == AccentColor::Custom {
+                        self.ui.settings.accent_picker_open = !self.ui.settings.accent_picker_open;
+                    } else {
+                        self.config.accent_color = AccentColor::Custom;
+                        self.ui.settings.accent_picker_open = true;
+                        let (cr, cg, cb) = (
+                            self.config.custom_accent_rgb[0] as f32 / 255.0,
+                            self.config.custom_accent_rgb[1] as f32 / 255.0,
+                            self.config.custom_accent_rgb[2] as f32 / 255.0,
+                        );
+                        let (ch, cs, _) = rgb_to_hsv(cr, cg, cb);
+                        if cs > 0.01 {
+                            self.ui.settings.accent_hue = ch;
+                        }
+                    }
+                } else {
+                    self.config.accent_color = ac;
+                    self.ui.settings.accent_picker_open = false;
+                }
                 self.sync_accent_color();
                 self.schedule_config_save();
                 self.redraw_control_bar_surfaces();
@@ -6089,6 +8371,7 @@ impl App {
                 self.draw_settings();
                 self.ensure_anim_timer();
             }
+            HitId::AccentPickerSv | HitId::AccentPickerHue => {}
             HitId::ControlBarEditMode(is_audio) => {
                 self.ui.settings.cbar_edit_audio = is_audio;
                 self.ui.settings.dragging_cbar = None;
@@ -6159,8 +8442,27 @@ impl App {
                 });
                 let want_loop = act == EndAction::LoopOne;
                 self.config.loop_file = want_loop;
-                if let Some(p) = self.player.as_mut() {
-                    p.set_loop(want_loop);
+                let waiting_sleep = self
+                    .sleep_timer
+                    .as_ref()
+                    .map(|s| s.waiting_track_end)
+                    .unwrap_or(false);
+                if waiting_sleep && want_loop {
+                    if let Some(st) = self.sleep_timer.as_mut() {
+                        st.loop_one_overridden = true;
+                    }
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_loop(false);
+                    }
+                } else {
+                    if waiting_sleep {
+                        if let Some(st) = self.sleep_timer.as_mut() {
+                            st.loop_one_overridden = false;
+                        }
+                    }
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_loop(want_loop);
+                    }
                 }
                 self.schedule_config_save();
                 self.draw_settings();
@@ -6496,6 +8798,7 @@ impl App {
                 }
             }
             HitId::SettingsOpenConfigFile => {
+                self.sync_active_playback_state_to_config();
                 self.save_config_now();
                 if !file_assoc::open_config_file_in_shell(&self.config_path) {
                     self.ui.settings.status_msg = self.t("設定ファイルを開けませんでした", "Could not open config file").into();
@@ -6673,12 +8976,20 @@ impl App {
                 }
             }
             HitId::BtnSpeed => {
+                if self.is_audio_speed_locked() {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は再生速度 1.00x 固定です",
+                        "Speed is locked at 1.00x in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 let presets = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                 let cur = self.playback().speed;
                 let next = presets.iter().copied().find(|&p| p > cur + 0.05).unwrap_or(presets[0]);
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(next);
                 }
+                self.on_playback_speed_changed(next);
                 self.show_toast(format!("{}: {:.2}x", self.t("再生速度", "Speed"), next));
                 self.sync_floating_geometry_and_draw();
             }
@@ -6699,6 +9010,13 @@ impl App {
                 unsafe { SetCapture(capture_hwnd); }
             }
             HitId::VolumeBar => {
+                if self.is_audio_volume_locked() {
+                    self.show_toast(self.t(
+                        "厳密ビットパーフェクト／DoP 中は音量 100% 固定です（DAC側で調整してください）",
+                        "Volume is locked at 100% in Strict Bit-Perfect / DoP mode",
+                    ));
+                    return;
+                }
                 self.ui.dragging_volume = true;
                 self.volume_to_point(x_dip, y_dip);
                 unsafe { SetCapture(capture_hwnd); }
@@ -6721,6 +9039,7 @@ impl App {
             ((x_dip - r.x) / r.w).clamp(0.0, 1.0) as f64
         };
         let target = frac * dur;
+        self.mark_manual_seek(Some(target));
         if let Some(p) = self.player.as_mut() {
             p.state.time_pos = target;
             p.seek_absolute(target);
@@ -6733,6 +9052,9 @@ impl App {
     }
 
     fn volume_to_point(&mut self, x_dip: f32, y_dip: f32) {
+        if self.is_audio_volume_locked() {
+            return;
+        }
         let r = self.ui.volume_bar_rect;
         let frac = if r.h > r.w {
             if r.h <= 1.0 { return; }
@@ -6750,6 +9072,7 @@ impl App {
         }
         self.ui.anim.vol_display.snap(vol as f32);
         self.schedule_config_save();
+        self.update_vis_timer();
         self.show_toast(format!("{}: {}%", self.t("音量", "Volume"), vol as i32));
         if self.in_audio_layout() {
             self.draw_main_window();
@@ -6861,8 +9184,11 @@ impl App {
             }
             WheelAction::Seek => {
                 let st = self.config.seek_step_sec;
+                let delta = steps * st;
+                let est = self.player.as_ref().map(|p| (p.state.time_pos + delta).max(0.0));
+                self.mark_manual_seek(est);
                 if let Some(p) = self.player.as_mut() {
-                    p.seek_relative(steps * st);
+                    p.seek_relative(delta);
                 }
                 let unit = self.t("秒", "s");
                 self.show_toast(if steps > 0.0 { format!("+{}{}", st as i32, unit) } else { format!("-{}{}", st as i32, unit) });
@@ -7063,6 +9389,47 @@ impl App {
                             (p.state.media_kind, w, h)
                         })
                         .unwrap_or((MediaKind::Video, 0, 0));
+                    if let Some(rb) = self.preload_mode_rollback.take() {
+                        if rb.expected_kind != kind && kind != MediaKind::Image {
+                            let actual_is_audio = kind == MediaKind::Audio;
+                            self.last_active_media_mode = Some(actual_is_audio);
+                            if self.config.separate_mode_playback_state {
+                                self.config.audio_mode_state = rb.prev_audio_state;
+                                self.config.video_mode_state = rb.prev_video_state;
+                                if rb.prev_mode == Some(actual_is_audio) {
+                                    // False mode transition (e.g. audio-only .mp4 loaded while in audio mode): restore exact prior state
+                                    self.apply_mode_playback_state(rb.prev_active_snap);
+                                } else {
+                                    // Real mode transition from prev_mode -> actual_is_audio: save uncontaminated prior state & apply target
+                                    if let Some(prev_is_audio) = rb.prev_mode {
+                                        if prev_is_audio {
+                                            self.config.audio_mode_state = Some(rb.prev_active_snap);
+                                        } else {
+                                            self.config.video_mode_state = Some(rb.prev_active_snap);
+                                        }
+                                    }
+                                    let target_opt = if actual_is_audio {
+                                        self.config.audio_mode_state
+                                    } else {
+                                        self.config.video_mode_state
+                                    };
+                                    if let Some(target_st) = target_opt {
+                                        self.apply_mode_playback_state(target_st);
+                                    } else if actual_is_audio {
+                                        self.config.audio_mode_state = Some(rb.prev_active_snap);
+                                    } else {
+                                        self.config.video_mode_state = Some(rb.prev_active_snap);
+                                    }
+                                }
+                                self.schedule_config_save();
+                            }
+                            if kind == MediaKind::Audio && self.config.skip_silence_enabled {
+                                if let Some(cur) = self.playlist.current().cloned() {
+                                    self.request_silence_analysis_for_current(&cur);
+                                }
+                            }
+                        }
+                    }
                     if kind == MediaKind::Audio && self.audio_meta.title.is_empty() {
                         if let Some(p) = self.playlist.current().cloned() {
                             self.meta_generation += 1;
@@ -7084,7 +9451,39 @@ impl App {
                         }
                     }
                     self.update_vis_timer();
+                    self.sync_audio_pipeline_live(true, true);
+                    self.try_apply_leading_silence_skip();
+                    if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
+                        self.dirty_settings = true;
+                    }
                     self.refresh_media_info_if_open();
+                }
+                PlayerNotification::AudioReconfig => {
+                    self.sync_audio_pipeline_live(true, true);
+                    if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
+                        self.dirty_settings = true;
+                    }
+                    need_bar_redraw = true;
+                }
+                PlayerNotification::DopFallback => {
+                    self.sync_audio_pipeline_live(true, false);
+                    self.show_toast(self.t(
+                        "DoP 出力に非対応または排他取得失敗のため PCM 変換へフォールバックしました",
+                        "DoP passthrough unavailable; fell back to PCM conversion",
+                    ));
+                    if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
+                        self.dirty_settings = true;
+                    }
+                }
+                PlayerNotification::UpsampleFallback => {
+                    self.sync_audio_pipeline_live(true, false);
+                    self.show_toast(self.t(
+                        "指定レートに非対応のためネイティブ周波数へ復帰しました",
+                        "Selected sample rate unsupported by device; fell back to native rate",
+                    ));
+                    if self.ui.settings.open && self.ui.settings.tab == SettingsTab::Audio {
+                        self.dirty_settings = true;
+                    }
                 }
                 PlayerNotification::VideoReconfig => {
                     let (eff_w, eff_h) = self
@@ -7108,6 +9507,29 @@ impl App {
                     need_bar_redraw = true;
                 }
                 PlayerNotification::TimeChanged => {
+                    if self.config.skip_silence_enabled && !self.silence_tail_suppressed {
+                        if let Some(te) = self.active_silence_bounds.and_then(|b| b.trim_end) {
+                            if let Some(p) = self.player.as_ref() {
+                                if p.state.loaded && p.state.media_kind == MediaKind::Audio {
+                                    if self.silence_tail_triggered {
+                                        // Re-arm only after async seek actually moves playback well before trim_end
+                                        if p.state.time_pos < te - 0.50 {
+                                            self.silence_tail_triggered = false;
+                                        }
+                                    } else if !p.state.paused
+                                        && !p.state.eof_reached
+                                        && p.state.time_pos >= te
+                                    {
+                                        self.silence_tail_triggered = true;
+                                        if self.handle_track_end_or_tail_skip(true) {
+                                            need_bar_redraw = true;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if self.in_audio_layout() || self.ui.overlay_visible {
                         // Throttle high-frequency time-pos ticks to max ~16Hz unless displayed second changed
                         let cur_sec = self.player.as_ref().map(|p| p.state.time_pos.floor() as i64).unwrap_or(0);
@@ -7125,22 +9547,13 @@ impl App {
                             vol_updated = true;
                         }
                     }
+                    self.update_vis_timer();
                     if self.in_audio_layout() || self.ui.overlay_visible {
                         need_bar_redraw = true;
                     }
                 }
                 PlayerNotification::EndOfFile => {
-                    self.update_vis_timer();
-                    if self.config.loop_mode == LoopMode::All {
-                        if self.playlist.items.len() > 1 {
-                            self.next_file();
-                        } else if let Some(p) = self.player.as_mut() {
-                            p.restart_from_start();
-                        }
-                    } else if self.config.end_action == EndAction::NextFile && self.playlist.has_next() {
-                        self.next_file();
-                    } else {
-                        self.wake_overlay();
+                    if self.handle_track_end_or_tail_skip(false) {
                         need_bar_redraw = true;
                     }
                 }
@@ -7193,13 +9606,7 @@ impl App {
                 }
             }
         }
-        if let Some(p) = self.player.as_ref() {
-            if self.config.remember_volume {
-                self.config.volume = p.state.volume;
-                self.config.muted = p.state.muted;
-            }
-            self.config.loop_file = p.state.loop_file;
-        }
+        self.sync_active_playback_state_to_config();
         self.save_config_now();
     }
 
@@ -7333,6 +9740,13 @@ impl App {
         if let Some(th) = self.thumbs.as_ref() {
             th.begin_shutdown();
         }
+        if let Some(sw) = self.silence_worker.as_ref() {
+            sw.begin_shutdown();
+        }
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_SLEEP_TICK);
+        }
+        self.sleep_timer = None;
         // Free libmpv render context strictly before invalidating shared D3D11/DComp surfaces
         self.player.take();
         self.invalidate_all_gpu_surfaces();
@@ -7346,6 +9760,9 @@ impl App {
         }
         if let Some(mut th) = self.thumbs.take() {
             th.shutdown_bounded(120);
+        }
+        if let Some(mut sw) = self.silence_worker.take() {
+            sw.shutdown_bounded(120);
         }
     }
 
@@ -8132,11 +10549,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let step = a.config.edge_seek_sec;
                         let unit = a.t("秒", "s");
                         if fx < 0.25 {
+                            let est = a.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
+                            a.mark_manual_seek(est);
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(-step);
                             }
                             a.show_toast(format!("-{}{}", step.round() as i32, unit));
                         } else if fx > 0.75 {
+                            let est = a.player.as_ref().map(|p| p.state.time_pos + step);
+                            a.mark_manual_seek(est);
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(step);
                             }
@@ -8164,12 +10585,16 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let step = a.config.edge_seek_sec;
                     let unit = a.t("秒", "s");
                     if fx < 0.25 {
+                        let est = a.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
+                        a.mark_manual_seek(est);
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(-step);
                         }
                         a.show_toast(format!("-{}{}", step.round() as i32, unit));
                         return;
                     } else if fx > 0.75 {
+                        let est = a.player.as_ref().map(|p| p.state.time_pos + step);
+                        a.mark_manual_seek(est);
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(step);
                         }
@@ -8380,6 +10805,23 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             return LRESULT(0);
         }
+        WM_APP_SILENCE_READY => {
+            with_app(|a| {
+                let res = a.silence_worker.as_ref().and_then(|sw| sw.take_result());
+                if let Some(r) = res {
+                    if r.generation == a.silence_generation {
+                        a.active_silence_bounds = Some(r.bounds);
+                        if a.config.skip_silence_enabled {
+                            a.try_apply_leading_silence_skip();
+                        }
+                        if a.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs {
+                            a.apply_track_lufs_from_bounds(r.bounds);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_META_READY => {
             with_app(|a| {
                 let item = a.meta_worker.as_ref().and_then(|mw| mw.take_result());
@@ -8461,6 +10903,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     PendingDialog::ExportConfig => {
                         if let Some(dest) = dialogs::save_config_dialog(owner, lang) {
                             with_app(|a| {
+                                a.sync_active_playback_state_to_config();
                                 match a.config.export_to_path(&dest) {
                                     Ok(()) => {
                                         a.ui.settings.status_msg = a.t("設定をエクスポートしました。", "Settings exported successfully.").into();
@@ -8499,6 +10942,61 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                         a.draw_settings();
                                     }
                                 }
+                            });
+                        }
+                    }
+                    PendingDialog::ImportEqProfile => {
+                        if let Some(src) = dialogs::open_eq_profile_dialog(owner, lang) {
+                            with_app(|a| {
+                                match import_profiles_from_path(&src) {
+                                    Ok(profs) => {
+                                        let count = profs.len();
+                                        let mut last_idx = None;
+                                        for p in profs {
+                                            last_idx = Some(a.config.add_or_replace_eq_profile(p));
+                                        }
+                                        if let Some(idx) = last_idx {
+                                            let is_peq = !a.config.eq_profiles[idx].bands.is_empty();
+                                            a.select_eq_profile_index(idx, true);
+                                            if is_peq {
+                                                a.ui.settings.eq_editor_mode = EqEditorMode::Parametric;
+                                            }
+                                            a.ui.settings.eq_status_msg = if is_en(lang) {
+                                                format!("Imported {} EQ profile(s): {}", count, a.config.custom_eq.name)
+                                            } else {
+                                                format!("{} 件の EQ プロファイルを読み込みました: {}", count, a.config.custom_eq.name)
+                                            };
+                                        }
+                                        a.save_config_now();
+                                        a.draw_settings();
+                                    }
+                                    Err(e) => {
+                                        a.ui.settings.eq_status_msg = format!("{}: {}", a.t("EQ 読込失敗", "EQ import failed"), e);
+                                        a.draw_settings();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    PendingDialog::ExportEqProfile => {
+                        let suggested = with_app(|a| a.config.active_eq_display_name())
+                            .unwrap_or_else(|| "custom-eq".into());
+                        if let Some(dest) = dialogs::save_eq_profile_dialog(owner, lang, &suggested) {
+                            with_app(|a| {
+                                let prof = if a.config.eq_custom_enabled {
+                                    a.config.custom_eq.clone()
+                                } else {
+                                    EqProfile::from_preset(a.config.eq_preset)
+                                };
+                                match prof.export_to_path(&dest) {
+                                    Ok(()) => {
+                                        a.ui.settings.eq_status_msg = a.t("EQ プロファイルを書き出しました", "EQ profile exported").into();
+                                    }
+                                    Err(e) => {
+                                        a.ui.settings.eq_status_msg = format!("{}: {}", a.t("EQ 書出失敗", "EQ export failed"), e);
+                                    }
+                                }
+                                a.draw_settings();
                             });
                         }
                     }
@@ -8551,6 +11049,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         }
                     });
                 }
+                TIMER_SLEEP_TICK => {
+                    with_app(|a| a.on_sleep_timer_tick());
+                }
                 TIMER_VSR_DEBOUNCE => {
                     let _ = KillTimer(hwnd, TIMER_VSR_DEBOUNCE);
                     with_app(|a| {
@@ -8560,7 +11061,10 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     });
                 }
                 TIMER_SAVE_CONFIG => {
-                    with_app(|a| a.save_config_now());
+                    with_app(|a| {
+                        a.sync_active_playback_state_to_config();
+                        a.save_config_now();
+                    });
                 }
                 TIMER_SUBMENU_CLOSE => {
                     let _ = KillTimer(hwnd, TIMER_SUBMENU_CLOSE);
@@ -8967,7 +11471,13 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     a.ensure_anim_timer();
                     if hit_idx != prev {
                         if let Some(idx) = hit_idx {
-                            let cmd = a.ui.context_menu.as_ref().and_then(|m| m.items.get(idx)).map(|e| e.command.clone());
+                            let cmd = a
+                                .ui
+                                .context_menu
+                                .as_ref()
+                                .and_then(|m| m.items.get(idx))
+                                .filter(|e| e.enabled && e.has_submenu)
+                                .map(|e| e.command.clone());
                             match cmd {
                                 Some(MenuCommand::SubMenu(kind)) => {
                                     let _ = KillTimer(a.main_hwnd, TIMER_SUBMENU_CLOSE);
@@ -9183,8 +11693,20 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                     }
                     return false;
                 }
+                if a.ui.settings.dragging_accent_sv {
+                    a.update_accent_sv_from_pt(dx, dy);
+                    return false;
+                }
+                if a.ui.settings.dragging_accent_hue {
+                    a.update_accent_hue_from_y(dy);
+                    return false;
+                }
                 if let Some((param, track)) = a.ui.settings.dragging_color {
                     a.update_video_color_from_x(param, track, dx);
+                    return false;
+                }
+                if let Some((kind, rect)) = a.ui.settings.dragging_eq {
+                    a.update_eq_slider_from_pt(kind, rect, dx, dy);
                     return false;
                 }
                 if let Some(mut d) = a.ui.settings.dragging_seg.take() {
@@ -9262,9 +11784,12 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 }
                 a.ui.anim.cur_settings = (dx, dy);
                 a.ui.anim.cur_settings_a.set_target(1.0);
+                a.ui.settings.hover_cursor = Some((dx, dy));
                 let nh = a.ui.settings.hit_test(dx, dy);
-                let hov_changed = nh != a.ui.settings.hovered;
+                let nhint = a.ui.settings.resolve_hint(dx, dy);
+                let hov_changed = nh != a.ui.settings.hovered || nhint != a.ui.settings.active_hint;
                 a.ui.settings.hovered = nh;
+                a.ui.settings.active_hint = nhint;
                 if hov_changed && a.last_settings_draw.elapsed().as_millis() >= 12 {
                     a.draw_settings();
                 } else {
@@ -9284,6 +11809,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             with_app(|a| {
                 a.ui.anim.cur_settings_a.set_target(0.0);
                 let _ = a.ui.settings.hovered.take();
+                a.ui.settings.hover_cursor = None;
+                a.ui.settings.active_hint = None;
                 if a.last_settings_draw.elapsed().as_millis() >= 12 {
                     a.draw_settings();
                 } else {
@@ -9293,7 +11820,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             });
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_xy(lparam);
             let _ = SetFocus(hwnd);
             with_app(|a| {
@@ -9303,94 +11830,47 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 let s = dpi_scale_for(hwnd);
                 let dx = x as f32 / s;
                 let dy = y as f32 / s;
-
-                // 1. Draggable Settings Tab Bar pill (5 tabs)
-                let tb = a.ui.settings.tab_bar_rect;
-                if tb.w > 1.0 && tb.contains(dx, dy) {
-                    let seg_w = ((tb.w - 6.0) / 5.0).max(1.0);
-                    let cur_pos = a.ui.anim.settings_tab_pos.value;
-                    let pill_x = tb.x + 3.0 + cur_pos * seg_w;
-                    let on_active = dx >= pill_x && dx <= pill_x + seg_w;
-                    let grab_off = if on_active {
-                        dx - (pill_x + seg_w * 0.5)
-                    } else {
-                        0.0
-                    };
-                    a.ui.settings.dragging_tab = true;
-                    a.ui.settings.tab_drag_grab_off = grab_off;
-                    a.ui.settings.tab_drag_pos = cur_pos;
-                    a.ui.settings.tab_drag_vel = 0.0;
-                    a.ui.settings.tab_drag_down_x = dx;
-                    a.ui.settings.tab_drag_last_x = dx;
-                    a.ui.settings.tab_drag_last_t = Some(Instant::now());
-                    a.ui.settings.tab_drag_on_active = on_active;
-                    a.ui.settings.tab_drag_moved = false;
-                    if on_active {
-                        a.ui.anim.settings_tab_press.set_target(1.0);
-                    }
-                    SetCapture(hwnd);
-                    a.draw_settings();
-                    a.ensure_anim_timer();
-                    return;
-                }
-
-                // 2. Draggable Segmented Controls
-                if let Some((ri, seg_box, ids)) = a.ui.settings.seg_tracks.iter().find(|(_, r, _)| r.contains(dx, dy)).cloned() {
-                    let n = ids.len().max(1);
-                    let iw = ((seg_box.w - 4.0) / n as f32).max(1.0);
-                    let cur_pos = a.ui.anim.seg_pos.get(ri).map(|sp| sp.value).unwrap_or(0.0);
-                    let pill_x = seg_box.x + 2.0 + cur_pos * iw;
-                    let on_active = dx >= pill_x && dx <= pill_x + iw;
-                    let grab_off = if on_active {
-                        dx - (pill_x + iw * 0.5)
-                    } else {
-                        0.0
-                    };
-                    a.ui.settings.dragging_seg = Some(SegDragState {
-                        row_idx: ri,
-                        rect: seg_box,
-                        ids,
-                        drag_pos: cur_pos,
-                        grab_off,
-                        down_x: dx,
-                        on_active,
-                        moved: false,
-                    });
-                    if on_active {
-                        if let Some(sp) = a.ui.anim.seg_press.get_mut(ri) {
-                            sp.set_target(1.0);
+                // Double-click EQ sliders (GEQ band / PEQ gain / Preamp) -> reset to 0.0 dB
+                if !a.config.bit_perfect_mode.is_active() {
+                    if let Some((kind, _)) = a
+                        .ui
+                        .settings
+                        .eq_sliders
+                        .iter()
+                        .find(|(_, r)| r.contains(dx, dy))
+                        .copied()
+                    {
+                        if matches!(kind, EqSliderKind::GeqBand(_) | EqSliderKind::PeqGain(_) | EqSliderKind::Preamp) {
+                            a.ui.settings.dragging_eq = None;
+                            a.pending_eq_apply_at = None;
+                            let _ = ReleaseCapture();
+                            match kind {
+                                EqSliderKind::GeqBand(slot) => {
+                                    a.ensure_custom_eq_for_edit();
+                                    a.config.custom_eq.set_geq_band_gain(slot, 0.0);
+                                }
+                                EqSliderKind::PeqGain(idx) => {
+                                    a.ensure_custom_eq_for_edit();
+                                    if let Some(b) = a.config.custom_eq.bands.get_mut(idx) {
+                                        b.gain_db = 0.0;
+                                    }
+                                }
+                                EqSliderKind::Preamp => {
+                                    a.ensure_custom_eq_for_edit();
+                                    a.config.custom_eq.auto_preamp = false;
+                                    a.config.custom_eq.preamp_db = 0.0;
+                                }
+                                _ => {}
+                            }
+                            a.sync_audio_pipeline_live(false, false);
+                            a.schedule_config_save();
+                            a.draw_settings();
+                            return;
                         }
                     }
-                    SetCapture(hwnd);
-                    a.draw_settings();
-                    a.ensure_anim_timer();
-                    return;
                 }
-
-                // 3. Draggable iOS 26 Toggle Switches (expand grab area slightly)
-                if let Some((ai, id, sw)) = a.ui.settings.toggle_tracks.iter().find(|(_, _, r)| {
-                    RectF::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0).contains(dx, dy)
-                }).cloned() {
-                    let cur_t = a.ui.anim.toggle_t.get(ai).map(|v| v.value).unwrap_or(0.0);
-                    a.ui.settings.dragging_toggle = Some(ToggleDragState {
-                        anim_idx: ai,
-                        id,
-                        rect: sw,
-                        drag_t: cur_t,
-                        down_x: dx,
-                        moved: false,
-                    });
-                    if let Some(tp) = a.ui.anim.toggle_press.get_mut(ai) {
-                        tp.set_target(1.0);
-                    }
-                    SetCapture(hwnd);
-                    a.draw_settings();
-                    a.ensure_anim_timer();
-                    return;
-                }
-
-                // 3b. Draggable Video Color Sliders
-                if let Some((param, track)) = a
+                // Double-click Video Color slider -> reset to 0
+                if let Some((param, _)) = a
                     .ui
                     .settings
                     .color_tracks
@@ -9398,51 +11878,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                     .find(|(_, r)| r.contains(dx, dy))
                     .copied()
                 {
-                    a.ui.settings.dragging_color = Some((param, track));
-                    a.update_video_color_from_x(param, track, dx);
-                    SetCapture(hwnd);
+                    a.ui.settings.dragging_color = None;
+                    let _ = ReleaseCapture();
+                    a.config.set_video_color_value(param, 0);
+                    if let Some(p) = a.player.as_ref() {
+                        p.set_video_color(param, 0);
+                    }
+                    a.schedule_config_save();
+                    a.draw_settings();
                     return;
                 }
-
-                if let Some(hit) = a.ui.settings.hit_test(dx, dy) {
-                    if let HitId::ControlBarPreviewItem(idx) | HitId::ControlBarTrayItem(idx) = hit {
-                        let from_tray = matches!(hit, HitId::ControlBarTrayItem(_));
-                        let list = if a.ui.settings.cbar_edit_audio {
-                            &a.config.audio_control_bar_items
-                        } else {
-                            &a.config.control_bar_items
-                        };
-                        if let Some(slot) = list.get(idx) {
-                            a.ui.settings.dragging_cbar = Some(ControlBarDragState {
-                                slot_idx: idx,
-                                item: slot.item,
-                                from_tray,
-                                cursor_x: dx,
-                                cursor_y: dy,
-                                down_x: dx,
-                                down_y: dy,
-                                moved: false,
-                                over_tray: false,
-                                drop_zone: slot.zone,
-                                drop_insert_in_zone: 0,
-                                drop_indicator_x: None,
-                            });
-                            SetCapture(hwnd);
-                            a.draw_settings();
-                            a.ensure_anim_timer();
-                            return;
-                        }
-                    }
-                    a.handle_settings_click(hit, dy, false);
-                } else {
-                    a.ui.settings.capturing_action = None;
-                    a.ui.settings.confirm_reset_all = false;
-                    a.draw_settings();
-                    // Allow dragging settings window by header or empty chrome
-                    a.drag_hwnd_origin = Some((hwnd, x, y));
-                    SetCapture(hwnd);
-                }
+                // Route non-slider double-clicks through normal LBUTTONDOWN so rapid clicks on +/- buttons,
+                // profile arrows, and toggles always register reliably.
+                a.handle_settings_lbutton_down(hwnd, x, y);
             });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let _ = SetFocus(hwnd);
+            with_app(|a| a.handle_settings_lbutton_down(hwnd, x, y));
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -9455,8 +11910,20 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 if a.ui.settings.dragging_scroll {
                     a.ui.settings.dragging_scroll = false;
                 }
+                if a.ui.settings.dragging_accent_sv || a.ui.settings.dragging_accent_hue {
+                    a.ui.settings.dragging_accent_sv = false;
+                    a.ui.settings.dragging_accent_hue = false;
+                    a.schedule_config_save();
+                    a.draw_settings();
+                }
                 if a.ui.settings.dragging_color.is_some() {
                     a.ui.settings.dragging_color = None;
+                    a.draw_settings();
+                }
+                if a.ui.settings.dragging_eq.is_some() {
+                    a.ui.settings.dragging_eq = None;
+                    a.pending_eq_apply_at = None;
+                    a.sync_audio_pipeline_live(false, false);
                     a.draw_settings();
                 }
                 if a.ui.settings.dragging_tab {
@@ -9575,6 +12042,21 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             with_app(|a| {
                 if !a.ui.settings.open {
                     return;
+                }
+                // Scroll inside expanded output device dropdown when hovered over it
+                if a.ui.settings.audio_device_dropdown_open
+                    && a.ui.settings.audio_device_dropdown_max_scroll > 0.5
+                {
+                    if let Some((cx, cy)) = a.ui.settings.hover_cursor {
+                        if a.ui.settings.audio_device_dropdown_rect.contains(cx, cy) {
+                            let step = -(delta as f32 / 120.0) * 36.0;
+                            a.ui.settings.audio_device_dropdown_scroll = (a.ui.settings.audio_device_dropdown_scroll
+                                + step)
+                                .clamp(0.0, a.ui.settings.audio_device_dropdown_max_scroll);
+                            a.draw_settings();
+                            return;
+                        }
+                    }
                 }
                 if a.ui.settings.max_scroll_y > 1.0 {
                     let step = -(delta as f32 / 120.0) * 52.0;
@@ -9990,7 +12472,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let api = MpvApi::load()?;
     let (config, config_path, portable_mode) = AppConfig::load();
     let mut res = UiResources::new()?;
-    res.accent_rgb = config.accent_color.base_rgb();
+    res.accent_rgb = config.resolved_accent_rgb(None);
 
     let hinstance = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())? };
     let dark_brush: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x00140E0C)) };
@@ -10081,6 +12563,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         });
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinstance.into(),
             hIcon: icon_big,
@@ -10242,7 +12725,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let mut ui = UiState::default();
     ui.last_mouse_move = Instant::now();
     ui.settings.portable_mode = portable_mode;
-    ui.anim.vol_display.snap(config.volume as f32);
+    ui.anim.vol_display.snap(player.state.volume as f32);
 
     let mut init_playlist = Playlist::default();
     init_playlist.sort_by = config.playlist_sort_by;
@@ -10278,6 +12761,11 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         smtc: SmtcController::new(main_hwnd, config.smtc_enabled),
         updater: UpdateController::new(main_hwnd),
         visualizer: AudioVisualizer::new(config.process_loopback),
+        saved_pre_lock_volume: if config.bit_perfect_mode == BitPerfectMode::Strict {
+            Some((config.volume, config.muted))
+        } else {
+            None
+        },
         config,
         config_path,
         portable_mode,
@@ -10292,6 +12780,15 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         audio_meta: AudioMeta::default(),
         meta_worker: None,
         meta_generation: 0,
+        silence_worker: None,
+        silence_generation: 0,
+        active_silence_bounds: None,
+        silence_head_applied: false,
+        silence_tail_suppressed: false,
+        silence_tail_triggered: false,
+        sleep_timer: None,
+        last_active_media_mode: None,
+        preload_mode_rollback: None,
         ui,
         pre_fs_rect: saved_video_rect,
         pre_fs_maximized: false,
@@ -10340,6 +12837,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         menu_screen_rect: RECT::default(),
         submenu_item_rects: Vec::new(),
         pending_dialog: None,
+        pending_eq_apply_at: None,
     });
 
     let start_maximized = if start_as_audio {
@@ -10442,4 +12940,30 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         let _ = DeleteObject(dark_brush);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sleep_timer_tests {
+    use super::*;
+
+    #[test]
+    fn sleep_fade_curve_and_short_track_clamp() {
+        // Normal track uses full configured fade duration
+        assert!((compute_track_end_fade_sec(15, 240.0) - 15.0).abs() < 1e-6);
+        // Very short track clamps fade duration to 45% (min 1.5s) so it does not fade immediately
+        assert!((compute_track_end_fade_sec(30, 20.0) - 9.0).abs() < 1e-6);
+        assert!((compute_track_end_fade_sec(30, 2.0) - 1.5).abs() < 1e-6);
+
+        // Perceptual fade curve stays strictly monotonic within [0, origin]
+        let v_full = compute_sleep_fade_volume(80.0, 15.0, 15.0);
+        let v_half = compute_sleep_fade_volume(80.0, 7.5, 15.0);
+        let v_low = compute_sleep_fade_volume(80.0, 1.5, 15.0);
+        let v_zero = compute_sleep_fade_volume(80.0, 0.0, 15.0);
+        assert!((v_full - 80.0).abs() < 1e-6);
+        assert!(v_half < v_full && v_half > v_low);
+        assert!(v_low > 0.0 && v_low < v_half);
+        assert_eq!(v_zero, 0.0);
+        assert_eq!(compute_sleep_fade_volume(80.0, -2.0, 15.0), 0.0);
+        assert_eq!(compute_sleep_fade_volume(f64::NAN, 5.0, 15.0), 0.0);
+    }
 }

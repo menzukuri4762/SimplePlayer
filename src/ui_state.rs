@@ -1,10 +1,13 @@
 use crate::anim::UiAnimState;
 use crate::config::{
-    AccentColor, Action, AudioQualityProfile, AudioVisStyle, ControlBarItem, ControlBarPosition,
-    ControlBarZone, EmptyBgStyle, EndAction, EqPreset, GlassStyle, PlaylistSortBy, QualityProfile,
-    ReplayGainMode, ScreenshotFormat, StartupSizeMode, UiLanguage, UiTheme, VideoColorParam,
+    AccentColor, Action, AudioOutputFormat, AudioQualityProfile, AudioUpsampleMaxRate,
+    AudioUpsampleMode, AudioVisStyle, BitPerfectMode, ControlBarItem, ControlBarPosition,
+    ControlBarZone, DsdOutputMode, EmptyBgStyle, EndAction, EqPreset, GlassStyle,
+    LoudnessNormMode, PlaylistSortBy, QualityProfile, ReplayGainMode, ScreenshotFormat,
+    SoxFilterMode, StartupSizeMode, UiLanguage, UiTheme, VideoColorParam, WasapiBufferMode,
     WindowCornerStyle,
 };
+use crate::eq::EqFilterType;
 use crate::metadata::DecodedImage;
 use crate::updater::UpdateStatus;
 use std::sync::Arc;
@@ -98,15 +101,55 @@ pub enum HitId {
     SetSlideshowInterval(u32),
     ToggleHwdec,
     TogglePitchCorrection,
-    ToggleLoudnessNorm,
+    SetLoudnessNormMode(LoudnessNormMode),
+    SetLoudnessTargetLufs(i32),
+    ToggleAudioLimiter,
+    SetAudioLimiterCeiling(i32),
+    ToggleSeparateModeState,
     SetAudioQuality(AudioQualityProfile),
     ToggleGaplessAudio,
+    ToggleSkipSilence,
+    SetSkipSilenceThreshold(i32),
+    SetSkipSilenceMinMs(u32),
+    SleepTimerStart(u32),
+    SleepTimerAdjustMin(i32),
+    SleepTimerStartCustom,
+    SleepTimerCancel,
+    ToggleSleepFinishTrack,
+    ToggleSleepFadeOut,
+    SetSleepFadeSec(u32),
     SetReplayGain(ReplayGainMode),
     ToggleAudioExclusive,
-    AudioDevicePrev,
-    AudioDeviceNext,
+    SetBitPerfectMode(BitPerfectMode),
+    SetWasapiBufferMode(WasapiBufferMode),
+    SetAudioUpsampleMode(AudioUpsampleMode),
+    SetAudioUpsampleMaxRate(AudioUpsampleMaxRate),
+    SetSoxFilterMode(SoxFilterMode),
+    SetAudioOutputFormat(AudioOutputFormat),
+    SetDsdOutputMode(DsdOutputMode),
+    AudioDeviceDropdownToggle,
+    AudioDeviceSelect(usize),
     AudioDeviceRefresh,
     SetEqPreset(EqPreset),
+    SetEqCustom,
+    EqEditorTab(EqEditorMode),
+    EqProfilePrev,
+    EqProfileNext,
+    EqProfileSave,
+    EqProfileImport,
+    EqProfileExport,
+    EqProfileDelete,
+    EqProfileReset,
+    EqToggleAutoPreamp,
+    EqBandSelect(usize),
+    EqBandAdd,
+    EqBandRemove,
+    EqBandToggleEnabled(usize),
+    EqBandSetType(usize, EqFilterType),
+    EqBandStepFreq(usize, i32),
+    EqBandStepGain(usize, i32),
+    EqBandStepQ(usize, i32),
+    EqSlider(EqSliderKind),
     VideoColorSlider(VideoColorParam),
     VideoColorStep(VideoColorParam, i32),
     VideoColorReset,
@@ -121,6 +164,8 @@ pub enum HitId {
     SetGlassStyle(GlassStyle),
     SetWindowCornerStyle(WindowCornerStyle),
     SetAccentColor(AccentColor),
+    AccentPickerSv,
+    AccentPickerHue,
     SetEmptyBg(EmptyBgStyle),
     SetAudioVisStyle(AudioVisStyle),
     ToggleDynamicTransparency,
@@ -202,6 +247,54 @@ pub struct AudioDeviceInfo {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalPathBadge {
+    Idle,
+    Standard,
+    Upsampled,
+    BitPerfectBypass,
+    BitPerfectStrict,
+    DsdDop,
+    Fallback,
+}
+
+impl Default for SignalPathBadge {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioSignalPathSnapshot {
+    pub badge: SignalPathBadge,
+    pub badge_text: String,
+    pub detail_line: String,
+    pub sub_line: String,
+    pub dsp_bypassed: bool,
+    pub volume_locked_100: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqEditorMode {
+    Graphic10,
+    Parametric,
+}
+
+impl Default for EqEditorMode {
+    fn default() -> Self {
+        Self::Graphic10
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqSliderKind {
+    Preamp,
+    GeqBand(usize),
+    PeqFreq(usize),
+    PeqGain(usize),
+    PeqQ(usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum MenuCommand {
     OpenFile,
@@ -218,6 +311,12 @@ pub enum MenuCommand {
     SelectAudio(i64),
     SelectAudioDevice(String),
     SetEqPreset(EqPreset),
+    SelectEqCustom,
+    SelectEqProfile(usize),
+    SleepTimerStart(u32),
+    SleepTimerCancel,
+    ToggleSleepFinishTrack,
+    ToggleSleepFadeOut,
     AdjustVideoColor(VideoColorParam, i32),
     ResetVideoColor,
     SelectSubtitle(Option<i64>),
@@ -229,6 +328,7 @@ pub enum MenuCommand {
     SubDelayMinus,
     SubDelayReset,
     ToggleLoudnessNorm,
+    ToggleAudioLimiter,
     FrameStep,
     FrameBackStep,
     Screenshot,
@@ -250,6 +350,7 @@ pub enum SubMenuKind {
     AudioTracks,
     AudioDevices,
     Equalizer,
+    SleepTimer,
     VideoColor,
     SubTracks,
     Transform,
@@ -339,6 +440,25 @@ pub struct SettingsState {
     pub color_tracks: Vec<(VideoColorParam, RectF)>,
     pub dragging_color: Option<(VideoColorParam, RectF)>,
     pub audio_devices: Vec<AudioDeviceInfo>,
+    pub audio_device_dropdown_open: bool,
+    pub audio_device_dropdown_rect: RectF,
+    pub audio_device_dropdown_scroll: f32,
+    pub audio_device_dropdown_max_scroll: f32,
+    pub audio_signal_path: AudioSignalPathSnapshot,
+    pub accent_picker_open: bool,
+    pub accent_sv_rect: RectF,
+    pub accent_hue_rect: RectF,
+    pub dragging_accent_sv: bool,
+    pub dragging_accent_hue: bool,
+    pub accent_hue: f32,
+    pub sleep_timer_active: bool,
+    pub sleep_timer_waiting_track_end: bool,
+    pub sleep_timer_remaining_sec: u32,
+    pub eq_editor_mode: EqEditorMode,
+    pub eq_selected_band: usize,
+    pub eq_sliders: Vec<(EqSliderKind, RectF)>,
+    pub dragging_eq: Option<(EqSliderKind, RectF)>,
+    pub eq_status_msg: String,
     pub cbar_edit_audio: bool,
     pub cbar_preview_rect: RectF,
     pub cbar_tray_rect: RectF,
@@ -353,6 +473,9 @@ pub struct SettingsState {
     pub is_registered: bool,
     pub portable_mode: bool,
     pub update_status: UpdateStatus,
+    pub hover_cursor: Option<(f32, f32)>,
+    pub hover_hints: Vec<(RectF, String, bool)>,
+    pub active_hint: Option<(String, bool)>,
     pub hovered: Option<HitId>,
     pub hits: Vec<HitBox>,
 }
@@ -384,6 +507,25 @@ impl Default for SettingsState {
             color_tracks: Vec::new(),
             dragging_color: None,
             audio_devices: Vec::new(),
+            audio_device_dropdown_open: false,
+            audio_device_dropdown_rect: RectF::default(),
+            audio_device_dropdown_scroll: 0.0,
+            audio_device_dropdown_max_scroll: 0.0,
+            audio_signal_path: AudioSignalPathSnapshot::default(),
+            accent_picker_open: false,
+            accent_sv_rect: RectF::default(),
+            accent_hue_rect: RectF::default(),
+            dragging_accent_sv: false,
+            dragging_accent_hue: false,
+            accent_hue: 210.0,
+            sleep_timer_active: false,
+            sleep_timer_waiting_track_end: false,
+            sleep_timer_remaining_sec: 0,
+            eq_editor_mode: EqEditorMode::Graphic10,
+            eq_selected_band: 0,
+            eq_sliders: Vec::new(),
+            dragging_eq: None,
+            eq_status_msg: String::new(),
             cbar_edit_audio: false,
             cbar_preview_rect: RectF::default(),
             cbar_tray_rect: RectF::default(),
@@ -398,6 +540,9 @@ impl Default for SettingsState {
             is_registered: false,
             portable_mode: true,
             update_status: UpdateStatus::Idle,
+            hover_cursor: None,
+            hover_hints: Vec::new(),
+            active_hint: None,
             hovered: None,
             hits: Vec::new(),
         }
@@ -409,6 +554,15 @@ impl SettingsState {
         for hb in self.hits.iter().rev() {
             if hb.rect.contains(x, y) {
                 return Some(hb.id.clone());
+            }
+        }
+        None
+    }
+
+    pub fn resolve_hint(&self, x: f32, y: f32) -> Option<(String, bool)> {
+        for (rect, text, is_disabled) in self.hover_hints.iter().rev() {
+            if rect.contains(x, y) {
+                return Some((text.clone(), *is_disabled));
             }
         }
         None
@@ -580,6 +734,7 @@ pub struct UiState {
     pub settings: SettingsState,
     pub playlist_panel: PlaylistPanelState,
     pub info_panel: MediaInfoPanelState,
+    pub vis_dummy_fallback: bool,
     pub toast: Option<OsdToast>,
     pub anim: UiAnimState,
 }
@@ -620,6 +775,7 @@ impl Default for UiState {
             settings: SettingsState::default(),
             playlist_panel: PlaylistPanelState::default(),
             info_panel: MediaInfoPanelState::default(),
+            vis_dummy_fallback: false,
             toast: None,
             anim: UiAnimState::default(),
         }

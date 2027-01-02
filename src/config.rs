@@ -1,3 +1,4 @@
+use crate::eq::{EqProfile, EQ_MAX_PROFILES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -819,6 +820,7 @@ pub enum AccentColor {
     Pink,
     Orange,
     Album,
+    Custom,
 }
 
 impl Default for AccentColor {
@@ -836,11 +838,12 @@ impl AccentColor {
         AccentColor::Pink,
         AccentColor::Orange,
         AccentColor::Album,
+        AccentColor::Custom,
     ];
 
     pub fn base_rgb(self) -> (f32, f32, f32) {
         match self {
-            AccentColor::Blue | AccentColor::Album => (0.26, 0.62, 1.00),
+            AccentColor::Blue | AccentColor::Album | AccentColor::Custom => (0.26, 0.62, 1.00),
             AccentColor::Cyan => (0.18, 0.78, 0.90),
             AccentColor::Green => (0.20, 0.78, 0.38),
             AccentColor::Purple => (0.64, 0.44, 0.98),
@@ -848,6 +851,48 @@ impl AccentColor {
             AccentColor::Orange => (0.98, 0.58, 0.18),
         }
     }
+}
+
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h = h_deg.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    )
+}
+
+pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let r = r.clamp(0.0, 1.0);
+    let g = g.clamp(0.0, 1.0);
+    let b = b.clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-6 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1061,6 +1106,399 @@ impl AudioQualityProfile {
             (UiLanguage::English, AudioQualityProfile::Standard) => "Standard",
             (UiLanguage::English, AudioQualityProfile::HighPrecision) => "High (SoX)",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoudnessNormMode {
+    Off,
+    TrackLufs,
+    Dynamic,
+}
+
+impl Default for LoudnessNormMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl LoudnessNormMode {
+    pub fn is_active(self) -> bool {
+        !matches!(self, LoudnessNormMode::Off)
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            LoudnessNormMode::Off => "オフ",
+            LoudnessNormMode::TrackLufs => "曲ごと (LUFS)",
+            LoudnessNormMode::Dynamic => "動的",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, LoudnessNormMode::Off) => "Off",
+            (UiLanguage::English, LoudnessNormMode::TrackLufs) => "Per-Track",
+            (UiLanguage::English, LoudnessNormMode::Dynamic) => "Dynamic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModePlaybackState {
+    pub volume: f64,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub loop_mode: LoopMode,
+    pub end_action: EndAction,
+    pub playback_speed: f64,
+}
+
+impl Default for ModePlaybackState {
+    fn default() -> Self {
+        Self {
+            volume: 80.0,
+            muted: false,
+            shuffle: false,
+            loop_mode: LoopMode::All,
+            end_action: EndAction::LoopAll,
+            playback_speed: 1.0,
+        }
+    }
+}
+
+impl ModePlaybackState {
+    pub fn sanitized(mut self, volume_max: f64) -> Self {
+        let vmax = volume_max.clamp(100.0, 200.0);
+        self.volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, vmax)
+        } else {
+            80.0
+        };
+        self.playback_speed = if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        match self.loop_mode {
+            LoopMode::One => self.end_action = EndAction::LoopOne,
+            LoopMode::All => self.end_action = EndAction::LoopAll,
+            LoopMode::Off => {
+                if matches!(self.end_action, EndAction::LoopOne | EndAction::LoopAll) {
+                    self.end_action = EndAction::Stop;
+                }
+            }
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BitPerfectMode {
+    Off,
+    DspBypass,
+    Strict,
+}
+
+impl Default for BitPerfectMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl BitPerfectMode {
+    pub fn is_active(self) -> bool {
+        !matches!(self, BitPerfectMode::Off)
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            BitPerfectMode::Off => "オフ",
+            BitPerfectMode::DspBypass => "DSPバイパス",
+            BitPerfectMode::Strict => "厳密 (100%)",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, BitPerfectMode::Off) => "Off",
+            (UiLanguage::English, BitPerfectMode::DspBypass) => "DSP Bypass",
+            (UiLanguage::English, BitPerfectMode::Strict) => "Strict (100%)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WasapiBufferMode {
+    Default,
+    Min,
+    Safe50ms,
+}
+
+impl Default for WasapiBufferMode {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl WasapiBufferMode {
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            WasapiBufferMode::Default => "default",
+            WasapiBufferMode::Min => "min",
+            WasapiBufferMode::Safe50ms => "50000",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            WasapiBufferMode::Default => "標準",
+            WasapiBufferMode::Min => "最小遅延",
+            WasapiBufferMode::Safe50ms => "安定 (50ms)",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, WasapiBufferMode::Default) => "Default",
+            (UiLanguage::English, WasapiBufferMode::Min) => "Minimum",
+            (UiLanguage::English, WasapiBufferMode::Safe50ms) => "Safe (50ms)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioUpsampleMode {
+    Off,
+    IntegerMultiple,
+    Fixed96k,
+    Fixed192k,
+    Fixed384k,
+}
+
+impl Default for AudioUpsampleMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl AudioUpsampleMode {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            AudioUpsampleMode::Off => "オフ",
+            AudioUpsampleMode::IntegerMultiple => "整数倍",
+            AudioUpsampleMode::Fixed96k => "96k",
+            AudioUpsampleMode::Fixed192k => "192k",
+            AudioUpsampleMode::Fixed384k => "384k",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, AudioUpsampleMode::Off) => "Off",
+            (UiLanguage::English, AudioUpsampleMode::IntegerMultiple) => "Integer",
+            (UiLanguage::English, AudioUpsampleMode::Fixed96k) => "96k",
+            (UiLanguage::English, AudioUpsampleMode::Fixed192k) => "192k",
+            (UiLanguage::English, AudioUpsampleMode::Fixed384k) => "384k",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioUpsampleMaxRate {
+    K96,
+    K192,
+    K384,
+    K768,
+}
+
+impl Default for AudioUpsampleMaxRate {
+    fn default() -> Self {
+        Self::K192
+    }
+}
+
+impl AudioUpsampleMaxRate {
+    pub fn hz(self) -> i64 {
+        match self {
+            AudioUpsampleMaxRate::K96 => 96_000,
+            AudioUpsampleMaxRate::K192 => 192_000,
+            AudioUpsampleMaxRate::K384 => 384_000,
+            AudioUpsampleMaxRate::K768 => 768_000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioUpsampleMaxRate::K96 => "96 kHz",
+            AudioUpsampleMaxRate::K192 => "192 kHz",
+            AudioUpsampleMaxRate::K384 => "384 kHz",
+            AudioUpsampleMaxRate::K768 => "768 kHz",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoxFilterMode {
+    Standard,
+    Chebyshev,
+    Ultra33,
+}
+
+impl Default for SoxFilterMode {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+impl SoxFilterMode {
+    pub fn swresample_opt(self) -> &'static str {
+        match self {
+            SoxFilterMode::Standard => "resampler=soxr,precision=28",
+            SoxFilterMode::Chebyshev => "resampler=soxr,precision=28,cheby=1",
+            SoxFilterMode::Ultra33 => "resampler=soxr,precision=33,cheby=1",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            SoxFilterMode::Standard => "VHQ 28bit",
+            SoxFilterMode::Chebyshev => "平坦 Cheby",
+            SoxFilterMode::Ultra33 => "Ultra 33bit",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, SoxFilterMode::Standard) => "VHQ 28-bit",
+            (UiLanguage::English, SoxFilterMode::Chebyshev) => "Cheby Flat",
+            (UiLanguage::English, SoxFilterMode::Ultra33) => "Ultra 33-bit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioOutputFormat {
+    Auto,
+    Float32,
+    Int32,
+}
+
+impl Default for AudioOutputFormat {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl AudioOutputFormat {
+    /// Returns mpv `format` filter token, or `None` when native/automatic format should be preserved.
+    pub fn mpv_af_format(self) -> Option<&'static str> {
+        match self {
+            AudioOutputFormat::Auto => None,
+            AudioOutputFormat::Float32 => Some("float"),
+            AudioOutputFormat::Int32 => Some("s32"),
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            AudioOutputFormat::Auto => "自動",
+            AudioOutputFormat::Float32 => "32-bit Float",
+            AudioOutputFormat::Int32 => "32-bit PCM",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, AudioOutputFormat::Auto) => "Auto",
+            (UiLanguage::English, AudioOutputFormat::Float32) => "32-bit Float",
+            (UiLanguage::English, AudioOutputFormat::Int32) => "32-bit PCM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DsdOutputMode {
+    Pcm,
+    Dop,
+}
+
+impl Default for DsdOutputMode {
+    fn default() -> Self {
+        Self::Pcm
+    }
+}
+
+impl DsdOutputMode {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            DsdOutputMode::Pcm => "PCM 変換",
+            DsdOutputMode::Dop => "DoP (WASAPI)",
+        }
+    }
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, _) => self.label_ja(),
+            (UiLanguage::English, DsdOutputMode::Pcm) => "PCM Convert",
+            (UiLanguage::English, DsdOutputMode::Dop) => "DoP (WASAPI)",
+        }
+    }
+}
+
+/// Computes target audio output sample rate in Hz (`0` = native / no resampling).
+/// Never downsamples: waits for source rate (`Some`) before applying upsampling, and returns `0`
+/// if the source sample rate already meets or exceeds the target/ceiling or has no strict integer multiple.
+pub fn compute_upsample_target_hz(
+    mode: AudioUpsampleMode,
+    max_rate: AudioUpsampleMaxRate,
+    src_hz: Option<i64>,
+) -> i64 {
+    let Some(src) = src_hz.filter(|&r| r > 0) else {
+        return 0;
+    };
+    match mode {
+        AudioUpsampleMode::Off => 0,
+        AudioUpsampleMode::Fixed96k => if src >= 96_000 { 0 } else { 96_000 },
+        AudioUpsampleMode::Fixed192k => if src >= 192_000 { 0 } else { 192_000 },
+        AudioUpsampleMode::Fixed384k => if src >= 384_000 { 0 } else { 384_000 },
+        AudioUpsampleMode::IntegerMultiple => {
+            let ceil = max_rate.hz();
+            if src >= ceil {
+                return 0;
+            }
+            // Strict integer-multiple grid for 44.1 kHz and 48 kHz standard DAC clock families
+            let grid: &[i64] = if src == 11_025 || src == 22_050 || src % 44_100 == 0 {
+                &[88_200, 176_400, 352_800, 705_600]
+            } else {
+                &[96_000, 192_000, 384_000, 768_000]
+            };
+            grid.iter()
+                .copied()
+                .filter(|&r| r > src && r <= ceil && r % src == 0)
+                .max()
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Builds a valid comma-separated `audio-swresample-o` value for libmpv/libswresample.
+pub fn build_sox_swresample_opt(
+    quality: AudioQualityProfile,
+    sox_mode: SoxFilterMode,
+    upsampling_active: bool,
+) -> &'static str {
+    if upsampling_active || quality == AudioQualityProfile::HighPrecision {
+        sox_mode.swresample_opt()
+    } else {
+        ""
     }
 }
 
@@ -1341,6 +1779,20 @@ pub struct AppConfig {
     #[serde(default)]
     pub loudness_norm: bool,
     #[serde(default)]
+    pub loudness_norm_mode: LoudnessNormMode,
+    #[serde(default = "default_loudness_target_lufs")]
+    pub loudness_target_lufs: i32,
+    #[serde(default)]
+    pub audio_limiter_enabled: bool,
+    #[serde(default = "default_audio_limiter_ceiling_db")]
+    pub audio_limiter_ceiling_db: f32,
+    #[serde(default)]
+    pub separate_mode_playback_state: bool,
+    #[serde(default)]
+    pub video_mode_state: Option<ModePlaybackState>,
+    #[serde(default)]
+    pub audio_mode_state: Option<ModePlaybackState>,
+    #[serde(default)]
     pub audio_quality: AudioQualityProfile,
     #[serde(default = "default_true")]
     pub gapless_audio: bool,
@@ -1348,10 +1800,46 @@ pub struct AppConfig {
     pub replaygain: ReplayGainMode,
     #[serde(default)]
     pub audio_exclusive: bool,
+    #[serde(default)]
+    pub bit_perfect_mode: BitPerfectMode,
+    #[serde(default)]
+    pub wasapi_buffer_mode: WasapiBufferMode,
+    #[serde(default)]
+    pub audio_upsample_mode: AudioUpsampleMode,
+    #[serde(default)]
+    pub audio_upsample_max_rate: AudioUpsampleMaxRate,
+    #[serde(default)]
+    pub sox_filter_mode: SoxFilterMode,
+    #[serde(default)]
+    pub audio_output_format: AudioOutputFormat,
+    #[serde(default)]
+    pub dsd_output_mode: DsdOutputMode,
+    #[serde(default)]
+    pub skip_silence_enabled: bool,
+    #[serde(default = "default_skip_silence_db")]
+    pub skip_silence_threshold_db: i32,
+    #[serde(default = "default_skip_silence_min_ms")]
+    pub skip_silence_min_ms: u32,
+    #[serde(default = "default_true")]
+    pub sleep_timer_finish_track: bool,
+    #[serde(default = "default_true")]
+    pub sleep_timer_fade_out: bool,
+    #[serde(default = "default_sleep_fade_sec")]
+    pub sleep_timer_fade_sec: u32,
+    #[serde(default = "default_sleep_last_min")]
+    pub sleep_timer_last_min: u32,
     #[serde(default = "default_audio_device")]
     pub audio_device: String,
     #[serde(default)]
     pub eq_preset: EqPreset,
+    #[serde(default)]
+    pub eq_custom_enabled: bool,
+    #[serde(default)]
+    pub custom_eq: EqProfile,
+    #[serde(default)]
+    pub eq_profiles: Vec<EqProfile>,
+    #[serde(default)]
+    pub active_eq_profile_idx: Option<usize>,
     #[serde(default)]
     pub video_brightness: i32,
     #[serde(default)]
@@ -1396,6 +1884,8 @@ pub struct AppConfig {
     pub glass_style: GlassStyle,
     #[serde(default)]
     pub accent_color: AccentColor,
+    #[serde(default = "default_custom_accent_rgb")]
+    pub custom_accent_rgb: [u8; 3],
     pub dynamic_transparency: bool,
     pub empty_bg: EmptyBgStyle,
     pub playlist_sort_by: PlaylistSortBy,
@@ -1448,12 +1938,37 @@ impl Default for AppConfig {
             hwdec_enabled: true,
             audio_pitch_correction: true,
             loudness_norm: false,
+            loudness_norm_mode: LoudnessNormMode::Off,
+            loudness_target_lufs: default_loudness_target_lufs(),
+            audio_limiter_enabled: false,
+            audio_limiter_ceiling_db: default_audio_limiter_ceiling_db(),
+            separate_mode_playback_state: false,
+            video_mode_state: None,
+            audio_mode_state: None,
             audio_quality: AudioQualityProfile::HighPrecision,
             gapless_audio: true,
             replaygain: ReplayGainMode::Off,
             audio_exclusive: false,
+            bit_perfect_mode: BitPerfectMode::Off,
+            wasapi_buffer_mode: WasapiBufferMode::Default,
+            audio_upsample_mode: AudioUpsampleMode::Off,
+            audio_upsample_max_rate: AudioUpsampleMaxRate::K192,
+            sox_filter_mode: SoxFilterMode::Standard,
+            audio_output_format: AudioOutputFormat::Auto,
+            dsd_output_mode: DsdOutputMode::Pcm,
+            skip_silence_enabled: false,
+            skip_silence_threshold_db: -50,
+            skip_silence_min_ms: 250,
+            sleep_timer_finish_track: true,
+            sleep_timer_fade_out: true,
+            sleep_timer_fade_sec: 15,
+            sleep_timer_last_min: 30,
             audio_device: "auto".to_string(),
             eq_preset: EqPreset::Flat,
+            eq_custom_enabled: false,
+            custom_eq: EqProfile::default_10band(),
+            eq_profiles: Vec::new(),
+            active_eq_profile_idx: None,
             video_brightness: 0,
             video_contrast: 0,
             video_saturation: 0,
@@ -1483,6 +1998,7 @@ impl Default for AppConfig {
             ui_theme: UiTheme::LiquidGlass,
             glass_style: GlassStyle::Clear,
             accent_color: AccentColor::Album,
+            custom_accent_rgb: default_custom_accent_rgb(),
             dynamic_transparency: true,
             empty_bg: EmptyBgStyle::AnimatedGradient,
             playlist_sort_by: PlaylistSortBy::Name,
@@ -1821,6 +2337,116 @@ impl AppConfig {
         if self.window_h < 220 {
             self.window_h = 630;
         }
+        self.custom_eq.sanitize();
+        self.loudness_target_lufs = self.loudness_target_lufs.clamp(-30, -6);
+        if !self.audio_limiter_ceiling_db.is_finite() {
+            self.audio_limiter_ceiling_db = -1.0;
+        }
+        self.audio_limiter_ceiling_db = self.audio_limiter_ceiling_db.clamp(-12.0, -0.1);
+        if self.loudness_norm_mode != LoudnessNormMode::Off {
+            self.loudness_norm = true;
+        }
+        if let Some(st) = self.video_mode_state.take() {
+            self.video_mode_state = Some(st.sanitized(self.volume_max));
+        }
+        if let Some(st) = self.audio_mode_state.take() {
+            self.audio_mode_state = Some(st.sanitized(self.volume_max));
+        }
+        self.skip_silence_threshold_db = self.skip_silence_threshold_db.clamp(-70, -25);
+        self.skip_silence_min_ms = self.skip_silence_min_ms.clamp(100, 2000);
+        self.sleep_timer_fade_sec = self.sleep_timer_fade_sec.clamp(5, 120);
+        self.sleep_timer_last_min = self.sleep_timer_last_min.clamp(1, 480);
+        if self.eq_profiles.len() > EQ_MAX_PROFILES {
+            self.eq_profiles.truncate(EQ_MAX_PROFILES);
+        }
+        for p in &mut self.eq_profiles {
+            p.sanitize();
+        }
+        if let Some(idx) = self.active_eq_profile_idx {
+            if idx >= self.eq_profiles.len() {
+                self.active_eq_profile_idx = None;
+            }
+        }
+    }
+
+    pub fn set_loudness_norm_mode(&mut self, mode: LoudnessNormMode) {
+        self.loudness_norm_mode = mode;
+        self.loudness_norm = mode.is_active();
+    }
+
+    pub fn effective_loudness_norm_mode(&self) -> LoudnessNormMode {
+        if self.loudness_norm_mode != LoudnessNormMode::Off {
+            self.loudness_norm_mode
+        } else if self.loudness_norm {
+            LoudnessNormMode::Dynamic
+        } else {
+            LoudnessNormMode::Off
+        }
+    }
+
+    pub fn limiter_linear_limit(&self) -> f64 {
+        let db = if self.audio_limiter_ceiling_db.is_finite() {
+            self.audio_limiter_ceiling_db.clamp(-12.0, -0.1) as f64
+        } else {
+            -1.0
+        };
+        10.0_f64.powf(db / 20.0).clamp(0.0625, 0.999)
+    }
+
+    pub fn resolved_accent_rgb(&self, album_rgb: Option<(f32, f32, f32)>) -> (f32, f32, f32) {
+        match self.accent_color {
+            AccentColor::Album => album_rgb.unwrap_or_else(|| AccentColor::Blue.base_rgb()),
+            AccentColor::Custom => (
+                self.custom_accent_rgb[0] as f32 / 255.0,
+                self.custom_accent_rgb[1] as f32 / 255.0,
+                self.custom_accent_rgb[2] as f32 / 255.0,
+            ),
+            other => other.base_rgb(),
+        }
+    }
+
+    pub fn active_eq_lavfi_graph(&self) -> Option<String> {
+        if self.eq_custom_enabled {
+            self.custom_eq.to_lavfi_graph()
+        } else {
+            self.eq_preset.lavfi_graph().map(str::to_string)
+        }
+    }
+
+    pub fn active_eq_display_name(&self) -> String {
+        if self.eq_custom_enabled {
+            if let Some(idx) = self.active_eq_profile_idx {
+                if let Some(p) = self.eq_profiles.get(idx) {
+                    return p.name.clone();
+                }
+            }
+            if !self.custom_eq.name.trim().is_empty() && self.custom_eq.name != "Custom" {
+                return self.custom_eq.name.clone();
+            }
+            return if self.ui_language == UiLanguage::English {
+                "Custom".into()
+            } else {
+                "カスタム".into()
+            };
+        }
+        self.eq_preset.label(self.ui_language).to_string()
+    }
+
+    pub fn add_or_replace_eq_profile(&mut self, mut prof: EqProfile) -> usize {
+        prof.sanitize();
+        if let Some(existing) = self
+            .eq_profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&prof.name))
+        {
+            self.eq_profiles[existing] = prof;
+            return existing;
+        }
+        if self.eq_profiles.len() >= EQ_MAX_PROFILES {
+            self.eq_profiles.remove(0);
+        }
+        self.eq_profiles.push(prof);
+        self.eq_profiles.len() - 1
     }
 
     pub fn video_color_value(&self, param: VideoColorParam) -> i32 {
@@ -1962,6 +2588,9 @@ impl AppConfig {
             if let Ok(text) = fs::read_to_string(path) {
                 let clean = text.trim_start_matches('\u{FEFF}');
                 if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(clean) {
+                    if !clean.contains("\"loudness_norm_mode\"") && cfg.loudness_norm {
+                        cfg.loudness_norm_mode = LoudnessNormMode::Dynamic;
+                    }
                     cfg.ensure_all_keys();
                     return cfg;
                 }
@@ -2041,6 +2670,9 @@ impl AppConfig {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let clean = text.trim_start_matches('\u{FEFF}');
         let mut cfg: AppConfig = serde_json::from_str(clean).map_err(|e| e.to_string())?;
+        if !clean.contains("\"loudness_norm_mode\"") && cfg.loudness_norm {
+            cfg.loudness_norm_mode = LoudnessNormMode::Dynamic;
+        }
         cfg.ensure_all_keys();
         Ok(cfg)
     }
@@ -2052,6 +2684,34 @@ fn default_true() -> bool {
 
 fn default_audio_device() -> String {
     "auto".to_string()
+}
+
+fn default_loudness_target_lufs() -> i32 {
+    -14
+}
+
+fn default_audio_limiter_ceiling_db() -> f32 {
+    -1.0
+}
+
+fn default_custom_accent_rgb() -> [u8; 3] {
+    [66, 158, 255]
+}
+
+fn default_skip_silence_db() -> i32 {
+    -50
+}
+
+fn default_skip_silence_min_ms() -> u32 {
+    250
+}
+
+fn default_sleep_fade_sec() -> u32 {
+    15
+}
+
+fn default_sleep_last_min() -> u32 {
+    30
 }
 
 fn default_slideshow_sec() -> f64 {
@@ -2319,5 +2979,127 @@ mod tests {
         assert!(parsed.has_custom_video_color());
         parsed.reset_video_color();
         assert!(!parsed.has_custom_video_color());
+    }
+
+    #[test]
+    fn phase1_audio_upsample_integer_and_config_roundtrip() {
+        // Off returns 0
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Off, AudioUpsampleMaxRate::K384, Some(44_100)), 0);
+
+        // Integer multiple strictly respects 44.1 kHz vs 48 kHz family and never downsamples
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K96, Some(44_100)), 88_200);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(44_100)), 176_400);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K384, Some(44_100)), 352_800);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K768, Some(44_100)), 705_600);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(88_200)), 176_400);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(176_400)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(352_800)), 0);
+
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K96, Some(48_000)), 96_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(48_000)), 192_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K384, Some(48_000)), 384_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K768, Some(48_000)), 768_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(192_000)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, None), 0);
+        // Non-standard rates without a strict integer multiple on standard DAC grids remain native (0)
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K96, Some(64_000)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(50_000)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::IntegerMultiple, AudioUpsampleMaxRate::K192, Some(32_000)), 192_000);
+
+        // Fixed target never downsamples higher-rate sources and waits for known source rate
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed96k, AudioUpsampleMaxRate::K192, None), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed96k, AudioUpsampleMaxRate::K192, Some(44_100)), 96_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed96k, AudioUpsampleMaxRate::K192, Some(96_000)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed96k, AudioUpsampleMaxRate::K192, Some(192_000)), 0);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed192k, AudioUpsampleMaxRate::K192, Some(48_000)), 192_000);
+        assert_eq!(compute_upsample_target_hz(AudioUpsampleMode::Fixed384k, AudioUpsampleMaxRate::K192, Some(48_000)), 384_000);
+
+        // SoX swresample options must strictly use comma separation (never colon)
+        for m in [SoxFilterMode::Standard, SoxFilterMode::Chebyshev, SoxFilterMode::Ultra33] {
+            let opt = m.swresample_opt();
+            assert!(opt.contains("resampler=soxr,"));
+            assert!(!opt.contains(':'));
+        }
+        assert_eq!(build_sox_swresample_opt(AudioQualityProfile::Standard, SoxFilterMode::Standard, false), "");
+        assert_eq!(build_sox_swresample_opt(AudioQualityProfile::Standard, SoxFilterMode::Chebyshev, true), "resampler=soxr,precision=28,cheby=1");
+
+        // Config roundtrip & backward compat defaults
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.bit_perfect_mode, BitPerfectMode::Off);
+        assert_eq!(cfg.wasapi_buffer_mode, WasapiBufferMode::Default);
+        assert_eq!(cfg.audio_upsample_mode, AudioUpsampleMode::Off);
+        assert_eq!(cfg.audio_upsample_max_rate, AudioUpsampleMaxRate::K192);
+        assert_eq!(cfg.sox_filter_mode, SoxFilterMode::Standard);
+        assert_eq!(cfg.audio_output_format, AudioOutputFormat::Auto);
+        assert_eq!(cfg.dsd_output_mode, DsdOutputMode::Pcm);
+
+        cfg.bit_perfect_mode = BitPerfectMode::Strict;
+        cfg.wasapi_buffer_mode = WasapiBufferMode::Safe50ms;
+        cfg.audio_upsample_mode = AudioUpsampleMode::IntegerMultiple;
+        cfg.audio_upsample_max_rate = AudioUpsampleMaxRate::K384;
+        cfg.sox_filter_mode = SoxFilterMode::Ultra33;
+        cfg.audio_output_format = AudioOutputFormat::Int32;
+        cfg.dsd_output_mode = DsdOutputMode::Dop;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.bit_perfect_mode, BitPerfectMode::Strict);
+        assert_eq!(parsed.wasapi_buffer_mode, WasapiBufferMode::Safe50ms);
+        assert_eq!(parsed.audio_upsample_mode, AudioUpsampleMode::IntegerMultiple);
+        assert_eq!(parsed.audio_upsample_max_rate, AudioUpsampleMaxRate::K384);
+        assert_eq!(parsed.sox_filter_mode, SoxFilterMode::Ultra33);
+        assert_eq!(parsed.audio_output_format, AudioOutputFormat::Int32);
+        assert_eq!(parsed.dsd_output_mode, DsdOutputMode::Dop);
+    }
+
+    #[test]
+    fn v041_loudness_limiter_custom_accent_and_mode_separation() {
+        let legacy_json = r#"{"loudness_norm": true}"#;
+        let mut legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        if !legacy_json.contains("\"loudness_norm_mode\"") && legacy.loudness_norm {
+            legacy.loudness_norm_mode = LoudnessNormMode::Dynamic;
+        }
+        legacy.ensure_all_keys();
+        assert_eq!(legacy.effective_loudness_norm_mode(), LoudnessNormMode::Dynamic);
+
+        let mut cfg = AppConfig::default();
+        cfg.set_loudness_norm_mode(LoudnessNormMode::TrackLufs);
+        cfg.loudness_target_lufs = -16;
+        cfg.audio_limiter_enabled = true;
+        cfg.audio_limiter_ceiling_db = -3.0;
+        cfg.accent_color = AccentColor::Custom;
+        cfg.custom_accent_rgb = [255, 80, 140];
+        cfg.separate_mode_playback_state = true;
+        cfg.audio_mode_state = Some(ModePlaybackState {
+            volume: 62.0,
+            muted: false,
+            shuffle: true,
+            loop_mode: LoopMode::One,
+            end_action: EndAction::LoopOne,
+            playback_speed: 1.0,
+        });
+        cfg.video_mode_state = Some(ModePlaybackState {
+            volume: 90.0,
+            muted: false,
+            shuffle: false,
+            loop_mode: LoopMode::Off,
+            end_action: EndAction::Stop,
+            playback_speed: 1.5,
+        });
+        let s = serde_json::to_string(&cfg).unwrap();
+        let mut parsed: AppConfig = serde_json::from_str(&s).unwrap();
+        parsed.ensure_all_keys();
+        assert_eq!(parsed.loudness_norm_mode, LoudnessNormMode::TrackLufs);
+        assert!(parsed.loudness_norm);
+        assert_eq!(parsed.loudness_target_lufs, -16);
+        assert!(parsed.audio_limiter_enabled);
+        assert!((parsed.limiter_linear_limit() - 0.707945).abs() < 0.002);
+        let (r, g, b) = parsed.resolved_accent_rgb(None);
+        assert!((r - 1.0).abs() < 0.01 && (g - 80.0 / 255.0).abs() < 0.01 && (b - 140.0 / 255.0).abs() < 0.01);
+        let (h, sat, val) = rgb_to_hsv(r, g, b);
+        let (r2, g2, b2) = hsv_to_rgb(h, sat, val);
+        assert!((r - r2).abs() < 0.01 && (g - g2).abs() < 0.01 && (b - b2).abs() < 0.01);
+        assert!(parsed.separate_mode_playback_state);
+        assert_eq!(parsed.audio_mode_state.unwrap().volume, 62.0);
+        assert_eq!(parsed.video_mode_state.unwrap().playback_speed, 1.5);
     }
 }

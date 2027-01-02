@@ -32,16 +32,20 @@ Inspired by **Apple Liquid Glass** optics and **Android Material** fluid motion,
 - **Apple Liquid Glass × Android Material Inspired UI**
   - Custom HLSL SM 4.0 optical glass shaders with refraction, specular highlights, and adaptive ink contrast (`Ultra Clear` / `Clear` / `Standard` / `Subtle`, plus `Dark Smoke` and `Solid` no-transparency modes).
   - Optional **Window Corners** setting: Windows Standard (`8px`), **Match UI (`20px` GPU-antialiased DirectComposition rounded corners)**, or Square (`0px`) — automatically squared when maximized or fullscreen.
-  - Dynamic **Album Accent Color** extraction plus 6 curated accent presets.
+  - Dynamic **Album Accent Color** extraction, 6 curated presets, plus a full **Custom HSV Color Picker** with live preview and HEX/HSV readout.
   - Automatic first-launch UI language detection (English by default; automatically selects Japanese when Windows UI language is Japanese, with instant switching in Settings).
   - Optional Material-style animated wavy seekbar, customizable control bar placement (Bottom / Top / Left / Right), and a live drag-and-drop WYSIWYG layout editor separately for Video and Audio modes.
-  - Organized 5-tab Settings window (`Playback` / `Audio` / `Appearance` / `Controls` / `General`) with JSON settings export/import.
+  - Organized 5-tab Settings window (`Playback` / `Audio` / `Appearance` / `Controls` / `General`) with in-app version badge, hover hint bar, automatic gray-out for mutually exclusive options, and JSON settings export/import.
 
-- **Audiophile Audio Quality & Music Mode**
-  - High-precision **SoX resampling** (`audio-swresample-o=resampler=soxr,precision=28`), **Gapless audio playback**, **ReplayGain** (`Off` / `Track` / `Album` with clip prevention), optional **WASAPI Exclusive Mode** (bit-perfect DAC output), **Audio Output Device** switcher, **Equalizer presets** (Flat / Bass / Vocal / Treble / Rock / Classical / Night), and real-time **Loudness Normalization** (`dynaudnorm`).
-  - Responsive dedicated Audio mode that smoothly adapts from compact mini-player (`516×188`) to full window / fullscreen, featuring album art drag-swipe track switching and 5 real-time visualizers (`Bars` / `Spectrum` / `Waveform` / `Mirror` / `Mirror FFT`).
-  - Windows 10 2004+ / Windows 11 **Process-Scoped WASAPI Loopback** captures only SimplePlayer's audio for the visualizer, ignoring system notifications and other apps (toggleable).
-  - Press `I` or click the Info button for detailed, localized media metadata (resolution, FPS, codecs, HDR/color space, sample rate, bit depth, bitrates, tags) with one-click copy.
+- **Audiophile Audio Quality, Custom EQ & Music Mode**
+  - **Bit-Perfect Output** (`DSP Bypass` or `Strict 100%` with safety pause & volume lock), selectable **WASAPI Exclusive Buffer** (`Default` / `Min` / `Safe 50ms`), **DSD Output** (`PCM` or `DoP` passthrough with automatic fallback), **Audio Output Device** dropdown list, and live **Signal Path Verification** card.
+  - **SoX Audio Upsampling** (strict integer-multiple for 44.1k/48k families up to 768 kHz, or fixed 96k/192k/384k), selectable SoX filter precision (`VHQ 28-bit` / `Chebyshev` / `Ultra 33-bit`), **Gapless Playback**, and **ReplayGain** (`Off` / `Track` / `Album`).
+  - **Full Custom EQ Studio**: 7 built-in presets, 10-band GEQ, and up to 24-band **Parametric EQ** (`PK` / `LSC` / `HSC` / `LP` / `HP`) with real-time frequency response graph, auto clip-prevention preamp, double-click 0 dB reset, and **Equalizer APO / AutoEq (`.txt`) & JSON** profile import/export.
+  - **Per-Track Loudness Normalization (ITU-R BS.1770-4 LUFS)** with selectable target (`-14` / `-16` / `-18` / `-23 LUFS`) and zero mid-song pumping (plus legacy dynamic mode), paired with an optional **Peak Limiter (`alimiter`)** for sudden volume spikes.
+  - Non-destructive **Head/Tail Silence Skip** (preserves mid-track rests; compatible with Bit-Perfect & DoP) and **Sleep Timer** with *Finish Current Track* and *Fade Out* options.
+  - Optional **Separate Audio / Video Playback State** (keeps volume, mute, shuffle, loop, and playback speed independent between Music and Video modes).
+  - Responsive dedicated Audio mode (`516×188` to fullscreen) with album art drag-swipe track switching, 5 real-time visualizers (`Bars` / `Spectrum` / `Waveform` / `Mirror` / `Mirror FFT`), **Process-Scoped WASAPI Loopback**, and automatic smooth dummy Mirror/Bars fallback when audio capture is unavailable (e.g., WASAPI Exclusive).
+  - Press `I` or click the Info button for detailed, localized media metadata (resolution, FPS, codecs, HDR/color space, sample rate, bit depth, bitrates, live signal path, tags) with one-click copy.
 
 - **Everyday Windows Media Replacement**
   - **Video Color Adjustments** (Brightness, Contrast, Saturation, Gamma) in Settings and the context menu, plus 90° rotation, horizontal flip, and ±50ms audio/subtitle delay sync.
@@ -104,16 +108,19 @@ UI は **Apple の Liquid Glass** の透明感・光学的なガラス表現と�
 - **Apple Liquid Glass × Android Material 着想の UI**
   - カスタム HLSL シェーダによる屈折・光沢・エッジ表現を備えた Liquid Glass UI（`透明` / `クリア` / `標準` / `濃いめ` の 4 段階の透け感、`ダークスモーク`、`透過オフ` を切替可能）。
   - メインウィンドウの角丸設定に対応（Windows 標準 `8px` / UI に合わせる `20px` の DirectComposition 角丸 / 角丸なし `0px`、最大化・全画面時は自動で直角）。
-  - アルバムアートから自動で主色を抽出して連動するアクセントカラー（および 6 色のプリセット）。
+  - アルバムアートから自動で主色を抽出して連動するアクセントカラー、6 色プリセット、およびリアルタイム反映の**カスタム HSV カラーピッカー**に対応。
   - 初回起動時は Windows の表示言語が日本語なら日本語、それ以外は英語を自動選択（設定から即時切替可能）。
   - 再生中に波打つ Android Material 風の波形シークバー（オン／オフ切替可能）、コントロールバー位置の上・下・左・右切替、動画・音楽モード別のドラッグ＆ドロップ WYSIWYG レイアウト編集に対応。
-  - 見通し良く整理された 5 タブ設定画面（`再生` / `音声` / `外観` / `操作` / `一般`）と JSON 設定インポート／エクスポート。
+  - アプリ内バージョン表記、ホバーヒントバー、排他項目の自動グレーアウトを備えた 5 タブ設定画面（`再生` / `音声` / `外観` / `操作` / `一般`）と JSON 設定インポート／エクスポート。
 
-- **高音質再生・音楽モード・ビジュアライザ**
-  - 高精度 **SoX リサンプリング**（`precision=28`）、**ギャップレス再生**、**ReplayGain**（オフ / トラック / アルバム・クリッピング防止）、**WASAPI 排他モード**（ビットパーフェクト出力）、**出力デバイス切替**、**イコライザプリセット**（フラット / 重低音 / ボーカル / 高音重視 / ロック / クラシック / ナイト）、リアルタイム**音量正規化**（`dynaudnorm`）を搭載。
-  - 最小サイズ（`516×188`）から拡大・全画面までウィンドウサイズに応じて配置を自動最適化する音楽モード、アルバムアートスワイプによる曲送り、5 種類のリアルタイム波形ビジュアライザ（バー / スペクトル / 実波形 / ミラー / ミラー FFT）を備えます。
-  - Windows 10 2004+ / Windows 11 のプロセス単位 WASAPI ループバックに対応し、他アプリや通知音を除外して SimplePlayer の音声のみを波形解析可能（オン／オフ可）。
-  - `I` キーや情報ボタンから日本語／英語対応の詳細メタデータを確認・コピー可能。
+- **高音質再生・カスタム EQ・音楽モード**
+  - **ビットパーフェクト再生**（`DSP バイパス` / `厳密 100%`・安全一時停止ガード付き）、**WASAPI 排他バッファ選択**（標準 / 最小 / 安定 50ms）、**DSD 出力**（`PCM 変換` / `DoP (WASAPI 排他)` パススルー＋自動フォールバック）、**出力デバイス一覧選択**、およびリアルタイムの**シグナルパス検証表示**を搭載。
+  - **SoX 音声アップサンプリング**（44.1k/48k 系の厳密整数倍・上限最大 768kHz、または固定 96k/192k/384k）、SoX フィルタ精度選択（`VHQ 28bit` / `Chebyshev` / `Ultra 33bit`）、**ギャップレス再生**、**ReplayGain**（オフ / トラック / アルバム）。
+  - **自由な EQ スタジオ**: 内蔵 7 プリセットに加え、10 バンド GEQ と最大 24 バンドの**パラメトリック EQ**（`PK` / `LSC` / `HSC` / `LP` / `HP`）、リアルタイム周波数応答グラフ、自動クリップ防止プリゲイン、ダブルクリック 0 dB リセット、**Equalizer APO / AutoEq（`.txt`）・JSON プロファイル読込／書出**に対応。
+  - **曲ごと音量正規化（ITU-R BS.1770-4 LUFS）**（基準音量 `-14` / `-16` / `-18` / `-23 LUFS` 選択可・曲中変動なし／従来の動的モードも選択可）と、突発的な大音量を抑える**爆音抑制リミッター（`alimiter`）**を搭載。
+  - 曲中の無音は維持する**先頭・末尾の無音スキップ**（ビットパーフェクト／DoP 併用可）、**スリープタイマー**（曲の最後まで再生・曲末フェードアウト・元音量自動復元）、**音楽・動画モード別の再生状態分離**（音量・ミュート・シャッフル・ループ・再生速度）に対応。
+  - 最小サイズ（`516×188`）から拡大・全画面まで自動最適化する音楽モード、アルバムアートスワイプ曲送り、5 種類の波形ビジュアライザ、プロセス単位 WASAPI ループバック、および排他出力等で音声取得不可時の滑らかなダミーミラー／バー自動フォールバックを備えます。
+  - `I` キーや情報ボタンから日本語／英語対応の詳細メタデータ・実測シグナルパスを確認・コピー可能。
 
 - **快適な操作と Windows 標準置き換え機能**
   - **映像カラー調整**（明るさ・コントラスト・彩度・ガンマ）、動画・静止画の 90° 回転／左右反転、音声・字幕タイミングの ±50ms 微調整に対応。
