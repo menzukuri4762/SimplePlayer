@@ -15,7 +15,7 @@ use crate::image_viewer::{
     copy_still_image_to_clipboard, save_still_image_wic_transformed, DecodedStillImage,
     ImageCacheService, WM_APP_IMAGE_READY,
 };
-use crate::metadata::{read_audio_metadata, AudioMeta};
+use crate::metadata::{read_audio_metadata, read_replaygain_track_quick, AudioMeta, DecodedImage};
 use crate::mpv_ffi::MpvApi;
 use crate::player::{
     describe_audio_sample_fmt, describe_channels, describe_hdr_transfer,
@@ -33,7 +33,8 @@ use crate::smtc::{
 use crate::thumbnail::{ThumbnailService, WM_APP_THUMB_READY};
 use crate::ui_renderer::{
     compute_audio_layout, compute_audio_top_buttons, compute_empty_layout,
-    generate_audio_canvas_bgra, DrawCtx, HwndSurface, InWindowGlassCard, UiResources,
+    generate_audio_canvas_bgra, top_chrome_pill_width, DrawCtx, HwndSurface, InWindowGlassCard,
+    UiResources,
 };
 use crate::ui_state::*;
 use crate::updater::{UpdateController, UpdateStatus, WM_APP_UPDATE_EVENT};
@@ -46,9 +47,9 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    MonitorFromRect, MonitorFromWindow, ValidateRect, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, CreateSolidBrush, DeleteObject, EnumDisplaySettingsW, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ValidateRect, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HBRUSH, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -83,6 +84,7 @@ const TIMER_INFO_REFRESH: usize = 10;
 const TIMER_SLIDESHOW: usize = 11;
 const TIMER_AUTO_UPDATE: usize = 12;
 const TIMER_SLEEP_TICK: usize = 13;
+const TIMER_HOLD_SPEED: usize = 14;
 
 const WM_APP_SYNC_GEOM: u32 = 0x8000 + 103;
 const WM_APP_OPEN_DIALOG: u32 = 0x8000 + 104;
@@ -255,6 +257,86 @@ struct SleepTimerRuntime {
     last_drawn_rem_sec: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicroFadeKind {
+    FadeOutPause,
+    FadeInResume,
+    FadeOutMute,
+    FadeInUnmute,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AudioMicroFade {
+    kind: MicroFadeKind,
+    start_at: Instant,
+    duration_ms: f32,
+    from_vol: f64,
+    to_vol: f64,
+    restore_vol: f64,
+}
+
+impl AudioMicroFade {
+    fn current_volume(&self, now: Instant) -> (f64, bool) {
+        let elapsed = now.duration_since(self.start_at).as_secs_f32() * 1000.0;
+        let t = (elapsed / self.duration_ms.max(1.0)).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let vol = self.from_vol + (self.to_vol - self.from_vol) * smooth as f64;
+        (vol, t >= 1.0)
+    }
+}
+
+/// Computes iOS-style variable-precision scrubbing position & re-anchors cleanly on tier changes
+/// so pulling perpendicular to the seekbar never causes a position jump.
+pub(crate) fn compute_fine_scrub(
+    axis_cur: f32,
+    perp_dist_dip: f32,
+    bar_len: f32,
+    dur: f64,
+    prev_scale: f32,
+    anchor_axis: f32,
+    anchor_pos: f64,
+) -> (f64, f32, f32, f64) {
+    let new_scale = if perp_dist_dip >= 90.0 {
+        0.25_f32
+    } else if perp_dist_dip >= 36.0 {
+        0.50_f32
+    } else {
+        1.0_f32
+    };
+    if bar_len <= 1.0 || dur <= 0.01 {
+        return (anchor_pos.clamp(0.0, dur.max(0.0)), new_scale, axis_cur, anchor_pos);
+    }
+    let delta_frac = ((axis_cur - anchor_axis) / bar_len) as f64;
+    let pos = (anchor_pos + delta_frac * dur * prev_scale as f64).clamp(0.0, dur);
+    if (new_scale - prev_scale).abs() > 0.01 {
+        (pos, new_scale, axis_cur, pos)
+    } else {
+        (pos, new_scale, anchor_axis, anchor_pos)
+    }
+}
+
+/// Computes cursor-anchored target `(zoom, pan_x, pan_y)` when zooming from `z0` to `z1`.
+pub(crate) fn compute_cursor_zoom_pan(
+    z0: f64,
+    z1: f64,
+    pan_x: f64,
+    pan_y: f64,
+    cursor_norm_x: f64,
+    cursor_norm_y: f64,
+) -> (f64, f64, f64) {
+    let z1 = z1.clamp(-2.0, 4.0);
+    if z1 <= 0.001 {
+        return (z1, 0.0, 0.0);
+    }
+    let inv0 = 1.0 / 2.0_f64.powf(z0).max(0.5);
+    let inv1 = 1.0 / 2.0_f64.powf(z1).max(0.5);
+    let nx = cursor_norm_x.clamp(-0.5, 0.5);
+    let ny = cursor_norm_y.clamp(-0.5, 0.5);
+    let new_px = (pan_x + nx * (inv1 - inv0)).clamp(-2.0, 2.0);
+    let new_py = (pan_y + ny * (inv1 - inv0)).clamp(-2.0, 2.0);
+    (z1, new_px, new_py)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreloadModeRollback {
     expected_kind: MediaKind,
@@ -348,6 +430,7 @@ struct App {
     image_gen: u64,
     visualizer: AudioVisualizer,
     audio_meta: AudioMeta,
+    prev_audio_cover: Option<DecodedImage>,
     meta_worker: Option<MetaWorker>,
     meta_generation: u64,
     silence_worker: Option<SilenceWorker>,
@@ -409,6 +492,19 @@ struct App {
     pending_dialog: Option<PendingDialog>,
     saved_pre_lock_volume: Option<(f64, bool)>,
     pending_eq_apply_at: Option<Instant>,
+    refresh_hz: u32,
+    audio_micro_fade: Option<AudioMicroFade>,
+    hold_speed_origin: Option<f64>,
+    hold_speed_mouse_armed: bool,
+    hold_speed_key_armed: bool,
+    hold_speed_key_vk: Option<u32>,
+    hold_speed_suppressed_click: bool,
+    scrub_anchor_axis: f32,
+    scrub_anchor_pos: f64,
+    pre_pip_state: Option<(RECT, bool, bool)>,
+    pan_vel_x: f32,
+    pan_vel_y: f32,
+    pan_last_time: Option<Instant>,
 }
 
 impl App {
@@ -572,6 +668,7 @@ impl App {
     }
 
     fn finish_sleep_timer_pause(&mut self) {
+        self.cancel_audio_micro_fade(true);
         if let Some(p) = self.player.as_mut() {
             if p.state.loaded && !p.state.is_still_image && !p.state.paused {
                 p.set_paused(true);
@@ -664,6 +761,7 @@ impl App {
                 {
                     let fade_sec = self.config.sleep_timer_fade_sec.clamp(5, 120) as f64;
                     if rem_sec <= fade_sec {
+                        self.cancel_audio_micro_fade(true);
                         let orig = if let Some(v) = st_copy.fade_origin_vol {
                             v
                         } else {
@@ -764,6 +862,7 @@ impl App {
                 }
                 let eff_fade = compute_track_end_fade_sec(self.config.sleep_timer_fade_sec, eff_end);
                 if track_rem <= eff_fade {
+                    self.cancel_audio_micro_fade(true);
                     let orig = if let Some(v) = st_copy.fade_origin_vol {
                         v
                     } else {
@@ -784,6 +883,122 @@ impl App {
                 }
             }
         }
+    }
+
+    fn prefetch_next_track_silence(&mut self) {
+        let len = self.playlist.items.len();
+        if len <= 1 {
+            return;
+        }
+        let next_idx = if self.config.loop_mode == LoopMode::All {
+            (self.playlist.index + 1) % len
+        } else if self.playlist.index + 1 < len {
+            self.playlist.index + 1
+        } else {
+            len
+        };
+        let Some(next_path) = self.playlist.items.get(next_idx).cloned() else {
+            return;
+        };
+        let nkind = classify_path(&next_path);
+        let n_sil = self.config.skip_silence_enabled && nkind == Some(MediaKind::Audio);
+        let n_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs
+            && matches!(nkind, Some(MediaKind::Audio) | Some(MediaKind::Video));
+        if !n_sil && !n_lufs {
+            return;
+        }
+        let nkey = SilenceCacheKey {
+            path: next_path,
+            threshold_db: self.config.skip_silence_threshold_db,
+            min_ms: self.config.skip_silence_min_ms,
+            want_silence: n_sil,
+            want_loudness: n_lufs,
+        };
+        let sw = self
+            .silence_worker
+            .get_or_insert_with(|| SilenceWorker::new(Arc::clone(&self.mpv_api), self.main_hwnd));
+        let _ = sw.request(self.silence_generation, nkey, false);
+    }
+
+    /// Pre-load Track-LUFS & silence resolver called BEFORE `mpv loadfile`:
+    /// - 0ms on cache hit (prefetched / replayed tracks)
+    /// - <1ms if file carries embedded ReplayGain / R128 track gain tags
+    /// - Bounded <=300ms fast scan for first-time untagged tracks so loudness applies from sample 0
+    fn prepare_preload_silence_and_lufs(&mut self, path: &Path, kind: MediaKind) -> Option<f64> {
+        self.silence_generation = self.silence_generation.wrapping_add(1);
+        self.active_silence_bounds = None;
+        self.silence_head_applied = false;
+        self.silence_tail_suppressed = false;
+        self.silence_tail_triggered = false;
+
+        let want_silence = self.config.skip_silence_enabled && kind == MediaKind::Audio;
+        let want_loudness = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs
+            && matches!(kind, MediaKind::Audio | MediaKind::Video);
+        if !want_silence && !want_loudness {
+            return None;
+        }
+
+        let key = SilenceCacheKey {
+            path: path.to_path_buf(),
+            threshold_db: self.config.skip_silence_threshold_db,
+            min_ms: self.config.skip_silence_min_ms,
+            want_silence,
+            want_loudness,
+        };
+        let gen = self.silence_generation;
+        let sw = self
+            .silence_worker
+            .get_or_insert_with(|| SilenceWorker::new(Arc::clone(&self.mpv_api), self.main_hwnd));
+
+        // 1. Instant 0ms read-only cache hit check (does NOT enqueue redundant decode work)
+        if let Some(cached) = sw.lookup_cache(&key) {
+            self.active_silence_bounds = Some(cached);
+            self.prefetch_next_track_silence();
+            if want_loudness {
+                return cached.integrated_lufs.map(|lufs| {
+                    compute_track_lufs_gain_db(
+                        lufs,
+                        cached.sample_peak_dbfs,
+                        self.config.loudness_target_lufs as f64,
+                        self.config.audio_limiter_enabled,
+                    )
+                });
+            }
+            return None;
+        }
+
+        // 2. If Track-LUFS is wanted, try <1ms embedded ReplayGain / R128 tag read first
+        if want_loudness {
+            if let Some((rg_lufs, rg_peak)) = read_replaygain_track_quick(path) {
+                if want_silence {
+                    let _ = sw.request(gen, key, true);
+                }
+                self.prefetch_next_track_silence();
+                return Some(compute_track_lufs_gain_db(
+                    rg_lufs,
+                    rg_peak,
+                    self.config.loudness_target_lufs as f64,
+                    self.config.audio_limiter_enabled,
+                ));
+            }
+            // 3. First-time untagged track: single deduplicated bounded wait (<=300ms) before loadfile
+            if let Some(bounds) = sw.request_and_wait_bounded(gen, key, 300) {
+                self.active_silence_bounds = Some(bounds);
+                self.prefetch_next_track_silence();
+                return bounds.integrated_lufs.map(|lufs| {
+                    compute_track_lufs_gain_db(
+                        lufs,
+                        bounds.sample_peak_dbfs,
+                        self.config.loudness_target_lufs as f64,
+                        self.config.audio_limiter_enabled,
+                    )
+                });
+            }
+        } else {
+            let _ = sw.request(gen, key, true);
+        }
+        self.prefetch_next_track_silence();
+        None
     }
 
     fn request_silence_analysis_for_current(&mut self, path: &Path) {
@@ -816,33 +1031,7 @@ impl App {
             .silence_worker
             .get_or_insert_with(|| SilenceWorker::new(Arc::clone(&self.mpv_api), self.main_hwnd));
         let cached_hit = sw.request(self.silence_generation, key, true);
-        // Opportunistically prefetch next track so subsequent track starts with 0ms delay
-        let len = self.playlist.items.len();
-        if len > 1 {
-            let next_idx = if self.config.loop_mode == LoopMode::All {
-                (self.playlist.index + 1) % len
-            } else if self.playlist.index + 1 < len {
-                self.playlist.index + 1
-            } else {
-                len
-            };
-            if let Some(next_path) = self.playlist.items.get(next_idx) {
-                let nkind = classify_path(next_path);
-                let n_sil = self.config.skip_silence_enabled && nkind == Some(MediaKind::Audio);
-                let n_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs
-                    && matches!(nkind, Some(MediaKind::Audio) | Some(MediaKind::Video));
-                if n_sil || n_lufs {
-                    let nkey = SilenceCacheKey {
-                        path: next_path.clone(),
-                        threshold_db: self.config.skip_silence_threshold_db,
-                        min_ms: self.config.skip_silence_min_ms,
-                        want_silence: n_sil,
-                        want_loudness: n_lufs,
-                    };
-                    let _ = sw.request(self.silence_generation, nkey, false);
-                }
-            }
-        }
+        self.prefetch_next_track_silence();
         if let Some(cached) = cached_hit {
             self.active_silence_bounds = Some(cached);
             if want_loudness {
@@ -875,6 +1064,13 @@ impl App {
     fn capture_mode_playback_state(&self, prev_slot: Option<ModePlaybackState>) -> ModePlaybackState {
         let (vol, muted) = if let Some((ov, om)) = self.saved_pre_lock_volume {
             (ov, om)
+        } else if let Some(fade) = self.audio_micro_fade {
+            let m = match fade.kind {
+                MicroFadeKind::FadeOutMute => true,
+                MicroFadeKind::FadeInUnmute => false,
+                _ => self.player.as_ref().map(|p| p.state.muted).unwrap_or(self.config.muted),
+            };
+            (fade.restore_vol, m)
         } else if let Some(fade_orig) = self.sleep_timer.as_ref().and_then(|s| s.fade_origin_vol) {
             let m = self.player.as_ref().map(|p| p.state.muted).unwrap_or(self.config.muted);
             (fade_orig, m)
@@ -885,6 +1081,8 @@ impl App {
         };
         let speed = if self.is_audio_speed_locked() {
             prev_slot.map(|s| s.playback_speed).unwrap_or(1.0)
+        } else if let Some(orig) = self.hold_speed_origin {
+            orig
         } else {
             self.player.as_ref().map(|p| p.state.speed).unwrap_or(1.0)
         };
@@ -962,6 +1160,13 @@ impl App {
                 if let Some((orig_vol, orig_muted)) = self.saved_pre_lock_volume {
                     self.config.volume = orig_vol;
                     self.config.muted = orig_muted;
+                } else if let Some(fade) = self.audio_micro_fade {
+                    self.config.volume = fade.restore_vol;
+                    self.config.muted = match fade.kind {
+                        MicroFadeKind::FadeOutMute => true,
+                        MicroFadeKind::FadeInUnmute => false,
+                        _ => p.state.muted,
+                    };
                 } else if let Some(fade_orig) = self.sleep_timer.as_ref().and_then(|s| s.fade_origin_vol) {
                     self.config.volume = fade_orig;
                     self.config.muted = p.state.muted;
@@ -1113,6 +1318,7 @@ impl App {
     }
 
     fn mark_manual_seek(&mut self, approx_target_sec: Option<f64>) {
+        self.cancel_audio_micro_fade(true);
         self.silence_head_applied = true;
         if let (Some(target), Some(te)) = (
             approx_target_sec,
@@ -1184,17 +1390,38 @@ impl App {
         true
     }
 
+    fn cancel_audio_micro_fade(&mut self, restore_volume: bool) {
+        if let Some(fade) = self.audio_micro_fade.take() {
+            let max_v = self.config.volume_max;
+            if let Some(p) = self.player.as_mut() {
+                if restore_volume && !p.is_volume_locked_100() {
+                    let v = fade.restore_vol.clamp(0.0, max_v);
+                    p.set_micro_fade_volume(false, v, max_v);
+                    self.ui.anim.vol_display.set_target(v as f32);
+                } else {
+                    p.set_micro_fade_volume(false, p.state.volume, max_v);
+                }
+            }
+        }
+    }
+
     fn apply_audio_volume_lock(&mut self, lock_100: bool, warn_if_boost: bool) {
+        let micro_orig = self.audio_micro_fade.take().map(|f| f.restore_vol);
         if lock_100 {
+            self.release_hold_speed();
             let newly_locked = self.saved_pre_lock_volume.is_none();
-            // If sleep fade was in progress, preserve the pre-fade original volume instead of the faded level
+            // If sleep fade or micro-fade was in progress, preserve the true pre-fade original volume
             let sleep_orig = self
                 .sleep_timer
                 .as_mut()
                 .and_then(|s| s.fade_origin_vol.take());
             let mut paused_for_safety = false;
             if let Some(p) = self.player.as_mut() {
-                let prev_vol = sleep_orig.unwrap_or(p.state.volume);
+                let eff_max = self.config.volume_max.max(100.0);
+                if let Some(mv) = micro_orig {
+                    p.set_micro_fade_volume(false, mv.clamp(0.0, eff_max), eff_max);
+                }
+                let prev_vol = micro_orig.or(sleep_orig).unwrap_or(p.state.volume);
                 let prev_muted = p.state.muted;
                 if newly_locked {
                     self.saved_pre_lock_volume = Some((prev_vol, prev_muted));
@@ -1209,7 +1436,6 @@ impl App {
                     p.set_paused(true);
                     paused_for_safety = true;
                 }
-                let eff_max = self.config.volume_max.max(100.0);
                 if (p.state.volume - 100.0).abs() > 0.05 {
                     p.set_volume(100.0, eff_max);
                 }
@@ -1228,10 +1454,16 @@ impl App {
             let max_v = self.config.volume_max;
             let restore_vol = orig_vol.clamp(0.0, max_v);
             if let Some(p) = self.player.as_mut() {
+                p.set_micro_fade_volume(false, restore_vol, max_v);
                 p.set_volume_preserve_mute(restore_vol, max_v);
                 p.set_mute(orig_muted);
             }
             self.ui.anim.vol_display.set_target(restore_vol as f32);
+        } else if let Some(mv) = micro_orig {
+            let max_v = self.config.volume_max;
+            if let Some(p) = self.player.as_mut() {
+                p.set_micro_fade_volume(false, mv.clamp(0.0, max_v), max_v);
+            }
         }
     }
 
@@ -1342,9 +1574,11 @@ impl App {
         let max_v = self.config.volume_max;
         let cfg_vol = self.config.volume.clamp(0.0, max_v);
         let cfg_muted = self.config.muted;
+        self.cancel_audio_micro_fade(true);
         let is_track_lufs = self.config.effective_loudness_norm_mode() == LoudnessNormMode::TrackLufs;
         if let Some(p) = self.player.as_mut() {
             p.reset_audio_fallbacks();
+            p.set_volume_curve(self.config.volume_curve, max_v);
             p.set_volume_max(max_v);
             if self.saved_pre_lock_volume.is_some() {
                 self.saved_pre_lock_volume = Some((cfg_vol, cfg_muted));
@@ -1570,7 +1804,7 @@ impl App {
     }
 
     fn sync_z_order_all(&self) {
-        let z = if self.config.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let z = if self.config.always_on_top || self.ui.pip_active { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.main_hwnd, z, 0, 0, 0, 0, flags);
@@ -1635,7 +1869,7 @@ impl App {
         }
         let lw = cw as f32 / s;
 
-        let chrome_lw = 188.0_f32;
+        let chrome_lw = top_chrome_pill_width(self.is_loaded() && !self.in_audio_layout() && !self.is_still_image());
         let slide = self.ui.anim.overlay_slide.value;
         let pad_top = 12.0_f32 - slide * 7.0;
         let pad_side = 14.0_f32;
@@ -1933,14 +2167,24 @@ impl App {
         }
     }
 
-    /// Smart 100Hz/adaptive/0Hz animation & fallback live-refraction timer controller:
-    /// - 10ms (with `timeBeginPeriod(1)`) while any spring/fade/hover/drag animation is active
-    /// - 0Hz (completely idle!) in unified D3D11 video mode when no animations are running
-    /// - 16/25/33ms fallback polling ONLY when legacy `wid` mode is active
+    /// Smart 120Hz/60Hz/adaptive/0Hz animation & fallback live-refraction timer controller:
+    /// - 8ms (120fps) on >=110Hz monitors when `high_refresh_anim` is enabled, else 16ms (60fps)
+    /// - 16ms for smooth Empty-state GPU animated gradient whenever not minimized
+    /// - 0Hz (completely idle!) when minimized or idle in unified D3D11 video mode
+    fn active_anim_interval_ms(&self) -> u32 {
+        if self.config.high_refresh_anim && self.refresh_hz >= 110 {
+            8
+        } else {
+            16
+        }
+    }
+
     fn ensure_anim_timer(&mut self) {
+        let active_ms = self.active_anim_interval_ms();
         let want_ms: u32 = if self.is_minimized() {
             0
         } else if self.ui.anim.is_animating()
+            || self.audio_micro_fade.is_some()
             || self.dirty_main
             || self.dirty_settings
             || self.dirty_playlist
@@ -1953,13 +2197,12 @@ impl App {
             || self.is_audio_vis_decaying()
             || (self.is_unified_video() && self.res.has_canvas_luma_in_flight())
         {
-            16
+            active_ms
         } else if !self.is_loaded()
             && !self.loading_file
             && self.config.empty_bg == EmptyBgStyle::AnimatedGradient
-            && (self.main_active || self.ui.mouse_inside_main)
         {
-            33
+            16
         } else if !self.is_unified_video()
             && self.is_loaded()
             && !self.in_audio_layout()
@@ -1975,7 +2218,7 @@ impl App {
         } else {
             0
         };
-        self.set_high_res_timer(want_ms == 16);
+        self.set_high_res_timer(want_ms > 0 && want_ms <= 16);
         if want_ms == self.anim_timer_ms {
             return;
         }
@@ -2127,8 +2370,9 @@ impl App {
             .to_string();
         let pos_str = self.playlist.position_text();
 
+        let show_pip_btn = !is_still;
         let (title_rect, info_btn_rect, playlist_btn_rect, chrome_rect, bottom_rect) = if bars_visible {
-            let chrome_lw = 188.0_f32;
+            let chrome_lw = top_chrome_pill_width(show_pip_btn);
             let chrome_lh = 36.0_f32;
             let pad_top = 12.0_f32 - slide * 7.0;
             let pad_side = 14.0_f32;
@@ -2266,6 +2510,18 @@ impl App {
             None
         };
 
+        let hold_badge_visible = !is_still && self.ui.anim.hold_speed_alpha.value > 0.01;
+        let mut hold_badge_top = if bars_visible {
+            if bar_pos == ControlBarPosition::Top { 142.0 } else { 58.0 }
+        } else {
+            16.0
+        };
+        if let Some(br) = update_banner_rect {
+            if (br.y - hold_badge_top).abs() < 40.0 {
+                hold_badge_top = br.bottom() + 8.0;
+            }
+        }
+
         let toast_txt = self.ui.toast_render_text().map(str::to_string);
         let ta_toast = self.ui.anim.toast_alpha.value.clamp(0.0, 1.0);
         let ts_toast = self.ui.anim.toast_scale.value;
@@ -2278,6 +2534,9 @@ impl App {
             if (br.y - toast_base_y).abs() < 42.0 {
                 toast_base_y = br.bottom() + 8.0;
             }
+        }
+        if hold_badge_visible && (toast_base_y - hold_badge_top).abs() < 36.0 {
+            toast_base_y = hold_badge_top + 36.0;
         }
         let toast_rect = toast_txt.as_ref().map(|txt| {
             let max_tw = (lw - 28.0).clamp(96.0, 360.0);
@@ -2600,10 +2859,12 @@ impl App {
             }
             if let Some(r) = chrome_rect {
                 let mut local_hits = Vec::new();
+                let pip_opt = if show_pip_btn { Some(ui.pip_active) } else { None };
                 ctx.with_pill_transform(r, anim_snap.luma_chrome.value, oa, 1.0, |pctx| {
-                    pctx.draw_top_chrome_pill(
+                    pctx.draw_top_chrome_pill_ex(
                         r.w,
                         r.h,
+                        pip_opt,
                         aot,
                         settings_open,
                         maximized,
@@ -2643,9 +2904,25 @@ impl App {
                 }
             }
             if let Some(r) = thumb_rect {
+                let fine_sc = if ui.dragging_seek { ui.fine_scrub_scale } else { 1.0 };
                 ctx.with_pill_transform(r, anim_snap.luma_bottom.value, ta_thumb, 0.94 + ta_thumb * 0.06, |pctx| {
-                    pctx.draw_thumb_preview_window(r.w, r.h, time_sec, thumb_data.as_deref(), style, cache);
+                    pctx.draw_thumb_preview_window_ex(r.w, r.h, time_sec, fine_sc, thumb_data.as_deref(), style, cache);
                 });
+            } else if let Some(br) = bottom_rect {
+                if ui.dragging_seek && ui.fine_scrub_scale < 0.99 && !pb.is_still_image {
+                    let frac = if pb.duration > 0.01 {
+                        (pb.time_pos / pb.duration).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    ctx.draw_fine_scrub_badge(br, ui.seek_bar_rect, frac, ui.fine_scrub_scale, bar_pos, lw, lh);
+                }
+            }
+            if let Some(rip) = ui.seek_ripple.as_ref().filter(|_| !pb.is_still_image) {
+                ctx.draw_seek_ripple_overlay(lw, lh, rip, anim_snap.seek_ripple_t.value);
+            }
+            if hold_badge_visible {
+                ctx.draw_hold_speed_badge(lw, hold_badge_top, ui.hold_speed_rate, anim_snap.hold_speed_alpha.value);
             }
             if let (Some(r), Some(txt)) = (toast_rect, toast_txt.as_deref()) {
                 ctx.with_pill_transform(r, anim_snap.luma_toast.value, ta_toast, ts_toast, |pctx| {
@@ -2733,8 +3010,90 @@ impl App {
 
         let wavy_target = self.is_wavy_active();
         self.ui.anim.seek_wave_amp.set_target(if wavy_target { 1.0 } else { 0.0 });
+        let zoom_was_active = self.ui.anim.zoom_anim.is_active()
+            || self.ui.anim.pan_x_anim.is_active()
+            || self.ui.anim.pan_y_anim.is_active();
+        let accent_was_active = self.ui.anim.accent_r.is_active()
+            || self.ui.anim.accent_g.is_active()
+            || self.ui.anim.accent_b.is_active();
         let _anim_active = self.ui.anim.tick();
         let wavy_vis = wavy_target && self.ui.anim.seek_wave_amp.value > 0.01;
+
+        // Smooth accent color crossfade
+        if self.ui.anim.accent_seeded {
+            self.res.accent_rgb = (
+                self.ui.anim.accent_r.value.clamp(0.0, 1.0),
+                self.ui.anim.accent_g.value.clamp(0.0, 1.0),
+                self.ui.anim.accent_b.value.clamp(0.0, 1.0),
+            );
+            if accent_was_active {
+                self.dirty_main = true;
+                if self.ui.settings.open {
+                    self.dirty_settings = true;
+                }
+            }
+        }
+        if self.prev_audio_cover.is_some() && self.ui.anim.art_xfade_t.value >= 0.995 {
+            self.prev_audio_cover = None;
+        }
+        if self.ui.seek_ripple.is_some() && self.ui.anim.seek_ripple_t.value >= 0.995 {
+            self.ui.seek_ripple = None;
+            self.dirty_main = true;
+        }
+
+        // Advance smooth audio micro-fade (~70ms pause/resume/mute anti-click)
+        if let Some(fade) = self.audio_micro_fade {
+            let now = Instant::now();
+            let (cur_v, done) = fade.current_volume(now);
+            let max_v = self.config.volume_max;
+            if done {
+                self.audio_micro_fade = None;
+                if let Some(p) = self.player.as_mut() {
+                    match fade.kind {
+                        MicroFadeKind::FadeOutPause => {
+                            if !p.state.paused {
+                                p.set_paused(true);
+                            }
+                            p.set_micro_fade_volume(false, fade.restore_vol, max_v);
+                        }
+                        MicroFadeKind::FadeInResume => {
+                            p.set_micro_fade_volume(false, fade.restore_vol, max_v);
+                        }
+                        MicroFadeKind::FadeOutMute => {
+                            p.set_mute(true);
+                            p.set_micro_fade_volume(false, fade.restore_vol, max_v);
+                        }
+                        MicroFadeKind::FadeInUnmute => {
+                            p.set_micro_fade_volume(false, fade.restore_vol, max_v);
+                        }
+                    }
+                }
+                self.update_vis_timer();
+                self.sync_smtc();
+                self.dirty_main = true;
+            } else if let Some(p) = self.player.as_mut() {
+                p.set_micro_fade_volume(true, cur_v, max_v);
+            }
+        }
+
+        // Advance spring-interpolated zoom & inertial pan
+        let zoom_now_active = self.ui.anim.zoom_anim.is_active()
+            || self.ui.anim.pan_x_anim.is_active()
+            || self.ui.anim.pan_y_anim.is_active();
+        if (zoom_was_active || zoom_now_active) && self.is_loaded() && !self.in_audio_layout() {
+            let z = self.ui.anim.zoom_anim.value as f64;
+            let px = self.ui.anim.pan_x_anim.value as f64;
+            let py = self.ui.anim.pan_y_anim.value as f64;
+            if let Some(p) = self.player.as_mut() {
+                p.set_zoom_pan_direct(z, px, py, !zoom_now_active);
+            }
+            if zoom_was_active && !zoom_now_active && !self.is_still_image() {
+                unsafe {
+                    let _ = SetTimer(self.main_hwnd, TIMER_VSR_DEBOUNCE, 180, None);
+                }
+            }
+            self.dirty_main = true;
+        }
 
         let vis_active = self.is_audio_vis_active();
         let force_dummy_vis = self
@@ -2761,8 +3120,7 @@ impl App {
             || wavy_vis
             || (!self.is_loaded()
                 && !self.loading_file
-                && self.config.empty_bg == EmptyBgStyle::AnimatedGradient
-                && (self.main_active || self.ui.mouse_inside_main))
+                && self.config.empty_bg == EmptyBgStyle::AnimatedGradient)
             || (self.is_unified_video() && self.res.has_canvas_luma_in_flight());
         let need_settings = self.dirty_settings || self.ui.anim.is_settings_animating();
         let need_playlist = self.dirty_playlist || self.ui.anim.is_playlist_animating();
@@ -2868,7 +3226,7 @@ impl App {
             if self.ui.anim.overlay_slide.is_active() || self.ui.anim.overlay_alpha.is_active() {
                 let lw = cw as f32 / s;
                 let slide = self.ui.anim.overlay_slide.value;
-                let chrome_lw = 188.0_f32;
+                let chrome_lw = top_chrome_pill_width(!self.is_still_image());
                 let pad_top = 12.0_f32 - slide * 7.0;
                 let pad_side = 14.0_f32;
                 let chrome_px_w = (chrome_lw * s).round() as i32;
@@ -2938,6 +3296,9 @@ impl App {
         }
 
         let cur_max = self.is_maximized();
+        if cur_max && self.ui.pip_active {
+            self.exit_pip_silent(false);
+        }
         if cur_max != self.last_maximized {
             self.last_maximized = cur_max;
             self.apply_glass_style_all();
@@ -3034,8 +3395,8 @@ impl App {
         }
 
         let slide = self.ui.anim.overlay_slide.value;
-        // 1. Top-right chrome pill (188 DIP concentric 18px-radius Apple capsule)
-        let chrome_lw = 188.0_f32;
+        let show_pip = !self.is_still_image();
+        let chrome_lw = top_chrome_pill_width(show_pip);
         let chrome_lh = 36.0_f32;
         let pad_top = 12.0_f32 - slide * 7.0;
         let pad_side = 14.0_f32;
@@ -3245,6 +3606,7 @@ impl App {
         let vis_wave = &self.visualizer.waveform;
         let ui = &mut self.ui;
         let anim_snap = ui.anim.clone();
+        let prev_cover = self.prev_audio_cover.as_ref();
         let ok = if loading {
             ui.hits_update_banner.clear();
             let lay = compute_empty_layout(lw, lh);
@@ -3294,8 +3656,8 @@ impl App {
         } else if let Some(player) = self.player.as_ref() {
             let pb = &player.state;
             self.main_surf.draw_opaque_canvas(res, s, corner_rad, &cards, capture_rc, Some(&anim_snap), |ctx, w, h, cache| {
-                ctx.draw_audio_mini_player(
-                    w, h, &file_label, &pos_str, has_prev, has_next, pb, meta,
+                ctx.draw_audio_mini_player_ex(
+                    w, h, &file_label, &pos_str, has_prev, has_next, pb, meta, prev_cover,
                     vis_bars, vis_spec, vis_wave, cfg, maximized, is_fs, ui, cache,
                 );
                 if let (Some(tr), Some(txt)) = (toast_rect, toast_txt.as_deref()) {
@@ -3376,6 +3738,7 @@ impl App {
             press_swell: self.ui.anim.press_swell.value,
             screen_rect: hwnd_client_screen_rect(self.top_chrome_hwnd),
         };
+        let show_pip_legacy = self.is_loaded() && !self.in_audio_layout() && !self.is_still_image();
         let anim_snap = self.ui.anim.clone();
         let res = &self.res;
         let ui = &mut self.ui;
@@ -3383,9 +3746,10 @@ impl App {
         let ok1 = self.top_title_surf.draw(res, s_title, &gp_title, Some(&anim_snap), |ctx, w, h, _| {
             ctx.draw_top_title_pill(w, h, &title_str, &pos_str, style);
         });
+        let pip_opt_legacy = if show_pip_legacy { Some(ui.pip_active) } else { None };
         let ok2 = self.top_chrome_surf.draw(res, s_chrome, &gp_chrome, Some(&anim_snap), |ctx, w, h, _| {
-            ctx.draw_top_chrome_pill(
-                w, h, aot, settings_open, maximized, style, ui.hovered_chrome.as_ref(), &mut ui.hits_chrome,
+            ctx.draw_top_chrome_pill_ex(
+                w, h, pip_opt_legacy, aot, settings_open, maximized, style, ui.hovered_chrome.as_ref(), &mut ui.hits_chrome,
             );
         });
         if !ok1 || !ok2 {
@@ -3465,9 +3829,10 @@ impl App {
                 press_swell: 0.0,
                 screen_rect: hwnd_client_screen_rect(self.thumb_hwnd),
             };
+            let fine_sc = if self.ui.dragging_seek { self.ui.fine_scrub_scale } else { 1.0 };
             let res = &self.res;
             let ok = self.thumb_surf.draw(res, s, &gp, None, |ctx, w, h, cache| {
-                ctx.draw_thumb_preview_window(w, h, time_sec, thumb.as_deref(), style, cache);
+                ctx.draw_thumb_preview_window_ex(w, h, time_sec, fine_sc, thumb.as_deref(), style, cache);
             });
             if !ok {
                 self.handle_gpu_failure();
@@ -3956,6 +4321,7 @@ impl App {
         let (iw, ih) = (img.width, img.height);
         self.active_still_image = Some(img);
         self.video_frame_valid = false;
+        self.snap_zoom_pan_anim(0.0, 0.0, 0.0);
         if self.pending_fit_video && iw > 0 && ih > 0 {
             self.pending_fit_video = false;
             self.resize_to_original_size(true);
@@ -3967,6 +4333,12 @@ impl App {
     }
 
     fn load_current_file(&mut self, path: &Path) {
+        self.release_hold_speed();
+        self.cancel_audio_micro_fade(true);
+        self.snap_zoom_pan_anim(0.0, 0.0, 0.0);
+        self.pan_vel_x = 0.0;
+        self.pan_vel_y = 0.0;
+        self.pan_last_time = None;
         if !self.is_loaded() {
             self.loading_file = true;
         }
@@ -3974,6 +4346,9 @@ impl App {
             let _ = KillTimer(self.main_hwnd, TIMER_SINGLE_CLICK);
         }
         let kind = classify_path(path).unwrap_or(MediaKind::Video);
+        if kind == MediaKind::Image && self.ui.pip_active {
+            self.exit_pip_silent(true);
+        }
         if kind != MediaKind::Image || is_animated_image_ext(path) {
             self.stop_slideshow();
         }
@@ -3987,6 +4362,12 @@ impl App {
         self.meta_generation += 1;
         if kind == MediaKind::Audio {
             self.active_still_image = None;
+            if let Some(old_cov) = self.audio_meta.cover.take() {
+                self.prev_audio_cover = Some(old_cov);
+                // Hold previous cover at t=0.0 until WM_APP_META_READY delivers the new track's cover,
+                // ensuring a single smooth crossfade with zero double-fade snap.
+                self.ui.anim.art_xfade_t.snap(0.0);
+            }
             self.audio_meta = AudioMeta {
                 title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio").to_string(),
                 ..Default::default()
@@ -3996,9 +4377,14 @@ impl App {
                 .get_or_insert_with(|| MetaWorker::new(self.main_hwnd));
             mw.request(self.meta_generation, path.to_path_buf());
         } else {
+            self.prev_audio_cover = None;
+            self.ui.anim.art_xfade_t.snap(1.0);
             self.audio_meta = AudioMeta::default();
         }
-        self.sync_accent_color();
+        // Defer Album accent transition until WM_APP_META_READY so colors glide Cover A -> Cover B directly
+        if !(kind == MediaKind::Audio && self.config.accent_color == AccentColor::Album) {
+            self.sync_accent_color();
+        }
 
         // Fast native WIC + GPU still-image path (handles CMYK/YCCK/EXIF JPEGs & instant prefetched switching!)
         let try_native_wic = kind == MediaKind::Image && !is_animated_image_ext(path) && self.is_unified_video();
@@ -4083,10 +4469,11 @@ impl App {
 
         self.active_still_image = None;
         self.image_gen += 1;
+        let initial_lufs_gain = self.prepare_preload_silence_and_lufs(path, kind);
         let pre_outcome = if let Some(p) = self.player.as_mut() {
             self.video_frame_valid = false;
             self.res.invalidate_canvas();
-            Some(p.load_file_with_config(path, &self.config))
+            Some(p.load_file_with_config(path, &self.config, initial_lufs_gain))
         } else {
             None
         };
@@ -4110,7 +4497,6 @@ impl App {
                 }
             }
         }
-        self.request_silence_analysis_for_current(path);
         self.refresh_audio_signal_path();
         self.apply_layout_for_kind(kind);
         self.update_window_title(path);
@@ -4142,11 +4528,20 @@ impl App {
         self.video_frame_valid = false;
 
         if want_audio {
+            let mut preserved_video_rect = false;
+            if self.ui.pip_active {
+                self.ui.pip_active = false;
+                if let Some((orig_rc, _was_max, _prev_aot)) = self.pre_pip_state.take() {
+                    self.saved_video_rect = orig_rc;
+                    preserved_video_rect = true;
+                }
+                self.sync_z_order_all();
+            }
             self.set_cursor_hidden(false);
             if self.is_fullscreen() {
                 self.set_fullscreen(false);
             }
-            if !self.is_maximized() && !self.is_minimized() {
+            if !preserved_video_rect && !self.is_maximized() && !self.is_minimized() {
                 unsafe {
                     let _ = GetWindowRect(self.main_hwnd, &mut self.saved_video_rect);
                 }
@@ -4214,6 +4609,9 @@ impl App {
         if self.is_fullscreen() == enable {
             return;
         }
+        if enable && self.ui.pip_active {
+            self.exit_pip_silent(true);
+        }
         WIN_FLAGS.with(|f| f.fullscreen.set(enable));
         self.apply_glass_style_all();
         if enable {
@@ -4267,9 +4665,473 @@ impl App {
             self.set_fullscreen(false);
             return;
         }
+        if self.ui.pip_active {
+            self.exit_pip_silent(false);
+        }
         unsafe {
             let _ = ShowWindow(self.main_hwnd, if self.is_maximized() { SW_RESTORE } else { SW_MAXIMIZE });
         }
+    }
+
+    fn exit_pip_silent(&mut self, restore_rect: bool) {
+        if !self.ui.pip_active {
+            return;
+        }
+        self.ui.pip_active = false;
+        let saved = self.pre_pip_state.take();
+        self.sync_z_order_all();
+        if restore_rect {
+            if let Some((rc, was_max, _prev_aot)) = saved {
+                unsafe {
+                    if was_max {
+                        let _ = ShowWindow(self.main_hwnd, SW_MAXIMIZE);
+                    } else {
+                        let w = (rc.right - rc.left).max(360);
+                        let h = (rc.bottom - rc.top).max(220);
+                        let work = self.current_monitor_work_area();
+                        let (cx, cy) = clamp_rect_to_work(rc.left, rc.top, w, h, work);
+                        let _ = SetWindowPos(self.main_hwnd, HWND::default(), cx, cy, w, h, SWP_NOZORDER);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_pip_mode(&mut self) {
+        if self.ui.pip_active {
+            self.exit_pip_silent(true);
+            self.show_toast(self.t("ピクチャーインピクチャー: オフ", "Picture-in-Picture: Off"));
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        if !self.is_loaded() || self.in_audio_layout() || self.is_still_image() {
+            return;
+        }
+        if self.is_fullscreen() {
+            self.set_fullscreen(false);
+        }
+        let was_max = self.is_maximized();
+        let saved_rc = if !was_max && !self.is_minimized() {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.main_hwnd, &mut rc);
+            }
+            rc
+        } else {
+            self.saved_video_rect
+        };
+        let prev_aot = self.config.always_on_top;
+        self.pre_pip_state = Some((saved_rc, was_max, prev_aot));
+        if was_max {
+            unsafe {
+                let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+            }
+        }
+
+        let s = self.dpi_scale();
+        let work = self.current_monitor_work_area();
+        let (vw, vh) = self
+            .player
+            .as_ref()
+            .map(|p| p.state.effective_video_size())
+            .unwrap_or((16, 9));
+        let aspect = if vw > 0 && vh > 0 {
+            (vw as f64 / vh as f64).clamp(0.45, 2.8)
+        } else {
+            16.0 / 9.0
+        };
+        let min_w = (360.0 * s).round() as i32;
+        let min_h = (220.0 * s).round() as i32;
+        let mut pw = (420.0 * s).round() as i32;
+        let mut ph = (pw as f64 / aspect).round() as i32;
+        if ph < min_h {
+            ph = min_h;
+            pw = (ph as f64 * aspect).round() as i32;
+        }
+        if pw < min_w {
+            pw = min_w;
+            ph = (pw as f64 / aspect).round().max(min_h as f64) as i32;
+        }
+        let work_w = (work.right - work.left).max(min_w);
+        let work_h = (work.bottom - work.top).max(min_h);
+        pw = pw.min((work_w as f32 * 0.45) as i32).max(min_w).min(work_w);
+        ph = ph.min((work_h as f32 * 0.45) as i32).max(min_h).min(work_h);
+
+        let margin = (20.0 * s).round() as i32;
+        let px = work.right - pw - margin;
+        let py = work.bottom - ph - margin;
+        let (cx, cy) = clamp_rect_to_work(px, py, pw, ph, work);
+
+        self.ui.pip_active = true;
+        unsafe {
+            let _ = SetWindowPos(self.main_hwnd, HWND_TOPMOST, cx, cy, pw, ph, SWP_SHOWWINDOW);
+        }
+        self.sync_z_order_all();
+        self.show_toast(self.t("ピクチャーインピクチャー: オン", "Picture-in-Picture: On"));
+        self.sync_floating_geometry_and_draw();
+    }
+
+    fn snap_zoom_pan_anim(&mut self, z: f64, px: f64, py: f64) {
+        self.ui.anim.zoom_anim.snap(z as f32);
+        self.ui.anim.pan_x_anim.snap(px as f32);
+        self.ui.anim.pan_y_anim.snap(py as f32);
+    }
+
+    fn apply_zoom_delta(&mut self, delta_zoom: f64, cursor_client_px: Option<(i32, i32)>) {
+        if self.in_audio_layout() || !self.is_loaded() {
+            return;
+        }
+        if !self.config.smooth_zoom_pan {
+            let pct = self.player.as_mut().map(|p| p.adjust_zoom(delta_zoom)).unwrap_or(100);
+            if let Some(p) = self.player.as_ref() {
+                self.snap_zoom_pan_anim(p.state.zoom, p.state.pan_x, p.state.pan_y);
+            }
+            self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+
+        let (cur_z, cur_px, cur_py) = if self.ui.anim.zoom_anim.is_active()
+            || self.ui.anim.pan_x_anim.is_active()
+            || self.ui.anim.pan_y_anim.is_active()
+        {
+            (
+                self.ui.anim.zoom_anim.target as f64,
+                self.ui.anim.pan_x_anim.target as f64,
+                self.ui.anim.pan_y_anim.target as f64,
+            )
+        } else {
+            let (z, px, py) = self
+                .player
+                .as_ref()
+                .map(|p| (p.state.zoom, p.state.pan_x, p.state.pan_y))
+                .unwrap_or((0.0, 0.0, 0.0));
+            self.snap_zoom_pan_anim(z, px, py);
+            (z, px, py)
+        };
+        let (cw, ch) = self.client_size();
+        let (nx, ny) = cursor_client_px
+            .map(|(cx, cy)| (cx as f64 / cw.max(1) as f64 - 0.5, cy as f64 / ch.max(1) as f64 - 0.5))
+            .unwrap_or((0.0, 0.0));
+        let (nz, npx, npy) = compute_cursor_zoom_pan(cur_z, cur_z + delta_zoom, cur_px, cur_py, nx, ny);
+        self.ui.anim.zoom_anim.set_target(nz as f32);
+        self.ui.anim.pan_x_anim.set_target(npx as f32);
+        self.ui.anim.pan_y_anim.set_target(npy as f32);
+        let pct = (2.0_f64.powf(nz) * 100.0).round() as i32;
+        self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
+        self.ensure_anim_timer();
+    }
+
+    fn trigger_seek_ripple(&mut self, delta_sec: f64) {
+        if self.is_still_image() {
+            return;
+        }
+        let side: i8 = if delta_sec >= 0.0 { 1 } else { -1 };
+        let step_i = delta_sec.round() as i32;
+        let now = Instant::now();
+        let new_expires = now + Duration::from_millis(900);
+        let total = if let Some(prev) = self.ui.seek_ripple.as_mut() {
+            if prev.side == side && now <= prev.expires_at {
+                prev.acc_sec = prev.acc_sec.saturating_add(step_i);
+                prev.expires_at = new_expires;
+                prev.acc_sec
+            } else {
+                prev.side = side;
+                prev.acc_sec = step_i;
+                prev.expires_at = new_expires;
+                step_i
+            }
+        } else {
+            self.ui.seek_ripple = Some(SeekRippleState {
+                side,
+                acc_sec: step_i,
+                expires_at: new_expires,
+            });
+            step_i
+        };
+        self.ui.anim.seek_ripple_t.snap(0.0);
+        self.ui.anim.seek_ripple_t.set_target(1.0);
+        if self.is_unified_video() && !self.in_audio_layout() {
+            self.dirty_main = true;
+            self.ensure_anim_timer();
+        } else {
+            let unit = self.t("秒", "s");
+            let msg = if total >= 0 {
+                format!("+{}{}", total, unit)
+            } else {
+                format!("{}{}", total, unit)
+            };
+            self.show_toast(msg);
+        }
+    }
+
+    fn can_engage_hold_speed(&self) -> bool {
+        self.config.hold_speed_enabled
+            && self.is_loaded()
+            && !self.is_still_image()
+            && !self.in_audio_layout()
+            && !self.is_audio_speed_locked()
+            && self
+                .player
+                .as_ref()
+                .map(|p| !p.state.paused && !p.state.eof_reached)
+                .unwrap_or(false)
+    }
+
+    fn engage_hold_speed(&mut self) {
+        if !self.can_engage_hold_speed() || self.ui.hold_speed_active {
+            return;
+        }
+        let cur = self.player.as_ref().map(|p| p.state.speed).unwrap_or(1.0);
+        let rate = self.config.hold_speed_rate.clamp(1.25, 4.0);
+        self.hold_speed_origin = Some(cur);
+        if let Some(p) = self.player.as_mut() {
+            p.set_speed(rate);
+        }
+        self.ui.hold_speed_active = true;
+        self.ui.hold_speed_rate = rate;
+        self.ui.anim.hold_speed_alpha.set_target(1.0);
+        if !self.is_unified_video() {
+            self.show_toast(format!("» {:.1}x", rate));
+        }
+        self.dirty_main = true;
+        self.ensure_anim_timer();
+    }
+
+    fn release_hold_speed(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_HOLD_SPEED);
+        }
+        self.hold_speed_mouse_armed = false;
+        self.hold_speed_key_armed = false;
+        self.hold_speed_key_vk = None;
+        if self.ui.hold_speed_active {
+            self.ui.hold_speed_active = false;
+            self.ui.anim.hold_speed_alpha.set_target(0.0);
+            if let Some(orig) = self.hold_speed_origin.take() {
+                if !self.is_audio_speed_locked() {
+                    if let Some(p) = self.player.as_mut() {
+                        p.set_speed(orig);
+                    }
+                }
+            }
+            self.dirty_main = true;
+            self.ensure_anim_timer();
+        } else {
+            self.hold_speed_origin = None;
+        }
+    }
+
+    fn should_use_audio_micro_fade(&self) -> bool {
+        self.config.audio_micro_fade
+            && self.is_loaded()
+            && !self.is_still_image()
+            && !self.is_audio_volume_locked()
+            && !self.is_dsp_bypassed()
+            && self
+                .sleep_timer
+                .as_ref()
+                .and_then(|s| s.fade_origin_vol)
+                .is_none()
+    }
+
+    fn toggle_play_pause_with_fade(&mut self) {
+        self.release_hold_speed();
+        if !self.should_use_audio_micro_fade() {
+            self.cancel_audio_micro_fade(true);
+            if let Some(p) = self.player.as_mut() {
+                p.toggle_pause();
+            }
+            self.ui.anim.play_pulse.impulse(6.5);
+            self.wake_overlay();
+            self.update_vis_timer();
+            self.sync_smtc();
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        let max_v = self.config.volume_max;
+        let now = Instant::now();
+        // Rapid double-press reversal during an active pause/resume fade
+        if let Some(prev) = self.audio_micro_fade {
+            if matches!(prev.kind, MicroFadeKind::FadeOutPause | MicroFadeKind::FadeInResume) {
+                let (cur_v, _) = prev.current_volume(now);
+                let next_kind = if prev.kind == MicroFadeKind::FadeOutPause {
+                    MicroFadeKind::FadeInResume
+                } else {
+                    MicroFadeKind::FadeOutPause
+                };
+                let to_vol = if next_kind == MicroFadeKind::FadeOutPause { 0.0 } else { prev.restore_vol };
+                self.audio_micro_fade = Some(AudioMicroFade {
+                    kind: next_kind,
+                    start_at: now,
+                    duration_ms: 68.0,
+                    from_vol: cur_v,
+                    to_vol,
+                    restore_vol: prev.restore_vol,
+                });
+                self.ui.anim.play_pulse.impulse(6.5);
+                self.wake_overlay();
+                self.ensure_anim_timer();
+                return;
+            }
+            self.cancel_audio_micro_fade(true);
+        }
+        let (paused, eof, muted, cur_vol) = match self.player.as_ref() {
+            Some(p) => (p.state.paused, p.state.eof_reached, p.state.muted, p.state.volume),
+            None => return,
+        };
+        if muted || cur_vol <= 0.5 || eof {
+            if let Some(p) = self.player.as_mut() {
+                p.toggle_pause();
+            }
+            self.ui.anim.play_pulse.impulse(6.5);
+            self.wake_overlay();
+            self.update_vis_timer();
+            self.sync_smtc();
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        if paused {
+            // Unpause silently at 0% then fade up over 70ms
+            if let Some(p) = self.player.as_mut() {
+                p.set_micro_fade_volume(true, 0.0, max_v);
+                p.set_paused(false);
+            }
+            self.audio_micro_fade = Some(AudioMicroFade {
+                kind: MicroFadeKind::FadeInResume,
+                start_at: now,
+                duration_ms: 70.0,
+                from_vol: 0.0,
+                to_vol: cur_vol,
+                restore_vol: cur_vol,
+            });
+        } else {
+            // Fade down to 0% over 68ms, then pause and restore state volume cleanly
+            self.audio_micro_fade = Some(AudioMicroFade {
+                kind: MicroFadeKind::FadeOutPause,
+                start_at: now,
+                duration_ms: 68.0,
+                from_vol: cur_vol,
+                to_vol: 0.0,
+                restore_vol: cur_vol,
+            });
+        }
+        self.ui.anim.play_pulse.impulse(6.5);
+        self.wake_overlay();
+        self.update_vis_timer();
+        self.sync_smtc();
+        self.sync_floating_geometry_and_draw();
+        self.ensure_anim_timer();
+    }
+
+    fn toggle_mute_with_fade(&mut self) {
+        if self.is_audio_volume_locked() {
+            self.show_toast(self.t(
+                "厳密ビットパーフェクト／DoP 中は音量 100% 固定です（DAC側で調整してください）",
+                "Volume is locked at 100% in Strict Bit-Perfect / DoP mode",
+            ));
+            return;
+        }
+        let max_v = self.config.volume_max;
+        let playing = self
+            .player
+            .as_ref()
+            .map(|p| !p.state.paused && !p.state.eof_reached)
+            .unwrap_or(false);
+        if !self.should_use_audio_micro_fade() || !playing {
+            self.cancel_audio_micro_fade(true);
+            let muted = if let Some(p) = self.player.as_mut() {
+                p.toggle_mute();
+                p.state.muted
+            } else {
+                false
+            };
+            self.config.muted = muted;
+            self.schedule_config_save();
+            self.update_vis_timer();
+            self.show_toast(if muted {
+                self.t("ミュート", "Muted")
+            } else {
+                self.t("ミュート解除", "Unmuted")
+            });
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.audio_micro_fade {
+            if matches!(prev.kind, MicroFadeKind::FadeOutMute | MicroFadeKind::FadeInUnmute) {
+                let (cur_v, _) = prev.current_volume(now);
+                let next_kind = if prev.kind == MicroFadeKind::FadeOutMute {
+                    MicroFadeKind::FadeInUnmute
+                } else {
+                    MicroFadeKind::FadeOutMute
+                };
+                let will_mute = next_kind == MicroFadeKind::FadeOutMute;
+                self.audio_micro_fade = Some(AudioMicroFade {
+                    kind: next_kind,
+                    start_at: now,
+                    duration_ms: 65.0,
+                    from_vol: cur_v,
+                    to_vol: if will_mute { 0.0 } else { prev.restore_vol },
+                    restore_vol: prev.restore_vol,
+                });
+                self.config.muted = will_mute;
+                self.schedule_config_save();
+                self.show_toast(if will_mute { self.t("ミュート", "Muted") } else { self.t("ミュート解除", "Unmuted") });
+                self.ensure_anim_timer();
+                return;
+            }
+            self.cancel_audio_micro_fade(true);
+        }
+        let (was_muted, cur_vol) = match self.player.as_ref() {
+            Some(p) => (p.state.muted, p.state.volume),
+            None => return,
+        };
+        if cur_vol <= 0.5 {
+            let muted = if let Some(p) = self.player.as_mut() {
+                p.toggle_mute();
+                p.state.muted
+            } else {
+                !was_muted
+            };
+            self.config.muted = muted;
+            self.schedule_config_save();
+            self.update_vis_timer();
+            self.show_toast(if muted { self.t("ミュート", "Muted") } else { self.t("ミュート解除", "Unmuted") });
+            self.sync_floating_geometry_and_draw();
+            return;
+        }
+        if was_muted {
+            if let Some(p) = self.player.as_mut() {
+                p.set_micro_fade_volume(true, 0.0, max_v);
+                p.set_mute(false);
+            }
+            self.audio_micro_fade = Some(AudioMicroFade {
+                kind: MicroFadeKind::FadeInUnmute,
+                start_at: now,
+                duration_ms: 68.0,
+                from_vol: 0.0,
+                to_vol: cur_vol,
+                restore_vol: cur_vol,
+            });
+            self.config.muted = false;
+            self.show_toast(self.t("ミュート解除", "Unmuted"));
+        } else {
+            self.audio_micro_fade = Some(AudioMicroFade {
+                kind: MicroFadeKind::FadeOutMute,
+                start_at: now,
+                duration_ms: 65.0,
+                from_vol: cur_vol,
+                to_vol: 0.0,
+                restore_vol: cur_vol,
+            });
+            self.config.muted = true;
+            self.show_toast(self.t("ミュート", "Muted"));
+        }
+        self.schedule_config_save();
+        self.update_vis_timer();
+        self.sync_floating_geometry_and_draw();
+        self.ensure_anim_timer();
     }
 
     fn set_always_on_top(&mut self, enable: bool) {
@@ -4308,6 +5170,7 @@ impl App {
         if let Some(p) = self.player.as_mut() {
             p.reset_zoom_pan();
         }
+        self.snap_zoom_pan_anim(0.0, 0.0, 0.0);
 
         let s = self.dpi_scale();
         let min_w = (360.0 * s).round() as i32;
@@ -4368,14 +5231,7 @@ impl App {
                 if self.is_still_image() {
                     self.execute_action(Action::ToggleSlideshow);
                 } else {
-                    if let Some(p) = self.player.as_mut() {
-                        p.toggle_pause();
-                    }
-                    self.ui.anim.play_pulse.impulse(6.5);
-                    self.wake_overlay();
-                    self.update_vis_timer();
-                    self.sync_smtc();
-                    self.sync_floating_geometry_and_draw();
+                    self.toggle_play_pause_with_fade();
                 }
             }
             Action::SeekBack => {
@@ -4388,7 +5244,7 @@ impl App {
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(-step);
                     }
-                    self.show_toast(if is_en(lang) { format!("-{}s", step as i32) } else { format!("-{}秒", step as i32) });
+                    self.trigger_seek_ripple(-step);
                 }
             }
             Action::SeekForward => {
@@ -4401,7 +5257,7 @@ impl App {
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(step);
                     }
-                    self.show_toast(if is_en(lang) { format!("+{}s", step as i32) } else { format!("+{}秒", step as i32) });
+                    self.trigger_seek_ripple(step);
                 }
             }
             Action::SeekBackFine => {
@@ -4434,7 +5290,7 @@ impl App {
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(-step);
                     }
-                    self.show_toast(if is_en(lang) { format!("-{}s", step.round() as i32) } else { format!("-{}秒", step.round() as i32) });
+                    self.trigger_seek_ripple(-step);
                 }
             }
             Action::LongSeekForward => {
@@ -4445,7 +5301,7 @@ impl App {
                     if let Some(p) = self.player.as_mut() {
                         p.seek_relative(step);
                     }
-                    self.show_toast(if is_en(lang) { format!("+{}s", step.round() as i32) } else { format!("+{}秒", step.round() as i32) });
+                    self.trigger_seek_ripple(step);
                 }
             }
             Action::ToggleShuffle => {
@@ -4473,28 +5329,7 @@ impl App {
                 self.adjust_volume(-step);
             }
             Action::Mute => {
-                if self.is_audio_volume_locked() {
-                    self.show_toast(self.t(
-                        "厳密ビットパーフェクト／DoP 中は音量 100% 固定です（DAC側で調整してください）",
-                        "Volume is locked at 100% in Strict Bit-Perfect / DoP mode",
-                    ));
-                    return;
-                }
-                let muted = if let Some(p) = self.player.as_mut() {
-                    p.toggle_mute();
-                    p.state.muted
-                } else {
-                    false
-                };
-                self.config.muted = muted;
-                self.schedule_config_save();
-                self.update_vis_timer();
-                self.show_toast(if muted {
-                    self.t("ミュート", "Muted")
-                } else {
-                    self.t("ミュート解除", "Unmuted")
-                });
-                self.sync_floating_geometry_and_draw();
+                self.toggle_mute_with_fade();
             }
             Action::ToggleLoudnessNorm => {
                 let next_mode = if self.config.effective_loudness_norm_mode() == LoudnessNormMode::Off {
@@ -4642,16 +5477,31 @@ impl App {
                 self.sync_floating_geometry_and_draw();
             }
             Action::Fullscreen => self.set_fullscreen(!self.is_fullscreen()),
+            Action::TogglePip => self.toggle_pip_mode(),
             Action::OriginalSize => self.resize_to_original_size(false),
             Action::FitWindow => {
                 if self.in_audio_layout() || !self.is_loaded() {
                     return;
                 }
-                if let Some(p) = self.player.as_mut() {
-                    p.reset_zoom_pan();
+                if self.config.smooth_zoom_pan {
+                    if let Some(p) = self.player.as_ref() {
+                        if !self.ui.anim.zoom_anim.is_active() {
+                            self.snap_zoom_pan_anim(p.state.zoom, p.state.pan_x, p.state.pan_y);
+                        }
+                    }
+                    self.ui.anim.zoom_anim.set_target(0.0);
+                    self.ui.anim.pan_x_anim.set_target(0.0);
+                    self.ui.anim.pan_y_anim.set_target(0.0);
+                    self.show_toast(self.t("ウィンドウにフィット", "Fit to window"));
+                    self.ensure_anim_timer();
+                } else {
+                    if let Some(p) = self.player.as_mut() {
+                        p.reset_zoom_pan();
+                    }
+                    self.snap_zoom_pan_anim(0.0, 0.0, 0.0);
+                    self.show_toast(self.t("ウィンドウにフィット", "Fit to window"));
+                    self.sync_floating_geometry_and_draw();
                 }
-                self.show_toast(self.t("ウィンドウにフィット", "Fit to window"));
-                self.sync_floating_geometry_and_draw();
             }
             Action::AlwaysOnTop => self.set_always_on_top(!self.config.always_on_top),
             Action::NextFile => self.next_file(),
@@ -4699,6 +5549,7 @@ impl App {
                     ));
                     return;
                 }
+                self.release_hold_speed();
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(step)).unwrap_or(1.0);
                 self.on_playback_speed_changed(s);
@@ -4713,6 +5564,7 @@ impl App {
                     ));
                     return;
                 }
+                self.release_hold_speed();
                 let step = self.config.speed_step;
                 let s = self.player.as_mut().map(|p| p.adjust_speed(-step)).unwrap_or(1.0);
                 self.on_playback_speed_changed(s);
@@ -4720,6 +5572,7 @@ impl App {
                 self.sync_floating_geometry_and_draw();
             }
             Action::SpeedReset => {
+                self.release_hold_speed();
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(1.0);
                 }
@@ -4791,20 +5644,10 @@ impl App {
                 }
             }
             Action::ZoomIn => {
-                if self.in_audio_layout() || !self.is_loaded() {
-                    return;
-                }
-                let pct = self.player.as_mut().map(|p| p.adjust_zoom(0.15)).unwrap_or(100);
-                self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
-                self.sync_floating_geometry_and_draw();
+                self.apply_zoom_delta(0.15, None);
             }
             Action::ZoomOut => {
-                if self.in_audio_layout() || !self.is_loaded() {
-                    return;
-                }
-                let pct = self.player.as_mut().map(|p| p.adjust_zoom(-0.15)).unwrap_or(100);
-                self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
-                self.sync_floating_geometry_and_draw();
+                self.apply_zoom_delta(-0.15, None);
             }
             Action::OpenFile => self.request_dialog(PendingDialog::OpenMedia),
             Action::ToggleMediaInfo => self.toggle_media_info(),
@@ -4823,6 +5666,7 @@ impl App {
             ));
             return;
         }
+        self.cancel_audio_micro_fade(true);
         let max_v = self.config.volume_max;
         let (vol, muted) = if let Some(p) = self.player.as_mut() {
             let next = p.state.volume + delta;
@@ -4890,10 +5734,10 @@ impl App {
         } else {
             PLAYLIST_WIN_H as f32
         };
-        let ph_dip = (84.0 + self.playlist.items.len().max(1) as f32 * row_h + 10.0).clamp(126.0, max_h);
+        let ph_dip = (112.0 + self.playlist.items.len().max(1) as f32 * row_h + 10.0).clamp(156.0, max_h);
 
         // Auto-scroll so the currently playing item is cleanly visible near top-third
-        let list_h = (ph_dip - 86.0).max(32.0);
+        let list_h = (ph_dip - 118.0).max(32.0);
         let max_s = (self.playlist.items.len() as f32 * row_h + 4.0 - list_h).max(0.0);
         let desired = (self.playlist.index as f32 * row_h - list_h * 0.35).clamp(0.0, max_s);
         self.ui.playlist_panel.scroll_y = desired;
@@ -4936,6 +5780,9 @@ impl App {
             return;
         }
         self.ui.playlist_panel.open = false;
+        self.ui.playlist_panel.search_focused = false;
+        self.ui.playlist_panel.pending_high_surrogate = None;
+        self.ui.playlist_panel.search_query.clear();
         self.last_playlist_close = Some(Instant::now());
         let was_dragging = self.ui.playlist_panel.dragging_scroll;
         self.ui.playlist_panel.dragging_scroll = false;
@@ -5719,6 +6566,18 @@ impl App {
                     self.draw_playlist_panel();
                 }
             }
+            HitId::PlaylistSearchBox => {
+                self.ui.playlist_panel.search_focused = true;
+                self.draw_playlist_panel();
+            }
+            HitId::PlaylistSearchClear => {
+                self.ui.playlist_panel.search_query.clear();
+                self.ui.playlist_panel.search_focused = true;
+                self.ui.playlist_panel.scroll_y = 0.0;
+                self.ui.playlist_panel.scroll_target = 0.0;
+                self.ui.anim.playlist_scroll_y.snap(0.0);
+                self.draw_playlist_panel();
+            }
             HitId::PlaylistScrollTrack => {
                 self.ui.playlist_panel.dragging_scroll = true;
                 self.update_playlist_scroll_from_y(y_dip);
@@ -5993,6 +6852,16 @@ impl App {
                 has_submenu: false,
                 enabled: true,
                 command: MenuCommand::ToggleLoop,
+            });
+        }
+        if loaded && !is_audio && !is_still {
+            items.push(MenuEntry {
+                label: tr(lang, "ピクチャーインピクチャー (PiP)", "Picture-in-Picture (PiP)").into(),
+                shortcut: key_of(Action::TogglePip),
+                checked: self.ui.pip_active,
+                has_submenu: false,
+                enabled: true,
+                command: MenuCommand::TogglePip,
             });
         }
         items.push(MenuEntry {
@@ -6600,6 +7469,7 @@ impl App {
                     ));
                     return;
                 }
+                self.release_hold_speed();
                 if let Some(p) = self.player.as_mut() {
                     p.set_speed(sp);
                 }
@@ -6703,6 +7573,7 @@ impl App {
             MenuCommand::FrameBackStep => self.execute_action(Action::FrameBackStep),
             MenuCommand::Screenshot => self.execute_action(Action::Screenshot),
             MenuCommand::ToggleLoop => self.execute_action(Action::ToggleLoop),
+            MenuCommand::TogglePip => self.toggle_pip_mode(),
             MenuCommand::ToggleAlwaysOnTop => self.execute_action(Action::AlwaysOnTop),
             MenuCommand::ToggleMediaInfo => self.toggle_media_info(),
             MenuCommand::OpenSettings => self.toggle_settings(),
@@ -6849,11 +7720,21 @@ impl App {
             v if v >= -45 => 2.0,
             _ => 3.0,
         };
+        let hold_r_i = match (self.config.hold_speed_rate * 100.0).round() as u32 {
+            v if v <= 175 => 0.0,
+            v if v <= 225 => 1.0,
+            v if v <= 275 => 2.0,
+            _ => 3.0,
+        };
+        let vcurve_i = match self.config.volume_curve {
+            VolumeCurve::Linear => 0.0,
+            VolumeCurve::Logarithmic => 1.0,
+        };
         self.ui.anim.seed_segments(&[
             seek_i, fine_i, vstep_i, vmax_i, end_i, start_i, qual_i, theme_i, glass_i, hide_i,
             ss_i, empty_i, speed_i, sub_i, pos_i, edge_i, vis_i, lang_i, ss_int_i, aqual_i, rg_i,
             corner_i, bp_i, wbuf_i, up_i, upmax_i, sox_i, afmt_i, dsd_i, sil_db_i, sil_ms_i, fade_i,
-            norm_i, lufs_i, lim_i,
+            norm_i, lufs_i, lim_i, hold_r_i, vcurve_i,
         ]);
         self.ui.anim.seed_toggles(&[
             self.config.thumbnail_preview,
@@ -6882,6 +7763,10 @@ impl App {
             self.config.sleep_timer_fade_out,
             self.config.audio_limiter_enabled,
             self.config.separate_mode_playback_state,
+            self.config.audio_micro_fade,
+            self.config.hold_speed_enabled,
+            self.config.smooth_zoom_pan,
+            self.config.high_refresh_anim,
         ]);
         self.ui.anim.settings_scroll_y.snap(self.ui.settings.scroll_y);
         self.ui.settings.scroll_target = self.ui.settings.scroll_y;
@@ -6914,6 +7799,10 @@ impl App {
             HitId::ToggleSleepFadeOut => self.config.sleep_timer_fade_out,
             HitId::ToggleAudioLimiter => self.config.audio_limiter_enabled,
             HitId::ToggleSeparateModeState => self.config.separate_mode_playback_state,
+            HitId::ToggleAudioMicroFade => self.config.audio_micro_fade,
+            HitId::ToggleHoldSpeed => self.config.hold_speed_enabled,
+            HitId::ToggleSmoothZoomPan => self.config.smooth_zoom_pan,
+            HitId::ToggleHighRefreshAnim => self.config.high_refresh_anim,
             _ => false,
         }
     }
@@ -7319,7 +8208,22 @@ impl App {
 
     fn sync_accent_color(&mut self) {
         self.res.album_accent_rgb = self.audio_meta.accent_rgb;
-        self.res.accent_rgb = self.config.resolved_accent_rgb(self.audio_meta.accent_rgb);
+        let (tr, tg, tb) = self.config.resolved_accent_rgb(self.audio_meta.accent_rgb);
+        let immediate = !self.ui.anim.accent_seeded
+            || self.ui.settings.dragging_accent_sv
+            || self.ui.settings.dragging_accent_hue;
+        if immediate {
+            self.ui.anim.accent_r.snap(tr);
+            self.ui.anim.accent_g.snap(tg);
+            self.ui.anim.accent_b.snap(tb);
+            self.ui.anim.accent_seeded = true;
+            self.res.accent_rgb = (tr, tg, tb);
+        } else {
+            self.ui.anim.accent_r.set_target(tr);
+            self.ui.anim.accent_g.set_target(tg);
+            self.ui.anim.accent_b.set_target(tb);
+            self.ensure_anim_timer();
+        }
     }
 
     fn update_custom_accent_from_hsv(&mut self, h: f32, s: f32, v: f32) {
@@ -7769,6 +8673,73 @@ impl App {
                         self.config.video_mode_state = Some(snap);
                     }
                 }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleAudioMicroFade => {
+                self.config.audio_micro_fade = !self.config.audio_micro_fade;
+                self.ui.anim.set_toggle_target(26, self.config.audio_micro_fade);
+                if !self.config.audio_micro_fade {
+                    self.cancel_audio_micro_fade(true);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetVolumeCurve(curve) => {
+                self.config.volume_curve = curve;
+                self.ui.anim.seg_pos[36].set_target(match curve {
+                    VolumeCurve::Linear => 0.0,
+                    VolumeCurve::Logarithmic => 1.0,
+                });
+                let max_v = self.config.volume_max;
+                if let Some(p) = self.player.as_mut() {
+                    p.set_volume_curve(curve, max_v);
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleHoldSpeed => {
+                self.config.hold_speed_enabled = !self.config.hold_speed_enabled;
+                self.ui.anim.set_toggle_target(27, self.config.hold_speed_enabled);
+                if !self.config.hold_speed_enabled {
+                    self.release_hold_speed();
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::SetHoldSpeedRate(rate_x100) => {
+                let rate = (rate_x100 as f64 / 100.0).clamp(1.25, 4.0);
+                self.config.hold_speed_rate = rate;
+                self.ui.anim.seg_pos[35].set_target(match rate_x100 {
+                    v if v <= 175 => 0.0,
+                    v if v <= 225 => 1.0,
+                    v if v <= 275 => 2.0,
+                    _ => 3.0,
+                });
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleSmoothZoomPan => {
+                self.config.smooth_zoom_pan = !self.config.smooth_zoom_pan;
+                self.ui.anim.set_toggle_target(28, self.config.smooth_zoom_pan);
+                if !self.config.smooth_zoom_pan {
+                    if let Some(p) = self.player.as_ref() {
+                        self.snap_zoom_pan_anim(p.state.zoom, p.state.pan_x, p.state.pan_y);
+                    }
+                }
+                self.schedule_config_save();
+                self.draw_settings();
+                self.ensure_anim_timer();
+            }
+            HitId::ToggleHighRefreshAnim => {
+                self.config.high_refresh_anim = !self.config.high_refresh_anim;
+                self.ui.anim.set_toggle_target(29, self.config.high_refresh_anim);
+                self.refresh_hz = monitor_refresh_hz(self.main_hwnd);
                 self.schedule_config_save();
                 self.draw_settings();
                 self.ensure_anim_timer();
@@ -8950,6 +9921,7 @@ impl App {
 
     fn handle_bar_click(&mut self, hit: HitId, x_dip: f32, y_dip: f32, capture_hwnd: HWND) {
         match hit {
+            HitId::BtnPip => self.toggle_pip_mode(),
             HitId::BtnPin => self.execute_action(Action::AlwaysOnTop),
             HitId::BtnSettings => self.toggle_settings(),
             HitId::BtnMediaInfo => self.toggle_media_info(),
@@ -8983,6 +9955,7 @@ impl App {
                     ));
                     return;
                 }
+                self.release_hold_speed();
                 let presets = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                 let cur = self.playback().speed;
                 let next = presets.iter().copied().find(|&p| p > cur + 0.05).unwrap_or(presets[0]);
@@ -9006,7 +9979,8 @@ impl App {
             HitId::BtnOpenFile => self.execute_action(Action::OpenFile),
             HitId::SeekBar => {
                 self.ui.dragging_seek = true;
-                self.seek_to_point(x_dip, y_dip);
+                self.ui.fine_scrub_scale = 1.0;
+                self.seek_to_point_initial(x_dip, y_dip);
                 unsafe { SetCapture(capture_hwnd); }
             }
             HitId::VolumeBar => {
@@ -9025,20 +9999,79 @@ impl App {
         }
     }
 
+    fn seek_to_point_initial(&mut self, x_dip: f32, y_dip: f32) {
+        let r = self.ui.seek_bar_rect;
+        let dur = self.player.as_ref().map(|p| p.state.duration).unwrap_or(0.0);
+        if dur <= 0.01 {
+            return;
+        }
+        let is_vert = r.h > r.w;
+        let (frac, axis) = if is_vert {
+            if r.h <= 1.0 { return; }
+            (((y_dip - r.y) / r.h).clamp(0.0, 1.0) as f64, y_dip)
+        } else {
+            if r.w <= 1.0 { return; }
+            (((x_dip - r.x) / r.w).clamp(0.0, 1.0) as f64, x_dip)
+        };
+        let target = frac * dur;
+        self.scrub_anchor_axis = axis;
+        self.scrub_anchor_pos = target;
+        self.ui.fine_scrub_scale = 1.0;
+        self.mark_manual_seek(Some(target));
+        if let Some(p) = self.player.as_mut() {
+            p.state.time_pos = target;
+            p.seek_absolute(target);
+        }
+        if self.in_audio_layout() {
+            self.draw_main_window();
+        } else {
+            self.draw_bottom_bar();
+        }
+    }
+
     fn seek_to_point(&mut self, x_dip: f32, y_dip: f32) {
         let r = self.ui.seek_bar_rect;
         let dur = self.player.as_ref().map(|p| p.state.duration).unwrap_or(0.0);
         if dur <= 0.01 {
             return;
         }
-        let frac = if r.h > r.w {
+        let is_vert = r.h > r.w;
+        let (axis_cur, perp_dist, bar_len) = if is_vert {
             if r.h <= 1.0 { return; }
-            ((y_dip - r.y) / r.h).clamp(0.0, 1.0) as f64
+            let cx = r.x + r.w * 0.5;
+            (y_dip, (x_dip - cx).abs(), r.h)
         } else {
             if r.w <= 1.0 { return; }
-            ((x_dip - r.x) / r.w).clamp(0.0, 1.0) as f64
+            let cy = r.y + r.h * 0.5;
+            (x_dip, (y_dip - cy).abs(), r.w)
         };
-        let target = frac * dur;
+        let prev_scale = self.ui.fine_scrub_scale;
+        let (target, new_scale, new_anchor_axis, new_anchor_pos) = compute_fine_scrub(
+            axis_cur,
+            perp_dist,
+            bar_len,
+            dur,
+            prev_scale,
+            self.scrub_anchor_axis,
+            self.scrub_anchor_pos,
+        );
+        self.ui.fine_scrub_scale = new_scale;
+        self.scrub_anchor_axis = new_anchor_axis;
+        self.scrub_anchor_pos = new_anchor_pos;
+        if !self.is_unified_video()
+            && !self.in_audio_layout()
+            && !self.config.thumbnail_preview
+            && (new_scale - prev_scale).abs() > 0.01
+        {
+            let lbl = if new_scale <= 0.30 {
+                "1/4x"
+            } else if new_scale < 0.99 {
+                "1/2x"
+            } else {
+                "1x"
+            };
+            self.show_toast(format!("{}: {}", self.t("シーク精度", "Scrub Precision"), lbl));
+        }
         self.mark_manual_seek(Some(target));
         if let Some(p) = self.player.as_mut() {
             p.state.time_pos = target;
@@ -9055,6 +10088,7 @@ impl App {
         if self.is_audio_volume_locked() {
             return;
         }
+        self.cancel_audio_micro_fade(true);
         let r = self.ui.volume_bar_rect;
         let frac = if r.h > r.w {
             if r.h <= 1.0 { return; }
@@ -9103,12 +10137,17 @@ impl App {
             self.ensure_anim_timer();
             return;
         }
-        let frac = if is_vert {
-            ((y_dip - r.y) / r.h).clamp(0.0, 1.0)
+        let (frac, sec) = if self.ui.dragging_seek {
+            let cur_pos = self.player.as_ref().map(|p| p.state.time_pos).unwrap_or(0.0).clamp(0.0, dur);
+            ((cur_pos / dur).clamp(0.0, 1.0) as f32, cur_pos)
         } else {
-            ((x_dip - r.x) / r.w).clamp(0.0, 1.0)
+            let f = if is_vert {
+                ((y_dip - r.y) / r.h).clamp(0.0, 1.0)
+            } else {
+                ((x_dip - r.x) / r.w).clamp(0.0, 1.0)
+            };
+            (f, f as f64 * dur)
         };
-        let sec = frac as f64 * dur;
         self.ui.seek_hover.active = true;
         self.ui.seek_hover.frac = frac;
         let (bx, by) = if self.is_unified_video() {
@@ -9116,8 +10155,18 @@ impl App {
         } else {
             (0.0, 0.0)
         };
-        self.ui.seek_hover.hover_x = x_dip.clamp(r.x, r.right()) - bx;
-        self.ui.seek_hover.hover_y = y_dip.clamp(r.y, r.bottom()) - by;
+        let anchor_x = if self.ui.dragging_seek && !is_vert {
+            r.x + r.w * frac
+        } else {
+            x_dip.clamp(r.x, r.right())
+        };
+        let anchor_y = if self.ui.dragging_seek && is_vert {
+            r.y + r.h * frac
+        } else {
+            y_dip.clamp(r.y, r.bottom())
+        };
+        self.ui.seek_hover.hover_x = anchor_x - bx;
+        self.ui.seek_hover.hover_y = anchor_y - by;
         self.ui.seek_hover.time_sec = sec;
         self.ui.anim.thumb_alpha.set_target(1.0);
         self.ui.anim.seek_hover_t.set_target(1.0);
@@ -9146,6 +10195,17 @@ impl App {
         self.ensure_anim_timer();
     }
 
+    fn cursor_client_px(&self) -> Option<(i32, i32)> {
+        let mut cp = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut cp).is_ok() {
+                let origin = self.client_screen_origin();
+                return Some((cp.x - origin.x, cp.y - origin.y));
+            }
+        }
+        None
+    }
+
     fn handle_mouse_wheel(&mut self, delta: i16) {
         if self.ui.context_menu.is_some() {
             return;
@@ -9156,9 +10216,8 @@ impl App {
         if self.is_still_image() {
             match self.config.mouse.image_wheel {
                 ImageWheelAction::Zoom => {
-                    let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-                    self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
-                    self.sync_floating_geometry_and_draw();
+                    let cpx = self.cursor_client_px();
+                    self.apply_zoom_delta(steps * 0.14, cpx);
                 }
                 ImageWheelAction::PrevNext => {
                     if steps > 0.0 { self.prev_file(); } else { self.next_file(); }
@@ -9168,12 +10227,8 @@ impl App {
         }
 
         if ctrl {
-            if self.in_audio_layout() || !self.is_loaded() {
-                return;
-            }
-            let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-            self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
-            self.sync_floating_geometry_and_draw();
+            let cpx = self.cursor_client_px();
+            self.apply_zoom_delta(steps * 0.14, cpx);
             return;
         }
 
@@ -9190,16 +10245,11 @@ impl App {
                 if let Some(p) = self.player.as_mut() {
                     p.seek_relative(delta);
                 }
-                let unit = self.t("秒", "s");
-                self.show_toast(if steps > 0.0 { format!("+{}{}", st as i32, unit) } else { format!("-{}{}", st as i32, unit) });
+                self.trigger_seek_ripple(delta);
             }
             WheelAction::Zoom => {
-                if self.in_audio_layout() || !self.is_loaded() {
-                    return;
-                }
-                let pct = self.player.as_mut().map(|p| p.adjust_zoom(steps * 0.14)).unwrap_or(100);
-                self.show_toast(format!("{}: {}%", self.t("ズーム", "Zoom"), pct));
-                self.sync_floating_geometry_and_draw();
+                let cpx = self.cursor_client_px();
+                self.apply_zoom_delta(steps * 0.14, cpx);
             }
         }
     }
@@ -9323,6 +10373,7 @@ impl App {
                 }
                 0xB2 => {
                     // VK_MEDIA_STOP
+                    self.cancel_audio_micro_fade(true);
                     if self.is_still_image() {
                         self.stop_slideshow();
                         self.sync_floating_geometry_and_draw();
@@ -9351,10 +10402,44 @@ impl App {
         }
 
         if let Some(action) = self.config.match_key(ctrl, shift, alt, vk) {
+            if action == Action::PlayPause {
+                if is_repeat && self.hold_speed_key_vk == Some(vk) {
+                    return;
+                }
+                if !is_repeat && !ctrl && !shift && !alt && self.can_engage_hold_speed() {
+                    self.hold_speed_key_armed = true;
+                    self.hold_speed_key_vk = Some(vk);
+                    unsafe {
+                        let _ = SetTimer(self.main_hwnd, TIMER_HOLD_SPEED, 280, None);
+                    }
+                    return;
+                }
+            }
             if is_repeat && !action.is_repeatable() {
                 return;
             }
             self.execute_action(action);
+            return;
+        }
+
+        // Ctrl+F opens folder playlist panel and focuses incremental search
+        if !is_repeat && ctrl && !shift && !alt && vk == 0x46 && !self.playlist.items.is_empty() {
+            if !self.ui.playlist_panel.open {
+                self.open_playlist_panel();
+            }
+            self.ui.playlist_panel.search_focused = true;
+            self.draw_playlist_panel();
+        }
+    }
+
+    fn handle_key_up(&mut self, vk: u32) {
+        if self.hold_speed_key_vk == Some(vk) {
+            let was_armed = self.hold_speed_key_armed;
+            let was_active = self.ui.hold_speed_active;
+            self.release_hold_speed();
+            if was_armed && !was_active {
+                self.execute_action(Action::PlayPause);
+            }
         }
     }
 
@@ -9593,6 +10678,17 @@ impl App {
                     self.config.audio_window_w = (rc.right - rc.left).max((AUDIO_WIN_W as f32 * s).round() as i32);
                     self.config.audio_window_h = (rc.bottom - rc.top).max((AUDIO_WIN_H as f32 * s).round() as i32);
                 }
+            } else if self.ui.pip_active {
+                // Never persist temporary PiP corner dimensions; preserve pre-PiP geometry
+                if let Some((rc, was_max, _)) = self.pre_pip_state {
+                    self.config.window_maximized = was_max;
+                    if !was_max {
+                        self.config.window_x = Some(rc.left);
+                        self.config.window_y = Some(rc.top);
+                        self.config.window_w = (rc.right - rc.left).max(360);
+                        self.config.window_h = (rc.bottom - rc.top).max(220);
+                    }
+                }
             } else {
                 let max = self.is_maximized();
                 self.config.window_maximized = max;
@@ -9689,6 +10785,8 @@ impl App {
 
     /// Explicitly terminates libmpv, timers, GPU/DComp surfaces, and workers BEFORE DestroyWindow!
     fn shutdown_engines(&mut self) {
+        self.release_hold_speed();
+        self.cancel_audio_micro_fade(false);
         self.updater.cancel_and_shutdown();
         self.stop_slideshow();
         self.smtc = None;
@@ -9729,6 +10827,7 @@ impl App {
             let _ = KillTimer(self.main_hwnd, TIMER_VSR_DEBOUNCE);
             let _ = KillTimer(self.main_hwnd, TIMER_SAVE_CONFIG);
             let _ = KillTimer(self.main_hwnd, TIMER_SUBMENU_CLOSE);
+            let _ = KillTimer(self.main_hwnd, TIMER_HOLD_SPEED);
         }
         // Signal all background workers to unwind concurrently before tearing down engines
         if let Some(mw) = self.meta_worker.as_ref() {
@@ -9768,12 +10867,18 @@ impl App {
 
     fn reset_all_drags(&mut self) {
         self.ui.dragging_seek = false;
+        self.ui.fine_scrub_scale = 1.0;
+        self.ui.seek_hover.active = false;
+        self.ui.anim.thumb_alpha.set_target(0.0);
         self.ui.dragging_volume = false;
         self.reset_settings_drags(false);
+        self.release_hold_speed();
+        self.hold_speed_suppressed_click = false;
         self.ui.anim.press_swell.set_target(0.0);
         self.left_down_pt = None;
         self.left_dragged = false;
         self.pan_last_pt = None;
+        self.pan_last_time = None;
         self.drag_hwnd_origin = None;
         self.art_swipe_down = None;
         self.art_swipe_active = false;
@@ -9825,6 +10930,31 @@ fn dpi_scale_for_point(pt: POINT, fallback: f32) -> f32 {
         }
     }
     fallback
+}
+
+fn monitor_refresh_hz(hwnd: HWND) -> u32 {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(
+                PCWSTR(mi.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool()
+            {
+                let hz = dm.dmDisplayFrequency;
+                if (24..=500).contains(&hz) {
+                    return hz;
+                }
+            }
+        }
+    }
+    60
 }
 
 fn monitor_info_for_window(hwnd: HWND) -> MONITORINFO {
@@ -9996,7 +11126,25 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            with_app(|a| {
+                a.refresh_hz = monitor_refresh_hz(hwnd);
+                a.ensure_anim_timer();
+            });
             let _ = PostMessageW(hwnd, WM_APP_SYNC_GEOM, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|a| {
+                a.refresh_hz = monitor_refresh_hz(hwnd);
+                a.ensure_anim_timer();
+            });
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE => {
+            with_app(|a| {
+                a.refresh_hz = monitor_refresh_hz(hwnd);
+                a.ensure_anim_timer();
+            });
             return LRESULT(0);
         }
         WM_NCHITTEST => {
@@ -10061,12 +11209,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 with_app(|a| {
                     a.main_active = false;
                     a.ui.mouse_inside_main = false;
+                    a.release_hold_speed();
                     a.set_cursor_hidden(false);
                     a.close_menus();
                     a.ensure_anim_timer();
                 });
             } else if with_app(|a| {
                 a.main_active = true;
+                a.refresh_hz = monitor_refresh_hz(hwnd);
                 a.sync_floating_geometry_and_draw();
                 a.ensure_anim_timer();
             })
@@ -10303,24 +11453,48 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     a.wake_overlay();
                 }
 
-                if let Some((dx0, dy0)) = a.left_down_pt {
-                    if (x - dx0).abs() + (y - dy0).abs() >= 5 {
-                        a.left_dragged = true;
-                        let _ = KillTimer(a.main_hwnd, TIMER_SINGLE_CLICK);
-                        let zoomed = a.player.as_ref().map(|p| p.state.zoom > 0.01).unwrap_or(false);
-                        if zoomed {
-                            let (cw, ch) = a.client_size();
-                            if let Some((px, py)) = a.pan_last_pt {
-                                let ddx = (x - px) as f64 / cw.max(1) as f64;
-                                let ddy = (y - py) as f64 / ch.max(1) as f64;
-                                if let Some(p) = a.player.as_mut() {
-                                    p.add_pan(ddx, ddy);
-                                }
+                if !a.ui.hold_speed_active {
+                    if let Some((dx0, dy0)) = a.left_down_pt {
+                        if (x - dx0).abs() + (y - dy0).abs() >= 5 {
+                            a.left_dragged = true;
+                            let _ = KillTimer(a.main_hwnd, TIMER_SINGLE_CLICK);
+                            if a.hold_speed_mouse_armed {
+                                let _ = KillTimer(a.main_hwnd, TIMER_HOLD_SPEED);
+                                a.hold_speed_mouse_armed = false;
                             }
-                            a.pan_last_pt = Some((x, y));
-                        } else if !a.is_fullscreen() {
-                            a.left_down_pt = None;
-                            return true;
+                            let zoomed = a.player.as_ref().map(|p| p.state.zoom > 0.01).unwrap_or(false);
+                            if zoomed {
+                                let (cw, ch) = a.client_size();
+                                let now = Instant::now();
+                                if let Some((px, py)) = a.pan_last_pt {
+                                    let ddx = (x - px) as f64 / cw.max(1) as f64;
+                                    let ddy = (y - py) as f64 / ch.max(1) as f64;
+                                    if let Some(p) = a.player.as_mut() {
+                                        let old_x = p.state.pan_x;
+                                        let old_y = p.state.pan_y;
+                                        p.add_pan(ddx, ddy);
+                                        let nx = p.state.pan_x;
+                                        let ny = p.state.pan_y;
+                                        a.ui.anim.pan_x_anim.snap(nx as f32);
+                                        a.ui.anim.pan_y_anim.snap(ny as f32);
+                                        let dt = a
+                                            .pan_last_time
+                                            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.004, 0.08))
+                                            .unwrap_or(0.016);
+                                        let vx = ((nx - old_x) as f32) / dt;
+                                        let vy = ((ny - old_y) as f32) / dt;
+                                        a.pan_vel_x = a.pan_vel_x * 0.45 + vx * 0.55;
+                                        a.pan_vel_y = a.pan_vel_y * 0.45 + vy * 0.55;
+                                        a.dirty_main = true;
+                                    }
+                                }
+                                a.pan_last_pt = Some((x, y));
+                                a.pan_last_time = Some(now);
+                                a.ensure_anim_timer();
+                            } else if !a.is_fullscreen() {
+                                a.left_down_pt = None;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -10450,13 +11624,25 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
                 a.left_down_pt = Some((x, y));
                 a.pan_last_pt = Some((x, y));
+                a.pan_vel_x = 0.0;
+                a.pan_vel_y = 0.0;
+                a.pan_last_time = None;
+                if let Some(p) = a.player.as_ref() {
+                    a.ui.anim.pan_x_anim.snap(p.state.pan_x as f32);
+                    a.ui.anim.pan_y_anim.snap(p.state.pan_y as f32);
+                }
                 a.left_dragged = false;
+                a.hold_speed_suppressed_click = false;
+                if a.can_engage_hold_speed() {
+                    a.hold_speed_mouse_armed = true;
+                    let _ = SetTimer(a.main_hwnd, TIMER_HOLD_SPEED, 280, None);
+                }
                 SetCapture(hwnd);
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let (x, _y) = lparam_xy(lparam);
+            let (x, y) = lparam_xy(lparam);
             with_app(|a| {
                 a.drag_hwnd_origin = None;
                 a.ui.anim.press_swell.set_target(0.0);
@@ -10495,18 +11681,66 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     return;
                 }
                 if a.ui.dragging_seek || a.ui.dragging_volume {
+                    let was_seek = a.ui.dragging_seek;
                     a.ui.dragging_seek = false;
+                    a.ui.fine_scrub_scale = 1.0;
                     a.ui.dragging_volume = false;
+                    if was_seek {
+                        let s = a.dpi_scale();
+                        let dx = x as f32 / s;
+                        let dy = y as f32 / s;
+                        if !a.ui.seek_bar_rect.contains(dx, dy) {
+                            a.ui.seek_hover.active = false;
+                            a.ui.anim.thumb_alpha.set_target(0.0);
+                        }
+                    }
                     let _ = ReleaseCapture();
+                    if a.in_audio_layout() {
+                        a.draw_main_window();
+                    } else if a.is_unified_video() {
+                        a.draw_video_canvas(false);
+                    }
                     return;
                 }
                 let was_down = a.left_down_pt.take().is_some();
                 let dragged = a.left_dragged;
                 a.left_dragged = false;
                 a.pan_last_pt = None;
+                let pan_t = a.pan_last_time.take();
                 let _ = ReleaseCapture();
 
-                if was_down && !dragged && a.is_loaded() && !a.is_still_image() && !a.in_audio_layout() {
+                let suppress_click = a.hold_speed_suppressed_click || a.ui.hold_speed_active;
+                if suppress_click || a.hold_speed_mouse_armed {
+                    a.hold_speed_suppressed_click = false;
+                    a.release_hold_speed();
+                }
+
+                // Launch gentle inertial pan glide if user flicked a zoomed video/image
+                if dragged && a.config.smooth_zoom_pan {
+                    let zoomed = a.player.as_ref().map(|p| p.state.zoom > 0.01).unwrap_or(false);
+                    if zoomed && pan_t.map(|t| t.elapsed().as_millis() <= 60).unwrap_or(false) {
+                        let speed = a.pan_vel_x.hypot(a.pan_vel_y);
+                        if speed > 0.025 {
+                            if let Some(p) = a.player.as_ref() {
+                                let vx = a.pan_vel_x.clamp(-2.5, 2.5);
+                                let vy = a.pan_vel_y.clamp(-2.5, 2.5);
+                                let z = p.state.zoom as f32;
+                                let px = p.state.pan_x as f32;
+                                let py = p.state.pan_y as f32;
+                                a.ui.anim.zoom_anim.snap(z);
+                                a.ui.anim.pan_x_anim.snap(px);
+                                a.ui.anim.pan_y_anim.snap(py);
+                                a.ui.anim.pan_x_anim.velocity = vx * 0.65;
+                                a.ui.anim.pan_y_anim.velocity = vy * 0.65;
+                                a.ui.anim.pan_x_anim.set_target((px + vx * 0.13).clamp(-2.0, 2.0));
+                                a.ui.anim.pan_y_anim.set_target((py + vy * 0.13).clamp(-2.0, 2.0));
+                                a.ensure_anim_timer();
+                            }
+                        }
+                    }
+                }
+
+                if was_down && !dragged && !suppress_click && a.is_loaded() && !a.is_still_image() && !a.in_audio_layout() {
                     if a.config.mouse.left_click == LeftClickAction::PlayPause {
                         let (cw, _) = a.client_size();
                         let fx = x as f32 / cw.max(1) as f32;
@@ -10526,6 +11760,8 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let (x, y) = lparam_xy(lparam);
             with_app(|a| {
                 let _ = KillTimer(a.main_hwnd, TIMER_SINGLE_CLICK);
+                a.release_hold_speed();
+                a.hold_speed_suppressed_click = false;
                 a.left_down_pt = None;
                 a.left_dragged = false;
                 a.drag_hwnd_origin = None;
@@ -10547,21 +11783,20 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let (cw, _) = a.client_size();
                         let fx = x as f32 / cw.max(1) as f32;
                         let step = a.config.edge_seek_sec;
-                        let unit = a.t("秒", "s");
                         if fx < 0.25 {
                             let est = a.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
                             a.mark_manual_seek(est);
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(-step);
                             }
-                            a.show_toast(format!("-{}{}", step.round() as i32, unit));
+                            a.trigger_seek_ripple(-step);
                         } else if fx > 0.75 {
                             let est = a.player.as_ref().map(|p| p.state.time_pos + step);
                             a.mark_manual_seek(est);
                             if let Some(p) = a.player.as_mut() {
                                 p.seek_relative(step);
                             }
-                            a.show_toast(format!("+{}{}", step.round() as i32, unit));
+                            a.trigger_seek_ripple(step);
                         }
                     }
                     return;
@@ -10583,14 +11818,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let (cw, _) = a.client_size();
                     let fx = x as f32 / cw.max(1) as f32;
                     let step = a.config.edge_seek_sec;
-                    let unit = a.t("秒", "s");
                     if fx < 0.25 {
                         let est = a.player.as_ref().map(|p| (p.state.time_pos - step).max(0.0));
                         a.mark_manual_seek(est);
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(-step);
                         }
-                        a.show_toast(format!("-{}{}", step.round() as i32, unit));
+                        a.trigger_seek_ripple(-step);
                         return;
                     } else if fx > 0.75 {
                         let est = a.player.as_ref().map(|p| p.state.time_pos + step);
@@ -10598,7 +11832,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         if let Some(p) = a.player.as_mut() {
                             p.seek_relative(step);
                         }
-                        a.show_toast(format!("+{}{}", step.round() as i32, unit));
+                        a.trigger_seek_ripple(step);
                         return;
                     }
                 }
@@ -10671,6 +11905,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             with_app(|a| a.handle_key_down(vk, is_repeat));
+            return LRESULT(0);
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wparam.0 as u32;
+            with_app(|a| a.handle_key_up(vk));
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -10746,6 +11985,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 }
                 SMTC_CMD_STOP => {
+                    a.cancel_audio_micro_fade(true);
                     if let Some(p) = a.player.as_mut() {
                         if !p.state.paused {
                             p.toggle_pause();
@@ -10827,7 +12067,17 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let item = a.meta_worker.as_ref().and_then(|mw| mw.take_result());
                 if let Some((gen, meta)) = item {
                     if gen == a.meta_generation {
+                        let had_cover = a.prev_audio_cover.is_some() || a.audio_meta.cover.is_some();
+                        if let Some(cur_cov) = a.audio_meta.cover.take() {
+                            a.prev_audio_cover = Some(cur_cov);
+                        }
+                        let new_has_cover = meta.cover.is_some();
                         a.audio_meta = meta;
+                        if had_cover || new_has_cover {
+                            a.ui.anim.art_xfade_t.snap(0.0);
+                            a.ui.anim.art_xfade_t.set_target(1.0);
+                            a.ensure_anim_timer();
+                        }
                         a.sync_accent_color();
                         if a.in_audio_layout() {
                             a.draw_main_window();
@@ -11051,6 +12301,17 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 TIMER_SLEEP_TICK => {
                     with_app(|a| a.on_sleep_timer_tick());
+                }
+                TIMER_HOLD_SPEED => {
+                    let _ = KillTimer(hwnd, TIMER_HOLD_SPEED);
+                    with_app(|a| {
+                        if a.hold_speed_mouse_armed && !a.left_dragged {
+                            a.hold_speed_suppressed_click = true;
+                            a.engage_hold_speed();
+                        } else if a.hold_speed_key_armed {
+                            a.engage_hold_speed();
+                        }
+                    });
                 }
                 TIMER_VSR_DEBOUNCE => {
                     let _ = KillTimer(hwnd, TIMER_VSR_DEBOUNCE);
@@ -11342,14 +12603,27 @@ unsafe extern "system" fn floating_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
             with_app(|a| {
                 a.drag_hwnd_origin = None;
                 a.ui.anim.press_swell.set_target(0.0);
                 a.ensure_anim_timer();
                 if a.ui.dragging_seek || a.ui.dragging_volume {
+                    let was_seek = a.ui.dragging_seek;
                     a.ui.dragging_seek = false;
+                    a.ui.fine_scrub_scale = 1.0;
                     a.ui.dragging_volume = false;
+                    if was_seek {
+                        let s = dpi_scale_for(hwnd);
+                        let dx = x as f32 / s;
+                        let dy = y as f32 / s;
+                        if !a.ui.seek_bar_rect.contains(dx, dy) {
+                            a.ui.seek_hover.active = false;
+                            a.ui.anim.thumb_alpha.set_target(0.0);
+                        }
+                    }
                     let _ = ReleaseCapture();
+                    a.draw_bottom_bar();
                     a.arm_hide_timer(false);
                 } else {
                     let _ = ReleaseCapture();
@@ -12244,9 +13518,90 @@ unsafe extern "system" fn playlist_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             });
             return LRESULT(0);
         }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            with_app(|a| {
+                if !a.ui.playlist_panel.open {
+                    a.ui.playlist_panel.pending_high_surrogate = None;
+                    return;
+                }
+                let decoded = if (0xD800..=0xDBFF).contains(&code) {
+                    a.ui.playlist_panel.pending_high_surrogate = Some(code as u16);
+                    None
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    a.ui.playlist_panel
+                        .pending_high_surrogate
+                        .take()
+                        .and_then(|hi| {
+                            let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (code - 0xDC00));
+                            char::from_u32(cp)
+                        })
+                } else {
+                    a.ui.playlist_panel.pending_high_surrogate = None;
+                    char::from_u32(code)
+                };
+                let Some(ch) = decoded else { return };
+                if ch == '\x08' {
+                    a.ui.playlist_panel.search_focused = true;
+                    a.ui.playlist_panel.search_query.pop();
+                } else if !ch.is_control() && a.ui.playlist_panel.search_query.chars().count() < 64 {
+                    a.ui.playlist_panel.search_focused = true;
+                    a.ui.playlist_panel.search_query.push(ch);
+                } else {
+                    return;
+                }
+                a.ui.playlist_panel.scroll_y = 0.0;
+                a.ui.playlist_panel.scroll_target = 0.0;
+                a.ui.anim.playlist_scroll_y.snap(0.0);
+                a.draw_playlist_panel();
+            });
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
-            if wparam.0 as u32 == VK_ESCAPE.0 as u32 {
-                with_app(|a| a.close_playlist_panel());
+            let vk = wparam.0 as u32;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if vk == VK_ESCAPE.0 as u32 {
+                with_app(|a| {
+                    if !a.ui.playlist_panel.search_query.is_empty() {
+                        a.ui.playlist_panel.search_query.clear();
+                        a.ui.playlist_panel.scroll_y = 0.0;
+                        a.ui.playlist_panel.scroll_target = 0.0;
+                        a.ui.anim.playlist_scroll_y.snap(0.0);
+                        a.draw_playlist_panel();
+                    } else {
+                        a.close_playlist_panel();
+                    }
+                });
+                return LRESULT(0);
+            } else if vk == 0x0D {
+                // Enter plays the first matching track when filtering
+                with_app(|a| {
+                    let q = a.ui.playlist_panel.search_query.trim().to_lowercase();
+                    if !q.is_empty() {
+                        let first_match = a.playlist.items.iter().enumerate().find_map(|(i, path)| {
+                            let name = a
+                                .playlist
+                                .meta
+                                .get(i)
+                                .map(|m| m.name.as_str())
+                                .or_else(|| path.file_name().and_then(|s| s.to_str()))
+                                .unwrap_or("");
+                            if name.to_lowercase().contains(&q) { Some(i) } else { None }
+                        });
+                        if let Some(idx) = first_match {
+                            if let Some(p) = a.playlist.jump_to(idx).cloned() {
+                                a.load_current_file(&p);
+                                a.draw_playlist_panel();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            } else if ctrl && vk == 0x46 {
+                with_app(|a| {
+                    a.ui.playlist_panel.search_focused = true;
+                    a.draw_playlist_panel();
+                });
                 return LRESULT(0);
             }
         }
@@ -12427,11 +13782,21 @@ unsafe extern "system" fn info_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             with_app(|a| a.handle_key_down(vk, is_repeat));
             return LRESULT(0);
         }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wparam.0 as u32;
+            with_app(|a| a.handle_key_up(vk));
+            return LRESULT(0);
+        }
         WM_SETCURSOR => {
             let hand = with_app(|a| is_interactive_hit(a.ui.info_panel.hovered.as_ref())).unwrap_or(false);
             if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                 SetCursor(c);
                 return LRESULT(1);
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                with_app(|a| a.release_hold_speed());
             }
         }
         WM_CLOSE => {
@@ -12726,6 +14091,11 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
     ui.last_mouse_move = Instant::now();
     ui.settings.portable_mode = portable_mode;
     ui.anim.vol_display.snap(player.state.volume as f32);
+    ui.anim.accent_r.snap(res.accent_rgb.0);
+    ui.anim.accent_g.snap(res.accent_rgb.1);
+    ui.anim.accent_b.snap(res.accent_rgb.2);
+    ui.anim.accent_seeded = true;
+    let init_refresh_hz = monitor_refresh_hz(main_hwnd);
 
     let mut init_playlist = Playlist::default();
     init_playlist.sort_by = config.playlist_sort_by;
@@ -12778,6 +14148,7 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         active_still_image: None,
         image_gen: 0,
         audio_meta: AudioMeta::default(),
+        prev_audio_cover: None,
         meta_worker: None,
         meta_generation: 0,
         silence_worker: None,
@@ -12838,6 +14209,19 @@ pub fn run(initial_files: Vec<PathBuf>) -> Result<(), String> {
         submenu_item_rects: Vec::new(),
         pending_dialog: None,
         pending_eq_apply_at: None,
+        refresh_hz: init_refresh_hz,
+        audio_micro_fade: None,
+        hold_speed_origin: None,
+        hold_speed_mouse_armed: false,
+        hold_speed_key_armed: false,
+        hold_speed_key_vk: None,
+        hold_speed_suppressed_click: false,
+        scrub_anchor_axis: 0.0,
+        scrub_anchor_pos: 0.0,
+        pre_pip_state: None,
+        pan_vel_x: 0.0,
+        pan_vel_y: 0.0,
+        pan_last_time: None,
     });
 
     let start_maximized = if start_as_audio {
@@ -12965,5 +14349,46 @@ mod sleep_timer_tests {
         assert_eq!(v_zero, 0.0);
         assert_eq!(compute_sleep_fade_volume(80.0, -2.0, 15.0), 0.0);
         assert_eq!(compute_sleep_fade_volume(f64::NAN, 5.0, 15.0), 0.0);
+    }
+
+    #[test]
+    fn fine_scrub_reanchors_without_jump_and_scales_precision() {
+        let dur = 100.0;
+        let bar_len = 200.0;
+        // Start on bar at axis=100.0 (50.0s), move +20px on bar -> +10s
+        let (p1, s1, a1, ap1) = compute_fine_scrub(120.0, 10.0, bar_len, dur, 1.0, 100.0, 50.0);
+        assert!((p1 - 60.0).abs() < 1e-6);
+        assert!((s1 - 1.0).abs() < 1e-6);
+
+        // Pull vertically to 50 DIP -> tier switches to 0.5x cleanly with zero position jump!
+        let (p2, s2, a2, ap2) = compute_fine_scrub(120.0, 50.0, bar_len, dur, s1, a1, ap1);
+        assert!((p2 - 60.0).abs() < 1e-6, "Tier transition must never jump: got {}", p2);
+        assert!((s2 - 0.5).abs() < 1e-6);
+        assert!((a2 - 120.0).abs() < 1e-6 && (ap2 - 60.0).abs() < 1e-6);
+
+        // Move +20px at 0.5x -> only +5s
+        let (p3, s3, a3, ap3) = compute_fine_scrub(140.0, 55.0, bar_len, dur, s2, a2, ap2);
+        assert!((p3 - 65.0).abs() < 1e-6);
+        assert!((s3 - 0.5).abs() < 1e-6);
+
+        // Pull to 100 DIP -> 0.25x, zero jump, then +40px -> +5s
+        let (p4, s4, a4, ap4) = compute_fine_scrub(140.0, 100.0, bar_len, dur, s3, a3, ap3);
+        assert!((p4 - 65.0).abs() < 1e-6);
+        assert!((s4 - 0.25).abs() < 1e-6);
+        let (p5, s5, _, _) = compute_fine_scrub(180.0, 110.0, bar_len, dur, s4, a4, ap4);
+        assert!((p5 - 70.0).abs() < 1e-6);
+        assert!((s5 - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cursor_zoom_pan_keeps_anchor_and_resets_at_fit() {
+        // Zooming in from 0 -> 1 with cursor on right half (+0.25) shifts pan left (negative)
+        let (z1, px1, py1) = compute_cursor_zoom_pan(0.0, 1.0, 0.0, 0.0, 0.25, -0.25);
+        assert!((z1 - 1.0).abs() < 1e-6);
+        assert!(px1 < -0.1, "Zooming toward right side must pan left, got {}", px1);
+        assert!(py1 > 0.1, "Zooming toward top side must pan down, got {}", py1);
+        // Zooming back to fit (0.0) cleanly centers pan at (0, 0)
+        let (z0, px0, py0) = compute_cursor_zoom_pan(1.0, 0.0, px1, py1, 0.25, -0.25);
+        assert_eq!((z0, px0, py0), (0.0, 0.0, 0.0));
     }
 }

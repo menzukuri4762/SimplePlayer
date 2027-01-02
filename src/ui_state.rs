@@ -4,8 +4,8 @@ use crate::config::{
     AudioUpsampleMode, AudioVisStyle, BitPerfectMode, ControlBarItem, ControlBarPosition,
     ControlBarZone, DsdOutputMode, EmptyBgStyle, EndAction, EqPreset, GlassStyle,
     LoudnessNormMode, PlaylistSortBy, QualityProfile, ReplayGainMode, ScreenshotFormat,
-    SoxFilterMode, StartupSizeMode, UiLanguage, UiTheme, VideoColorParam, WasapiBufferMode,
-    WindowCornerStyle,
+    SoxFilterMode, StartupSizeMode, UiLanguage, UiTheme, VideoColorParam, VolumeCurve,
+    WasapiBufferMode, WindowCornerStyle,
 };
 use crate::eq::EqFilterType;
 use crate::metadata::DecodedImage;
@@ -50,6 +50,7 @@ impl RectF {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitId {
     // Window chrome
+    BtnPip,
     BtnPin,
     BtnSettings,
     BtnMinimize,
@@ -105,7 +106,13 @@ pub enum HitId {
     SetLoudnessTargetLufs(i32),
     ToggleAudioLimiter,
     SetAudioLimiterCeiling(i32),
+    ToggleAudioMicroFade,
+    SetVolumeCurve(VolumeCurve),
     ToggleSeparateModeState,
+    ToggleHoldSpeed,
+    SetHoldSpeedRate(u32),
+    ToggleSmoothZoomPan,
+    ToggleHighRefreshAnim,
     SetAudioQuality(AudioQualityProfile),
     ToggleGaplessAudio,
     ToggleSkipSilence,
@@ -216,6 +223,8 @@ pub enum HitId {
     // Folder playlist panel
     PlaylistClose,
     PlaylistReload,
+    PlaylistSearchBox,
+    PlaylistSearchClear,
     PlaylistSort(PlaylistSortBy),
     PlaylistSortDir,
     PlaylistItem(usize),
@@ -335,6 +344,7 @@ pub enum MenuCommand {
     CopyImage,
     ToggleSlideshow,
     ToggleLoop,
+    TogglePip,
     ToggleAlwaysOnTop,
     ToggleMediaInfo,
     OpenSettings,
@@ -599,6 +609,10 @@ pub struct PlaylistPanelState {
     pub max_scroll_y: f32,
     pub scroll_track: RectF,
     pub dragging_scroll: bool,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub pending_high_surrogate: Option<u16>,
+    pub search_rect: RectF,
     pub hovered: Option<HitId>,
     pub hits: Vec<HitBox>,
 }
@@ -694,6 +708,13 @@ impl MediaInfoPanelState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SeekRippleState {
+    pub side: i8, // -1 left / +1 right
+    pub acc_sec: i32,
+    pub expires_at: Instant,
+}
+
 pub struct OsdToast {
     pub text: String,
     pub created: Instant,
@@ -735,6 +756,11 @@ pub struct UiState {
     pub playlist_panel: PlaylistPanelState,
     pub info_panel: MediaInfoPanelState,
     pub vis_dummy_fallback: bool,
+    pub seek_ripple: Option<SeekRippleState>,
+    pub fine_scrub_scale: f32,
+    pub hold_speed_active: bool,
+    pub hold_speed_rate: f64,
+    pub pip_active: bool,
     pub toast: Option<OsdToast>,
     pub anim: UiAnimState,
 }
@@ -776,6 +802,11 @@ impl Default for UiState {
             playlist_panel: PlaylistPanelState::default(),
             info_panel: MediaInfoPanelState::default(),
             vis_dummy_fallback: false,
+            seek_ripple: None,
+            fine_scrub_scale: 1.0,
+            hold_speed_active: false,
+            hold_speed_rate: 2.0,
+            pip_active: false,
             toast: None,
             anim: UiAnimState::default(),
         }

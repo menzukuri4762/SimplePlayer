@@ -1,7 +1,7 @@
 use crate::config::{
     build_sox_swresample_opt, compute_upsample_target_hz, AppConfig, AudioQualityProfile,
     AudioUpsampleMode, BitPerfectMode, DsdOutputMode, LoudnessNormMode, QualityProfile,
-    ScreenshotFormat, UiLanguage, VideoColorParam,
+    ScreenshotFormat, UiLanguage, VideoColorParam, VolumeCurve,
 };
 use crate::mpv_ffi::*;
 use crate::playlist::{classify_path, is_animated_image_ext, MediaKind};
@@ -427,6 +427,9 @@ pub struct Player {
     upsample_fallback_for_file: bool,
     src_audio_samplerate: Option<i64>,
     track_lufs_gain_db: Option<f64>,
+    volume_curve: VolumeCurve,
+    micro_fade_active: bool,
+    micro_fade_guard_until: Option<Instant>,
     applied_plan: Option<EffectiveAudioPlan>,
     applied_af_spec: String,
 }
@@ -556,7 +559,12 @@ impl Player {
                 false
             };
             api.set_opt_str(handle, "volume-max", &format!("{}", cfg.volume_max as i32));
-            api.set_opt_str(handle, "volume", &format!("{:.1}", init_vol));
+            let init_mpv_vol = if init_plan.lock_volume_100 {
+                100.0
+            } else {
+                cfg.volume_curve.to_mpv_volume(init_vol)
+            };
+            api.set_opt_str(handle, "volume", &format!("{:.2}", init_mpv_vol));
             api.set_opt_str(handle, "mute", if init_mute { "yes" } else { "no" });
             api.set_opt_str(handle, "loop-file", if cfg.loop_file { "inf" } else { "no" });
 
@@ -743,6 +751,9 @@ impl Player {
             upsample_fallback_for_file: false,
             src_audio_samplerate: None,
             track_lufs_gain_db: None,
+            volume_curve: cfg.volume_curve,
+            micro_fade_active: false,
+            micro_fade_guard_until: None,
             applied_plan: Some(init_plan),
             applied_af_spec: init_af,
         })
@@ -910,13 +921,20 @@ impl Player {
         }
     }
 
-    pub fn prepare_audio_for_file(&mut self, path: &Path, cfg: &AppConfig) -> AudioSyncOutcome {
+    pub fn prepare_audio_for_file(
+        &mut self,
+        path: &Path,
+        cfg: &AppConfig,
+        initial_lufs_gain_db: Option<f64>,
+    ) -> AudioSyncOutcome {
         self.current_is_dsd = is_dsd_path(path);
         self.dop_fallback_for_file = false;
         self.upsample_fallback_for_file = false;
         self.src_audio_samplerate = None;
-        self.track_lufs_gain_db = None;
-        // Apply pre-load options (notably `audio-spdif=dsd` before loadfile so mpv selects ad_dop).
+        self.track_lufs_gain_db = initial_lufs_gain_db
+            .filter(|g| g.is_finite())
+            .map(|g| g.clamp(-18.0, 12.0));
+        // Apply pre-load options (notably `audio-spdif=dsd` and initial Track-LUFS `@norm` before loadfile).
         self.sync_audio_pipeline(cfg, false)
     }
 
@@ -940,8 +958,13 @@ impl Player {
             .unwrap_or(false)
     }
 
-    pub fn load_file_with_config(&mut self, path: &Path, cfg: &AppConfig) -> AudioSyncOutcome {
-        let outcome = self.prepare_audio_for_file(path, cfg);
+    pub fn load_file_with_config(
+        &mut self,
+        path: &Path,
+        cfg: &AppConfig,
+        initial_lufs_gain_db: Option<f64>,
+    ) -> AudioSyncOutcome {
+        let outcome = self.prepare_audio_for_file(path, cfg, initial_lufs_gain_db);
         self.load_file(path);
         outcome
     }
@@ -1070,10 +1093,12 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, vol: f64, max_vol: f64) {
+        self.micro_fade_guard_until = None;
         let clamped = vol.clamp(0.0, max_vol);
         self.state.volume = clamped;
+        let mpv_vol = self.volume_curve.to_mpv_volume(clamped);
         unsafe {
-            self.api.set_prop_f64(self.handle, "volume", clamped);
+            self.api.set_prop_f64(self.handle, "volume", mpv_vol);
         }
         if clamped > 0.0 && self.state.muted {
             self.set_mute(false);
@@ -1082,10 +1107,42 @@ impl Player {
 
     /// Updates software volume without touching mute state (used by sleep fade-out & safe restore).
     pub fn set_volume_preserve_mute(&mut self, vol: f64, max_vol: f64) {
+        self.micro_fade_guard_until = None;
         let clamped = vol.clamp(0.0, max_vol);
         self.state.volume = clamped;
+        let mpv_vol = self.volume_curve.to_mpv_volume(clamped);
         unsafe {
-            self.api.set_prop_f64(self.handle, "volume", clamped);
+            self.api.set_prop_f64(self.handle, "volume", mpv_vol);
+        }
+    }
+
+    /// Sets temporary mpv software gain during pause/resume/mute micro-fade without altering logical UI volume.
+    pub fn set_micro_fade_volume(&mut self, active: bool, ui_vol: f64, max_vol: f64) {
+        self.micro_fade_active = active;
+        self.micro_fade_guard_until = if active {
+            None
+        } else {
+            // Brief guard window absorbs any stale async OBS_VOLUME events emitted while fading out/in
+            Some(Instant::now() + std::time::Duration::from_millis(180))
+        };
+        let clamped = ui_vol.clamp(0.0, max_vol);
+        let mpv_vol = self.volume_curve.to_mpv_volume(clamped);
+        unsafe {
+            self.api.set_prop_f64(self.handle, "volume", mpv_vol);
+        }
+    }
+
+    pub fn set_volume_curve(&mut self, curve: VolumeCurve, max_vol: f64) {
+        if self.volume_curve == curve {
+            return;
+        }
+        self.volume_curve = curve;
+        if !self.micro_fade_active {
+            let clamped = self.state.volume.clamp(0.0, max_vol);
+            let mpv_vol = self.volume_curve.to_mpv_volume(clamped);
+            unsafe {
+                self.api.set_prop_f64(self.handle, "volume", mpv_vol);
+            }
         }
     }
 
@@ -1818,6 +1875,26 @@ impl Player {
         self.set_pan(self.state.pan_x + dx * factor, self.state.pan_y + dy * factor);
     }
 
+    /// Directly applies smooth spring-interpolated zoom and pan in one call without forcing pan reset mid-flight.
+    pub fn set_zoom_pan_direct(&mut self, zoom: f64, pan_x: f64, pan_y: f64, schedule_vsr: bool) {
+        let z = zoom.clamp(-2.0, 4.0);
+        let px = pan_x.clamp(-2.0, 2.0);
+        let py = pan_y.clamp(-2.0, 2.0);
+        self.state.zoom = z;
+        self.state.pan_x = px;
+        self.state.pan_y = py;
+        if !self.state.is_still_image {
+            unsafe {
+                self.api.set_prop_f64(self.handle, "video-zoom", z);
+                self.api.set_prop_f64(self.handle, "video-pan-x", px);
+                self.api.set_prop_f64(self.handle, "video-pan-y", py);
+            }
+            if schedule_vsr {
+                self.schedule_vsr_sync();
+            }
+        }
+    }
+
     pub fn reset_zoom_pan(&mut self) {
         self.state.zoom = 0.0;
         self.state.pan_x = 0.0;
@@ -2172,8 +2249,17 @@ impl Player {
                                 out.push(PlayerNotification::PauseChanged);
                             }
                             OBS_VOLUME if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
-                                self.state.volume = unsafe { *(prop.data as *const f64) };
-                                out.push(PlayerNotification::StateChanged);
+                                let guarded = self.micro_fade_active
+                                    || self
+                                        .micro_fade_guard_until
+                                        .map(|until| Instant::now() < until)
+                                        .unwrap_or(false);
+                                if !guarded {
+                                    self.micro_fade_guard_until = None;
+                                    let raw = unsafe { *(prop.data as *const f64) };
+                                    self.state.volume = self.volume_curve.from_mpv_volume(raw);
+                                    out.push(PlayerNotification::StateChanged);
+                                }
                             }
                             OBS_MUTE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
                                 self.state.muted = unsafe { *(prop.data as *const i32) } != 0;
@@ -2330,7 +2416,9 @@ fn compose_initial_af(
             }
         }
         LoudnessNormMode::Dynamic => {
-            parts.push("@norm:lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10]".to_string());
+            // b=1 (alternative boundary mode) applies full target gain from the very first frame,
+            // eliminating the initial ~100ms loud transient drop at playback start.
+            parts.push("@norm:lavfi=[dynaudnorm=f=100:g=7:p=0.90:m=10:b=1]".to_string());
         }
         LoudnessNormMode::Off => {}
     }
@@ -3242,6 +3330,15 @@ mod e2e_tests {
                 None,
             );
             assert_eq!(api.set_prop_str(h, "af", &geq_af), 0);
+            for _ in 0..20 {
+                let _ = (api.wait_event)(h, 0.01);
+            }
+            assert!(api.get_prop_i64(h, "audio-out-params/samplerate").is_some());
+
+            // Confirm Dynamic dynaudnorm uses boundary mode b=1 (immediate first-frame leveling, no 100ms loud transient)
+            let dyn_af = compose_initial_af(LoudnessNormMode::Dynamic, None, None, None, None);
+            assert!(dyn_af.contains("dynaudnorm=") && dyn_af.contains(":b=1]"), "dyn_af={}", dyn_af);
+            assert_eq!(api.set_prop_str(h, "af", &dyn_af), 0);
             for _ in 0..20 {
                 let _ = (api.wait_event)(h, 0.01);
             }

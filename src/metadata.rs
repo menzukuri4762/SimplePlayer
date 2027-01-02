@@ -29,6 +29,82 @@ pub fn next_image_id() -> u64 {
     NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Fast (<1ms) synchronous ReplayGain / R128 track tag probe so Track-LUFS normalization
+/// can apply an accurate gain before playback starts even for uncached files.
+/// Returns `(estimated_integrated_lufs, optional_sample_peak_dbfs)`.
+pub fn read_replaygain_track_quick(path: &Path) -> Option<(f64, Option<f64>)> {
+    let tagged = Probe::open(path)
+        .ok()
+        .and_then(|p| p.guess_file_type().ok())
+        .and_then(|p| p.read().ok())
+        .or_else(|| Probe::open(path).ok().and_then(|p| p.read().ok()))?;
+
+    let mut gain_lufs: Option<f64> = None;
+    let mut peak_dbfs: Option<f64> = None;
+
+    let parse_db = |raw: &str| -> Option<f64> {
+        let s = raw.trim();
+        let num = s
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+            .find(|tok| !tok.is_empty())?;
+        num.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+
+    let check_tag = |t: &lofty::tag::Tag, gain_lufs: &mut Option<f64>, peak_dbfs: &mut Option<f64>| {
+        for item in t.items() {
+            let Some(val) = item.value().text() else { continue };
+            match item.key() {
+                ItemKey::ReplayGainTrackGain => {
+                    if gain_lufs.is_none() {
+                        if let Some(rg_db) = parse_db(val) {
+                            // Standard ReplayGain 2.0 reference is -18.0 LUFS
+                            *gain_lufs = Some(-18.0 - rg_db);
+                        }
+                    }
+                }
+                ItemKey::ReplayGainTrackPeak => {
+                    if peak_dbfs.is_none() {
+                        if let Some(lin) = parse_db(val).filter(|&v| v > 1e-6 && v <= 4.0) {
+                            *peak_dbfs = Some(20.0 * lin.log10());
+                        }
+                    }
+                }
+                ItemKey::Unknown(k) => {
+                    let ku = k.trim().to_ascii_uppercase();
+                    if gain_lufs.is_none() && (ku == "REPLAYGAIN_TRACK_GAIN" || ku == "TXXX:REPLAYGAIN_TRACK_GAIN") {
+                        if let Some(rg_db) = parse_db(val) {
+                            *gain_lufs = Some(-18.0 - rg_db);
+                        }
+                    } else if gain_lufs.is_none() && ku == "R128_TRACK_GAIN" {
+                        // Opus R128_TRACK_GAIN is Q7.8 fixed-point dB relative to -23.0 LUFS
+                        if let Ok(q78) = val.trim().parse::<i32>() {
+                            let rg_db = (q78 as f64) / 256.0;
+                            *gain_lufs = Some(-23.0 - rg_db);
+                        }
+                    } else if peak_dbfs.is_none() && (ku == "REPLAYGAIN_TRACK_PEAK" || ku == "TXXX:REPLAYGAIN_TRACK_PEAK") {
+                        if let Some(lin) = parse_db(val).filter(|&v| v > 1e-6 && v <= 4.0) {
+                            *peak_dbfs = Some(20.0 * lin.log10());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Some(pt) = tagged.primary_tag() {
+        check_tag(pt, &mut gain_lufs, &mut peak_dbfs);
+    }
+    for t in tagged.tags() {
+        if gain_lufs.is_some() && peak_dbfs.is_some() {
+            break;
+        }
+        check_tag(t, &mut gain_lufs, &mut peak_dbfs);
+    }
+
+    gain_lufs.map(|lufs| (lufs, peak_dbfs))
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub id: u64,

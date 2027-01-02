@@ -380,9 +380,13 @@ impl Drop for TempFileGuard {
 
 struct SharedState {
     queue: VecDeque<SilenceJob>,
+    /// Currently executing background job: `(key, Option<ui_generation_to_notify>)`.
+    /// Prevents duplicate decoding when `request` or `request_and_wait_bounded` arrives while a job is in flight.
+    in_flight: Option<(SilenceCacheKey, Option<u64>)>,
     cache: HashMap<SilenceCacheKey, SilenceBounds>,
     cache_order: VecDeque<SilenceCacheKey>,
     latest_ready: Option<SilenceResult>,
+    failed_gen: Option<u64>,
     shutdown: bool,
     worker_done: bool,
 }
@@ -397,9 +401,11 @@ impl SilenceWorker {
         let shared = Arc::new((
             Mutex::new(SharedState {
                 queue: VecDeque::new(),
+                in_flight: None,
                 cache: HashMap::new(),
                 cache_order: VecDeque::new(),
                 latest_ready: None,
+                failed_gen: None,
                 shutdown: false,
                 worker_done: false,
             }),
@@ -416,6 +422,16 @@ impl SilenceWorker {
         }
     }
 
+    /// Pure read-only 0ms cache lookup (never enqueues background decode work).
+    pub fn lookup_cache(&self, key: &SilenceCacheKey) -> Option<SilenceBounds> {
+        let (lock, _) = &*self.shared;
+        let g = lock.lock().ok()?;
+        if g.shutdown {
+            return None;
+        }
+        g.cache.get(key).copied()
+    }
+
     /// Requests background silence and/or loudness analysis. Returns `Some(bounds)` immediately on cache hit
     /// (avoiding TOCTOU misses against concurrent prefetch), or queues background work and returns `None`.
     pub fn request(&self, generation: u64, key: SilenceCacheKey, notify_ui: bool) -> Option<SilenceBounds> {
@@ -426,6 +442,15 @@ impl SilenceWorker {
             }
             if let Some(&bounds) = g.cache.get(&key) {
                 return Some(bounds);
+            }
+            if let Some((ref cur_key, ref mut cur_notify)) = g.in_flight {
+                if cur_key == &key {
+                    if notify_ui {
+                        *cur_notify = Some(generation);
+                        g.queue.retain(|j| !j.notify_ui && j.key != key);
+                    }
+                    return None;
+                }
             }
             if notify_ui {
                 g.queue.retain(|j| !j.notify_ui && j.key != key);
@@ -444,6 +469,67 @@ impl SilenceWorker {
             cv.notify_one();
         }
         None
+    }
+
+    /// Requests background silence and/or loudness analysis and optionally waits up to `max_wait_ms`
+    /// for completion so pre-load Track-LUFS gain can be applied at 0 ms playback start.
+    pub fn request_and_wait_bounded(
+        &self,
+        generation: u64,
+        key: SilenceCacheKey,
+        max_wait_ms: u64,
+    ) -> Option<SilenceBounds> {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut g) = lock.lock() else { return None };
+        if g.shutdown {
+            return None;
+        }
+        if let Some(&bounds) = g.cache.get(&key) {
+            return Some(bounds);
+        }
+        g.failed_gen = None;
+        let already_in_flight = if let Some((ref cur_key, ref mut cur_notify)) = g.in_flight {
+            if cur_key == &key {
+                *cur_notify = Some(generation);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        g.queue.retain(|j| !j.notify_ui && j.key != key);
+        if !already_in_flight {
+            g.queue.push_front(SilenceJob {
+                generation,
+                key: key.clone(),
+                notify_ui: true,
+            });
+            cv.notify_all();
+        }
+        if max_wait_ms == 0 {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        loop {
+            if let Some(&bounds) = g.cache.get(&key) {
+                if g.latest_ready.as_ref().map(|r| r.generation == generation).unwrap_or(false) {
+                    g.latest_ready = None;
+                }
+                return Some(bounds);
+            }
+            if g.shutdown || g.failed_gen == Some(generation) {
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            match cv.wait_timeout(g, rem) {
+                Ok((ng, _)) => g = ng,
+                Err(_) => return None,
+            }
+        }
     }
 
     pub fn take_result(&self) -> Option<SilenceResult> {
@@ -500,6 +586,7 @@ impl Drop for DoneGuard {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut g) = lock.lock() {
+            g.in_flight = None;
             g.worker_done = true;
             cv.notify_all();
         }
@@ -512,7 +599,7 @@ fn worker_loop(api: Arc<MpvApi>, shared: Arc<(Mutex<SharedState>, Condvar)>, raw
     };
 
     'worker: loop {
-        let job = {
+        let popped = {
             let (lock, cv) = &*shared;
             let Ok(mut g) = lock.lock() else { break 'worker };
             while g.queue.is_empty() && !g.shutdown {
@@ -524,55 +611,61 @@ fn worker_loop(api: Arc<MpvApi>, shared: Arc<(Mutex<SharedState>, Condvar)>, raw
             if g.shutdown {
                 break 'worker;
             }
-            g.queue.pop_front()
-        };
-        let Some(job) = job else { continue };
-
-        // Skip redundant decode if an earlier queued/UI job already cached this exact key
-        let cached_before = {
-            let (lock, _) = &*shared;
-            if let Ok(mut g) = lock.lock() {
-                if g.shutdown {
-                    break 'worker;
-                }
+            if let Some(job) = g.queue.pop_front() {
                 if let Some(&b) = g.cache.get(&job.key) {
-                    if job.notify_ui {
+                    let should_notify = if job.notify_ui {
                         g.latest_ready = Some(SilenceResult {
                             generation: job.generation,
                             bounds: b,
                         });
-                    }
-                    Some(job.notify_ui)
+                        true
+                    } else {
+                        false
+                    };
+                    cv.notify_all();
+                    Some(Err(should_notify))
                 } else {
-                    None
+                    g.in_flight = Some((
+                        job.key.clone(),
+                        if job.notify_ui { Some(job.generation) } else { None },
+                    ));
+                    Some(Ok(job))
                 }
             } else {
                 None
             }
         };
-        if let Some(should_notify) = cached_before {
-            if should_notify && raw_hwnd != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(raw_hwnd as *mut c_void),
-                        WM_APP_SILENCE_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+        let job = match popped {
+            Some(Ok(j)) => j,
+            Some(Err(should_notify)) => {
+                if should_notify && raw_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw_hwnd as *mut c_void),
+                            WM_APP_SILENCE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
+                continue;
             }
-            continue;
-        }
+            None => continue,
+        };
 
         let bounds = analyze_file_audio(&api, &job.key, &shared);
 
         let notify_now = {
-            let (lock, _) = &*shared;
+            let (lock, cv) = &*shared;
             if let Ok(mut g) = lock.lock() {
+                let cur_flight = g.in_flight.take();
+                let eff_notify_gen = cur_flight
+                    .and_then(|(_, ng)| ng)
+                    .or(if job.notify_ui { Some(job.generation) } else { None });
                 if g.shutdown {
                     break 'worker;
                 }
-                if let Some(b) = bounds {
+                let res = if let Some(b) = bounds {
                     if !g.cache.contains_key(&job.key) {
                         while g.cache_order.len() >= MAX_CACHE_ENTRIES {
                             if let Some(old) = g.cache_order.pop_front() {
@@ -582,9 +675,9 @@ fn worker_loop(api: Arc<MpvApi>, shared: Arc<(Mutex<SharedState>, Condvar)>, raw
                         g.cache_order.push_back(job.key.clone());
                     }
                     g.cache.insert(job.key.clone(), b);
-                    if job.notify_ui {
+                    if let Some(ngen) = eff_notify_gen {
                         g.latest_ready = Some(SilenceResult {
-                            generation: job.generation,
+                            generation: ngen,
                             bounds: b,
                         });
                         true
@@ -592,8 +685,13 @@ fn worker_loop(api: Arc<MpvApi>, shared: Arc<(Mutex<SharedState>, Condvar)>, raw
                         false
                     }
                 } else {
+                    if let Some(ngen) = eff_notify_gen {
+                        g.failed_gen = Some(ngen);
+                    }
                     false
-                }
+                };
+                cv.notify_all();
+                res
             } else {
                 false
             }
@@ -1052,9 +1150,11 @@ mod tests {
         let dummy_shared = Arc::new((
             Mutex::new(SharedState {
                 queue: VecDeque::new(),
+                in_flight: None,
                 cache: HashMap::new(),
                 cache_order: VecDeque::new(),
                 latest_ready: None,
+                failed_gen: None,
                 shutdown: false,
                 worker_done: false,
             }),
@@ -1079,5 +1179,63 @@ mod tests {
         assert!((peak - (-7.39)).abs() < 0.35, "unexpected peak={:.2}", peak);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silence_worker_lookup_cache_is_readonly_and_in_flight_deduplicates() {
+        let key = SilenceCacheKey {
+            path: PathBuf::from("dummy_in_flight.flac"),
+            threshold_db: -50,
+            min_ms: 250,
+            want_silence: true,
+            want_loudness: true,
+        };
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                queue: VecDeque::new(),
+                in_flight: Some((key.clone(), None)),
+                cache: HashMap::new(),
+                cache_order: VecDeque::new(),
+                latest_ready: None,
+                failed_gen: None,
+                shutdown: false,
+                worker_done: true,
+            }),
+            Condvar::new(),
+        ));
+        let worker = SilenceWorker {
+            shared: Arc::clone(&shared),
+            thread: None,
+        };
+        // 1. lookup_cache is pure read-only and never enqueues jobs
+        assert!(worker.lookup_cache(&key).is_none());
+        assert!(shared.0.lock().unwrap().queue.is_empty());
+
+        // 2. request() for an already in-flight key upgrades notify_ui without pushing duplicate job
+        assert!(worker.request(42, key.clone(), true).is_none());
+        {
+            let g = shared.0.lock().unwrap();
+            assert!(g.queue.is_empty(), "in-flight key must not be duplicated into queue");
+            assert_eq!(g.in_flight.as_ref().and_then(|(_, ng)| *ng), Some(42));
+        }
+
+        // 3. request_and_wait_bounded(0) upgrades generation and still does not push duplicate job
+        assert!(worker.request_and_wait_bounded(77, key.clone(), 0).is_none());
+        {
+            let g = shared.0.lock().unwrap();
+            assert!(g.queue.is_empty(), "request_and_wait_bounded must not duplicate in-flight key");
+            assert_eq!(g.in_flight.as_ref().and_then(|(_, ng)| *ng), Some(77));
+        }
+
+        // 4. Once cached, lookup_cache returns bounds in 0ms
+        let expected = SilenceBounds {
+            trim_start: Some(0.5),
+            trim_end: Some(120.0),
+            duration: 121.0,
+            integrated_lufs: Some(-14.2),
+            sample_peak_dbfs: Some(-1.0),
+        };
+        shared.0.lock().unwrap().cache.insert(key.clone(), expected);
+        assert_eq!(worker.lookup_cache(&key), Some(expected));
     }
 }

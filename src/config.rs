@@ -76,6 +76,7 @@ pub enum Action {
     RotateCw,
     RotateCcw,
     FlipHorizontal,
+    TogglePip,
     AlwaysOnTop,
     NextFile,
     PrevFile,
@@ -124,6 +125,7 @@ impl Action {
         Action::RotateCw,
         Action::RotateCcw,
         Action::FlipHorizontal,
+        Action::TogglePip,
         Action::AlwaysOnTop,
         Action::NextFile,
         Action::PrevFile,
@@ -196,6 +198,7 @@ impl Action {
                 Action::RotateCcw,
                 Action::FlipHorizontal,
                 Action::ToggleSlideshow,
+                Action::TogglePip,
                 Action::AlwaysOnTop,
             ],
         ),
@@ -263,6 +266,7 @@ impl Action {
             Action::RotateCw => "右へ 90° 回転",
             Action::RotateCcw => "左へ 90° 回転",
             Action::FlipHorizontal => "左右反転の切替",
+            Action::TogglePip => "ミニウィンドウ (PiP) 切替",
             Action::AlwaysOnTop => "最前面表示の切替",
             Action::NextFile => "次のファイル",
             Action::PrevFile => "前のファイル",
@@ -312,6 +316,7 @@ impl Action {
             Action::RotateCw => "Rotate 90° Right",
             Action::RotateCcw => "Rotate 90° Left",
             Action::FlipHorizontal => "Toggle Horizontal Flip",
+            Action::TogglePip => "Toggle Picture-in-Picture (PiP)",
             Action::AlwaysOnTop => "Toggle Always on Top",
             Action::NextFile => "Next File",
             Action::PrevFile => "Previous File",
@@ -368,6 +373,7 @@ impl Action {
             Action::RotateCw => "Ctrl+R",
             Action::RotateCcw => "Ctrl+Shift+R",
             Action::FlipHorizontal => "H",
+            Action::TogglePip => "Alt+P",
             Action::AlwaysOnTop => "T",
             Action::NextFile => "PageDown",
             Action::PrevFile => "PageUp",
@@ -1503,6 +1509,68 @@ pub fn build_sox_swresample_opt(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeCurve {
+    Linear,
+    Logarithmic,
+}
+
+impl Default for VolumeCurve {
+    fn default() -> Self {
+        Self::Linear
+    }
+}
+
+impl VolumeCurve {
+    const LOG_EXP: f64 = 1.85;
+
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match (lang, self) {
+            (UiLanguage::Japanese, VolumeCurve::Linear) => "標準 (線形)",
+            (UiLanguage::Japanese, VolumeCurve::Logarithmic) => "対数 (小音量向け)",
+            (UiLanguage::English, VolumeCurve::Linear) => "Linear",
+            (UiLanguage::English, VolumeCurve::Logarithmic) => "Logarithmic",
+        }
+    }
+
+    /// Maps UI volume percentage (`0..=max`) to mpv software volume percentage.
+    /// Keeps 0%, 100%, and boost (>100%) strictly continuous and monotonic.
+    pub fn to_mpv_volume(self, ui_vol: f64) -> f64 {
+        if !ui_vol.is_finite() || ui_vol <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            VolumeCurve::Linear => ui_vol,
+            VolumeCurve::Logarithmic => {
+                if ui_vol <= 100.0 {
+                    let p = (ui_vol / 100.0).clamp(0.0, 1.0);
+                    100.0 * p.powf(Self::LOG_EXP)
+                } else {
+                    ui_vol
+                }
+            }
+        }
+    }
+
+    /// Inverse mapping from mpv software volume percentage back to UI percentage.
+    pub fn from_mpv_volume(self, mpv_vol: f64) -> f64 {
+        if !mpv_vol.is_finite() || mpv_vol <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            VolumeCurve::Linear => mpv_vol,
+            VolumeCurve::Logarithmic => {
+                if mpv_vol <= 100.0 {
+                    let p = (mpv_vol / 100.0).clamp(0.0, 1.0);
+                    100.0 * p.powf(1.0 / Self::LOG_EXP)
+                } else {
+                    mpv_vol
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplayGainMode {
     Off,
     Track,
@@ -1786,8 +1854,20 @@ pub struct AppConfig {
     pub audio_limiter_enabled: bool,
     #[serde(default = "default_audio_limiter_ceiling_db")]
     pub audio_limiter_ceiling_db: f32,
+    #[serde(default = "default_true")]
+    pub audio_micro_fade: bool,
+    #[serde(default)]
+    pub volume_curve: VolumeCurve,
     #[serde(default)]
     pub separate_mode_playback_state: bool,
+    #[serde(default = "default_true")]
+    pub hold_speed_enabled: bool,
+    #[serde(default = "default_hold_speed_rate")]
+    pub hold_speed_rate: f64,
+    #[serde(default = "default_true")]
+    pub smooth_zoom_pan: bool,
+    #[serde(default = "default_true")]
+    pub high_refresh_anim: bool,
     #[serde(default)]
     pub video_mode_state: Option<ModePlaybackState>,
     #[serde(default)]
@@ -1942,7 +2022,13 @@ impl Default for AppConfig {
             loudness_target_lufs: default_loudness_target_lufs(),
             audio_limiter_enabled: false,
             audio_limiter_ceiling_db: default_audio_limiter_ceiling_db(),
+            audio_micro_fade: true,
+            volume_curve: VolumeCurve::Linear,
             separate_mode_playback_state: false,
+            hold_speed_enabled: true,
+            hold_speed_rate: default_hold_speed_rate(),
+            smooth_zoom_pan: true,
+            high_refresh_anim: true,
             video_mode_state: None,
             audio_mode_state: None,
             audio_quality: AudioQualityProfile::HighPrecision,
@@ -2694,6 +2780,10 @@ fn default_audio_limiter_ceiling_db() -> f32 {
     -1.0
 }
 
+fn default_hold_speed_rate() -> f64 {
+    2.0
+}
+
 fn default_custom_accent_rgb() -> [u8; 3] {
     [66, 158, 255]
 }
@@ -3101,5 +3191,15 @@ mod tests {
         assert!(parsed.separate_mode_playback_state);
         assert_eq!(parsed.audio_mode_state.unwrap().volume, 62.0);
         assert_eq!(parsed.video_mode_state.unwrap().playback_speed, 1.5);
+
+        // VolumeCurve monotonicity, roundtrip reversibility, and >100% continuity
+        for pct in [0.0, 5.0, 15.0, 30.0, 50.0, 80.0, 100.0, 125.0, 200.0] {
+            let m = VolumeCurve::Logarithmic.to_mpv_volume(pct);
+            let inv = VolumeCurve::Logarithmic.from_mpv_volume(m);
+            assert!((inv - pct).abs() < 1e-5, "roundtrip failed at {}: m={} inv={}", pct, m, inv);
+        }
+        assert!(VolumeCurve::Logarithmic.to_mpv_volume(20.0) < 10.0);
+        assert!((VolumeCurve::Logarithmic.to_mpv_volume(100.0) - 100.0).abs() < 1e-6);
+        assert!((VolumeCurve::Logarithmic.to_mpv_volume(150.0) - 150.0).abs() < 1e-6);
     }
 }

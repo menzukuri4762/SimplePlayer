@@ -169,6 +169,16 @@ pub struct UiAnimState {
     pub press_swell: Spring, // 0.0 idle, -0.55 pressed
     pub play_pulse: Spring,  // elastic pulse on play/pause toggle
     pub art_swipe_x: Spring, // horizontal swipe offset for album art track switch
+    pub art_xfade_t: SmoothVal, // 0.0 -> 1.0 album art crossfade on track change
+    pub accent_r: SmoothVal,
+    pub accent_g: SmoothVal,
+    pub accent_b: SmoothVal,
+    pub accent_seeded: bool,
+    pub seek_ripple_t: SmoothVal,    // 0.0 -> 1.0 edge double-tap / rapid seek ripple
+    pub hold_speed_alpha: SmoothVal, // hold-to-2x top badge fade
+    pub zoom_anim: Spring,           // smooth zoom (log2 scale, 0.0 = 100%)
+    pub pan_x_anim: Spring,          // smooth pan X
+    pub pan_y_anim: Spring,          // smooth pan Y
 
     // 6. Settings sliding glass pill, draggable segments, content crossfade & toggle knobs
     pub settings_tab_pos: Spring, // 0.0..4.0 across 5 tabs
@@ -246,6 +256,16 @@ impl Default for UiAnimState {
             press_swell: Spring::new(0.0, 0.16, 0.74),
             play_pulse: Spring::new(0.0, 0.22, 0.65),
             art_swipe_x: Spring::new(0.0, 0.24, 0.82),
+            art_xfade_t: SmoothVal::new(1.0, 10.5, 10.5),
+            accent_r: SmoothVal::new(0.26, 9.0, 9.0),
+            accent_g: SmoothVal::new(0.62, 9.0, 9.0),
+            accent_b: SmoothVal::new(1.0, 9.0, 9.0),
+            accent_seeded: false,
+            seek_ripple_t: SmoothVal::new(1.0, 4.6, 4.6),
+            hold_speed_alpha: SmoothVal::new(0.0, 18.0, 12.0),
+            zoom_anim: Spring::new(0.0, 0.18, 0.92),
+            pan_x_anim: Spring::new(0.0, 0.18, 0.92),
+            pan_y_anim: Spring::new(0.0, 0.18, 0.92),
             settings_tab_pos: Spring::new(0.0, 0.28, 0.84),
             settings_tab_press: SmoothVal::new(0.0, 22.0, 14.0),
             settings_tab_stretch: SmoothVal::new(0.0, 24.0, 12.0),
@@ -323,6 +343,15 @@ impl UiAnimState {
         active |= self.press_swell.step(dt);
         active |= self.play_pulse.step(dt);
         active |= self.art_swipe_x.step(dt);
+        active |= self.art_xfade_t.step(dt);
+        active |= self.accent_r.step(dt);
+        active |= self.accent_g.step(dt);
+        active |= self.accent_b.step(dt);
+        active |= self.seek_ripple_t.step(dt);
+        active |= self.hold_speed_alpha.step(dt);
+        active |= self.zoom_anim.step(dt);
+        active |= self.pan_x_anim.step(dt);
+        active |= self.pan_y_anim.step(dt);
         active |= self.settings_tab_pos.step(dt);
         active |= self.settings_tab_press.step(dt);
         active |= self.settings_tab_stretch.step(dt);
@@ -374,6 +403,15 @@ impl UiAnimState {
             || self.press_swell.is_active()
             || self.play_pulse.is_active()
             || self.art_swipe_x.is_active()
+            || self.art_xfade_t.is_active()
+            || self.accent_r.is_active()
+            || self.accent_g.is_active()
+            || self.accent_b.is_active()
+            || self.seek_ripple_t.is_active()
+            || self.hold_speed_alpha.is_active()
+            || self.zoom_anim.is_active()
+            || self.pan_x_anim.is_active()
+            || self.pan_y_anim.is_active()
             || self.luma_title.is_active()
             || self.luma_chrome.is_active()
             || self.luma_bottom.is_active()

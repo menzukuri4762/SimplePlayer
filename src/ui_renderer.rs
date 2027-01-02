@@ -102,6 +102,7 @@ fn rr(r: RectF, rad: f32) -> D2D1_ROUNDED_RECT {
 pub struct CachedBitmap {
     image_id: u64,
     bitmap: ID2D1Bitmap,
+    prev: Option<(u64, ID2D1Bitmap)>,
 }
 
 /// Descriptor for a floating Liquid Glass card/pill drawn inside opaque `canvas_hwnd` (Layer 1 over Layer 0).
@@ -645,6 +646,7 @@ impl HwndSurface {
             theme,
             light_t,
             shader_glass_rendered: shader_drawn,
+            layer0_blitted: blitted,
             anim,
         };
         f(&ctx, w, h, &mut self.bmp_cache);
@@ -856,6 +858,7 @@ impl HwndSurface {
             theme: glass.theme,
             light_t: if glass.theme == UiTheme::LiquidGlass { glass.light_backdrop.clamp(0.0, 1.0) } else { 0.0 },
             shader_glass_rendered: shader_drawn,
+            layer0_blitted: false,
             anim,
         };
         f(&ctx, w, h, &mut self.bmp_cache);
@@ -1378,6 +1381,7 @@ pub struct DrawCtx<'a> {
     pub theme: UiTheme,
     pub light_t: f32,
     pub shader_glass_rendered: bool,
+    pub layer0_blitted: bool,
     pub anim: Option<&'a UiAnimState>,
 }
 
@@ -1407,8 +1411,12 @@ pub struct EmptyLayout {
     pub compact: bool,
 }
 
+pub fn top_chrome_pill_width(show_pip: bool) -> f32 {
+    if show_pip { 224.0 } else { 188.0 }
+}
+
 pub fn compute_empty_layout(w: f32, h: f32) -> EmptyLayout {
-    let chrome_pill = RectF::new((w - 202.0).max(12.0), 12.0, 188.0, 36.0);
+    let chrome_pill = RectF::new((w - 188.0 - 14.0).max(14.0), 12.0, 188.0, 36.0);
     let compact = h < 270.0;
     let cw = if compact { 312.0_f32 } else { 352.0_f32 }.min((w - 32.0).max(200.0));
     let ch = if compact { 136.0_f32 } else { 224.0_f32 }.min((h - 68.0).max(104.0));
@@ -1444,25 +1452,40 @@ pub struct AudioLayout {
 pub fn compute_audio_layout(w: f32, h: f32) -> AudioLayout {
     if h >= 330.0 {
         let narrow = w < 580.0;
+        let outer_pad = if narrow { 12.0_f32 } else { 16.0_f32 };
         let chrome_w = if narrow { 152.0_f32 } else { 188.0_f32 };
         let chrome_h = if narrow { 30.0_f32 } else { 36.0_f32 };
-        let chrome_pill = RectF::new((w - chrome_w - 12.0).max(12.0), 12.0, chrome_w, chrome_h);
-        let dock_w = (w - 40.0).clamp(320.0, 820.0);
+        let chrome_y = if narrow { 12.0_f32 } else { 14.0_f32 };
+        let chrome_pill = RectF::new((w - chrome_w - outer_pad).max(outer_pad), chrome_y, chrome_w, chrome_h);
+
+        let dock_w = (w - outer_pad * 2.0).max(200.0).min(820.0);
         let dock_h = 74.0_f32;
-        let dock_rect = RectF::new((w - dock_w) * 0.5, h - dock_h - 18.0, dock_w, dock_h);
+        let dock_bot = if h < 420.0 { 14.0_f32 } else { 18.0_f32 };
+        let dock_rect = RectF::new((w - dock_w) * 0.5, h - dock_h - dock_bot, dock_w, dock_h);
 
-        let vis_w = (w - 72.0).clamp(240.0, 680.0);
-        let vis_h = (h * 0.12).clamp(38.0, 84.0);
-        let vis_rect = RectF::new((w - vis_w) * 0.5, dock_rect.y - vis_h - 16.0, vis_w, vis_h);
+        // Align visualizer and centered title column strictly to the dock's inner seekbar edges (dock_pad_x = 16.0).
+        let dock_inner_pad = 16.0_f32;
+        let col_x = dock_rect.x + dock_inner_pad;
+        let col_w = (dock_rect.w - dock_inner_pad * 2.0).max(160.0);
+        let vis_gap = if h < 420.0 { 10.0_f32 } else { 16.0_f32 };
+        let vis_h = (h * 0.115).clamp(28.0, 80.0);
+        let vis_rect = RectF::new(col_x, dock_rect.y - vis_h - vis_gap, col_w, vis_h);
 
-        let avail_top = chrome_pill.bottom() + 10.0;
-        let meta_h = 56.0_f32;
-        let avail_art_h = (vis_rect.y - avail_top - meta_h - 12.0).max(80.0);
-        let art_size = (w * 0.36).min(avail_art_h).clamp(84.0, 420.0);
+        let avail_top = chrome_pill.bottom() + 8.0;
+        let avail_bot = vis_rect.y - 8.0;
+        let avail_span = (avail_bot - avail_top).max(60.0);
+        let meta_gap = if h < 420.0 { 8.0_f32 } else { 12.0_f32 };
+        let title_h = 24.0_f32;
+        let sub_h = 18.0_f32;
+        let meta_h = meta_gap + title_h + 2.0 + sub_h;
+        let max_art_h = (avail_span - meta_h).max(52.0);
+        let art_size = (w * 0.36).min(max_art_h).clamp(52.0, 420.0);
         let block_h = art_size + meta_h;
-        let art_y = (avail_top + ((vis_rect.y - avail_top - block_h) * 0.44).max(0.0))
-            .min((vis_rect.y - block_h - 6.0).max(avail_top));
+        let art_y = (avail_top + ((avail_span - block_h) * 0.5).max(0.0))
+            .min((avail_bot - block_h).max(avail_top));
         let art_rect = RectF::new((w - art_size) * 0.5, art_y, art_size, art_size);
+        let title_y = art_rect.bottom() + meta_gap;
+        let sub_y = title_y + title_h + 2.0;
         AudioLayout {
             expanded: true,
             stacked_header: false,
@@ -1471,41 +1494,43 @@ pub fn compute_audio_layout(w: f32, h: f32) -> AudioLayout {
             dock_rect,
             dock_radius: 22.0,
             vis_rect,
-            title_y: art_rect.bottom() + 12.0,
-            sub_y: art_rect.bottom() + 38.0,
-            col_x: 32.0,
-            col_w: (w - 64.0).max(200.0),
+            title_y,
+            sub_y,
+            col_x,
+            col_w,
         }
     } else {
         let compact_h = h < 215.0;
-        let outer_pad = if compact_h { 14.0_f32 } else { 16.0_f32 };
-        let max_art_w = (w * 0.34).clamp(132.0, 236.0);
+        let outer_pad = if compact_h { 12.0_f32 } else { 14.0_f32 };
+        let max_art_w = (w * 0.34).clamp(124.0, 236.0);
         let art_size = (h - outer_pad * 2.0).clamp(92.0, max_art_w);
         let art_y = ((h - art_size) * 0.5).max(outer_pad);
         let art_rect = RectF::new(outer_pad, art_y, art_size, art_size);
 
         let chrome_h = if compact_h { 26.0_f32 } else { 30.0_f32 };
         let chrome_w = if compact_h { 146.0_f32 } else { 152.0_f32 };
-        let chrome_y = if compact_h { 10.0_f32 } else { 12.0_f32 };
-        let chrome_pill = RectF::new((w - chrome_w - 12.0).max(12.0), chrome_y, chrome_w, chrome_h);
+        let chrome_y = outer_pad;
+        let chrome_pill = RectF::new((w - chrome_w - outer_pad).max(outer_pad), chrome_y, chrome_w, chrome_h);
 
-        let col_x = art_rect.right() + 14.0;
+        let col_x = art_rect.right() + outer_pad;
         let col_w = (w - col_x - outer_pad).max(140.0);
         let dock_h = if compact_h { 64.0_f32 } else { 68.0_f32 };
-        let dock_bottom_pad = if compact_h { 12.0_f32 } else { 14.0_f32 };
-        let dock_rect = RectF::new(col_x - 4.0, h - dock_h - dock_bottom_pad, col_w + 4.0, dock_h);
+        // Dock aligns strictly with right-column left/right edges (`col_x .. w - outer_pad`) and `art_rect` bottom margin.
+        let dock_rect = RectF::new(col_x, h - dock_h - outer_pad, col_w, dock_h);
 
         // When window width is narrow, place title & artist cleanly BELOW the top-right pills
-        // so the track title gets the FULL right-column width (~314+ DIP instead of 64 DIP).
-        let stacked_header = w < 650.0;
+        // so the track title gets the FULL right-column width without colliding with `(i)` / playlist pills.
+        let stacked_header = w < 740.0;
         let title_y = if stacked_header {
             chrome_pill.bottom() + 3.0
         } else {
-            chrome_y + 2.0
+            chrome_y + ((chrome_h - 21.0) * 0.5).max(0.0)
         };
-        let sub_y = title_y + 21.0;
-        let vis_y = sub_y + 19.0;
-        let vis_h = (dock_rect.y - vis_y - 8.0).clamp(18.0, 76.0);
+        let sub_y = title_y + if compact_h && stacked_header { 20.0 } else { 22.0 };
+        let vis_top_min = sub_y + if compact_h { 18.0 } else { 20.0 };
+        let vis_avail = (dock_rect.y - vis_top_min - 8.0).max(16.0);
+        let vis_h = vis_avail.clamp(16.0, 76.0);
+        let vis_y = vis_top_min + ((dock_rect.y - vis_top_min - vis_h) * 0.5).max(4.0);
         let vis_rect = RectF::new(col_x, vis_y, col_w, vis_h);
         AudioLayout {
             expanded: false,
@@ -2016,6 +2041,7 @@ impl<'a> DrawCtx<'a> {
             theme: self.theme,
             light_t: if self.theme == UiTheme::LiquidGlass { light_t.clamp(0.0, 1.0) } else { 0.0 },
             shader_glass_rendered: self.shader_glass_rendered,
+            layer0_blitted: self.layer0_blitted,
             anim: self.anim,
         };
         f(&child);
@@ -2572,8 +2598,31 @@ impl<'a> DrawCtx<'a> {
         rect: RectF,
         radius: f32,
     ) {
-        let bmp = self.get_or_upload_bitmap(cache, img);
-        let Some(bmp) = bmp else { return };
+        self.draw_rounded_image_crossfade(cache, Some(img), None, rect, radius, 1.0);
+    }
+
+    fn draw_rounded_image_crossfade(
+        &self,
+        cache: &mut Option<CachedBitmap>,
+        current: Option<&DecodedImage>,
+        prev: Option<&DecodedImage>,
+        rect: RectF,
+        radius: f32,
+        xfade_t: f32,
+    ) {
+        let t = xfade_t.clamp(0.0, 1.0);
+        let cur_bmp = current.and_then(|im| self.get_or_upload_bitmap(cache, im));
+        let prev_bmp = if t < 0.995 {
+            prev.and_then(|im| self.get_or_upload_prev_bitmap(cache, im))
+        } else {
+            if let Some(c) = cache.as_mut() {
+                c.prev = None;
+            }
+            None
+        };
+        if cur_bmp.is_none() && prev_bmp.is_none() {
+            return;
+        }
         unsafe {
             if let Ok(geo) = self.res.d2d.CreateRoundedRectangleGeometry(&rr(rect, radius)) {
                 let mut lp = D2D1_LAYER_PARAMETERS {
@@ -2586,18 +2635,59 @@ impl<'a> DrawCtx<'a> {
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 self.rt.PushLayer(&lp, None);
-                self.rt.DrawBitmap(
-                    &bmp,
-                    Some(&r2d(rect)),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
+                if let Some(pbmp) = prev_bmp.as_ref() {
+                    let prev_alpha = if cur_bmp.is_some() { 1.0 } else { (1.0 - t).clamp(0.0, 1.0) };
+                    if prev_alpha > 0.005 {
+                        self.rt.DrawBitmap(
+                            pbmp,
+                            Some(&r2d(rect)),
+                            prev_alpha,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+                if let Some(cbmp) = cur_bmp.as_ref() {
+                    let cur_alpha = if prev_bmp.is_some() || t < 0.995 { t } else { 1.0 };
+                    if cur_alpha > 0.005 {
+                        self.rt.DrawBitmap(
+                            cbmp,
+                            Some(&r2d(rect)),
+                            cur_alpha,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
                 self.rt.PopLayer();
                 // Explicitly release COM mask reference!
                 ManuallyDrop::drop(&mut lp.geometricMask);
                 ManuallyDrop::drop(&mut lp.opacityBrush);
             }
+        }
+    }
+
+    fn upload_d2d_bitmap(&self, img: &DecodedImage) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            self.rt
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: img.width,
+                        height: img.height,
+                    },
+                    Some(img.pbgra.as_ptr() as *const c_void),
+                    img.width * 4,
+                    &props,
+                )
+                .ok()
         }
     }
 
@@ -2611,31 +2701,35 @@ impl<'a> DrawCtx<'a> {
                 return Some(c.bitmap.clone());
             }
         }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let bmp = unsafe {
-            self.rt
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: img.width,
-                        height: img.height,
-                    },
-                    Some(img.pbgra.as_ptr() as *const c_void),
-                    img.width * 4,
-                    &props,
-                )
-                .ok()?
-        };
+        let bmp = self.upload_d2d_bitmap(img)?;
+        let prev = cache.take().map(|old| (old.image_id, old.bitmap));
         *cache = Some(CachedBitmap {
             image_id: img.id,
             bitmap: bmp.clone(),
+            prev,
         });
+        Some(bmp)
+    }
+
+    fn get_or_upload_prev_bitmap(
+        &self,
+        cache: &mut Option<CachedBitmap>,
+        img: &DecodedImage,
+    ) -> Option<ID2D1Bitmap> {
+        if let Some(c) = cache.as_ref() {
+            if let Some((pid, pbmp)) = c.prev.as_ref() {
+                if *pid == img.id {
+                    return Some(pbmp.clone());
+                }
+            }
+            if c.image_id == img.id {
+                return Some(c.bitmap.clone());
+            }
+        }
+        let bmp = self.upload_d2d_bitmap(img)?;
+        if let Some(c) = cache.as_mut() {
+            c.prev = Some((img.id, bmp.clone()));
+        }
         Some(bmp)
     }
 
@@ -2655,8 +2749,8 @@ impl<'a> DrawCtx<'a> {
         let lay = compute_empty_layout(w, h);
         let chrome_rad = lay.chrome_pill.h * 0.5;
 
-        // Software fallback only when HLSL opaque Layer 0 + in-window glass did not run
-        if !self.shader_glass_rendered {
+        // Software fallback only when GPU Layer 0 was not blitted (preserves animated gradient even in Solid theme!)
+        if !self.layer0_blitted {
             unsafe {
                 let bg_c = if cfg.empty_bg == EmptyBgStyle::SolidDark {
                     if self.is_liquid() {
@@ -2671,6 +2765,8 @@ impl<'a> DrawCtx<'a> {
                 };
                 self.rt.FillRectangle(&r2d(RectF::new(0.0, 0.0, w, h)), self.solid(bg_c));
             }
+        }
+        if !self.shader_glass_rendered {
             self.draw_liquid_glass_chrome(lay.chrome_pill, chrome_rad, cfg.glass_style);
             self.draw_glass_surface(lay.drop_card, lay.drop_radius, cfg.glass_style, GlassSurface::Window);
         }
@@ -2705,12 +2801,12 @@ impl<'a> DrawCtx<'a> {
             hits.push(HitBox { id, rect: r });
         }
 
-        // Quiet wordmark + version top-left directly over opaque studio Layer 0
+        // Quiet wordmark + version top-left directly over opaque studio Layer 0 (aligned with 14 DIP chrome margin)
         let wm_txt = format!("SimplePlayer  v{}", CURRENT_VERSION);
         self.draw_text(
             &wm_txt,
             &self.res.fmt_body_med,
-            RectF::new(18.0, 12.0, (lay.chrome_pill.x - 28.0).clamp(90.0, 220.0), 36.0),
+            RectF::new(16.0, 12.0, (lay.chrome_pill.x - 28.0).clamp(90.0, 220.0), 36.0),
             rgba(0.92, 0.95, 1.0, 0.78),
         );
 
@@ -2858,6 +2954,22 @@ impl<'a> DrawCtx<'a> {
         hovered: Option<&HitId>,
         hits: &mut Vec<HitBox>,
     ) {
+        self.draw_top_chrome_pill_ex(w, h, None, always_on_top, settings_open, maximized, style, hovered, hits);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_top_chrome_pill_ex(
+        &self,
+        w: f32,
+        h: f32,
+        pip_state: Option<bool>,
+        always_on_top: bool,
+        settings_open: bool,
+        maximized: bool,
+        style: GlassStyle,
+        hovered: Option<&HitId>,
+        hits: &mut Vec<HitBox>,
+    ) {
         hits.clear();
         let r = RectF::new(0.0, 0.0, w, h);
         self.draw_liquid_glass_chrome(r, h * 0.5, style);
@@ -2867,13 +2979,15 @@ impl<'a> DrawCtx<'a> {
         let btn_rad = btn_h * 0.5; // Exact Apple concentric capsule (outer 18 - pad 4 = 14)
         let btn_w = 32.0;
         let gap = 4.0;
-        let btns = [
-            (HitId::BtnPin, always_on_top, false),
-            (HitId::BtnSettings, settings_open, false),
-            (HitId::BtnMinimize, false, false),
-            (HitId::BtnMaximize, maximized, false),
-            (HitId::BtnClose, false, true),
-        ];
+        let mut btns: Vec<(HitId, bool, bool)> = Vec::with_capacity(6);
+        if let Some(pip_active) = pip_state {
+            btns.push((HitId::BtnPip, pip_active, false));
+        }
+        btns.push((HitId::BtnPin, always_on_top, false));
+        btns.push((HitId::BtnSettings, settings_open, false));
+        btns.push((HitId::BtnMinimize, false, false));
+        btns.push((HitId::BtnMaximize, maximized, false));
+        btns.push((HitId::BtnClose, false, true));
         let total_w = btns.len() as f32 * btn_w + (btns.len() - 1) as f32 * gap;
         let pad_x = ((w - total_w) * 0.5).max(4.0);
         for (i, (id, active, danger)) in btns.into_iter().enumerate() {
@@ -2890,6 +3004,190 @@ impl<'a> DrawCtx<'a> {
             self.draw_chrome_icon(&id, br.x + br.w * 0.5, br.y + br.h * 0.5, maximized, ic);
             hits.push(HitBox { id, rect: br });
         }
+    }
+
+    /// Translucent edge-ripple + animated triple-chevron seek accumulation overlay.
+    pub fn draw_seek_ripple_overlay(&self, w: f32, h: f32, ripple: &SeekRippleState, t: f32) {
+        if t >= 0.999 || w < 120.0 || h < 80.0 {
+            return;
+        }
+        let forward = ripple.side >= 0;
+        let t = t.clamp(0.0, 1.0);
+        let env = if t < 0.14 {
+            (t / 0.14).clamp(0.0, 1.0)
+        } else {
+            ((1.0 - t) / 0.86).clamp(0.0, 1.0).powf(1.25)
+        };
+        if env <= 0.01 {
+            return;
+        }
+
+        // Translucent side crescent wash clipped to player bounds
+        let wash_r = (w.min(h) * (0.34 + t * 0.24)).clamp(90.0, 320.0);
+        let edge_x = if forward { w + wash_r * 0.34 } else { -wash_r * 0.34 };
+        let cy = h * 0.5;
+        unsafe {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(edge_x, cy),
+                    radiusX: wash_r,
+                    radiusY: wash_r * 1.15,
+                },
+                self.solid(rgba(1.0, 1.0, 1.0, 0.13 * env)),
+            );
+        }
+
+        // Frosted glass indicator capsule with animated chevrons + accumulated seconds
+        let pill_w = 104.0_f32;
+        let pill_h = 56.0_f32;
+        let px = if forward {
+            let hi = (w - pill_w - 18.0).max(16.0);
+            let lo = (w * 0.54).min(hi);
+            (w * 0.80 - pill_w * 0.5).clamp(lo, hi)
+        } else {
+            let hi = (w * 0.46 - pill_w).max(18.0);
+            let lo = 18.0_f32.min(hi);
+            (w * 0.20 - pill_w * 0.5).clamp(lo, hi)
+        };
+        let py = (cy - pill_h * 0.5).clamp(16.0, (h - pill_h - 16.0).max(16.0));
+        let pill = RectF::new(px, py, pill_w, pill_h);
+        unsafe {
+            self.rt.FillRoundedRectangle(
+                &rr(pill, 18.0),
+                self.solid(rgba(0.06, 0.08, 0.13, 0.68 * env)),
+            );
+            self.rt.DrawRoundedRectangle(
+                &rr(pill, 18.0),
+                self.solid(rgba(1.0, 1.0, 1.0, 0.26 * env)),
+                1.0,
+                None,
+            );
+        }
+
+        // Sequential 3-chevron animation
+        let dir = if forward { 1.0_f32 } else { -1.0_f32 };
+        let chev_y = pill.y + 20.0;
+        let chev_cx = pill.x + pill.w * 0.5;
+        let wave_phase = (t * 2.4).fract();
+        for idx in 0..3 {
+            let order = if forward { idx } else { 2 - idx };
+            let dist = ((wave_phase - order as f32 * 0.26).rem_euclid(1.0) * 2.0 - 0.5).abs();
+            let pulse = (1.0 - dist * 1.4).clamp(0.32, 1.0);
+            let cx = chev_cx + (idx as f32 - 1.0) * 11.0;
+            let col = rgba(0.98, 0.99, 1.0, pulse * env);
+            unsafe {
+                let b = self.solid(col);
+                let s = &self.res.stroke_round;
+                self.rt.DrawLine(pt(cx - 3.5 * dir, chev_y - 5.2), pt(cx + 2.5 * dir, chev_y), b, 2.0, s);
+                self.rt.DrawLine(pt(cx + 2.5 * dir, chev_y), pt(cx - 3.5 * dir, chev_y + 5.2), b, 2.0, s);
+            }
+        }
+
+        let secs = ripple.acc_sec;
+        let lbl = if secs >= 0 { format!("+{}s", secs) } else { format!("{}s", secs) };
+        self.draw_text_tabular(
+            &lbl,
+            &self.res.fmt_small_center,
+            RectF::new(pill.x + 8.0, pill.y + 30.0, pill.w - 16.0, 20.0),
+            rgba(0.98, 0.99, 1.0, 0.96 * env),
+        );
+    }
+
+    /// Top glass pill indicator while Hold-to-Speedup (e.g. 2.0x) is actively engaged.
+    pub fn draw_hold_speed_badge(&self, w: f32, top_y: f32, rate: f64, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.01 || w < 140.0 {
+            return;
+        }
+        let txt = format!("» {:.1}x", rate);
+        let pill_w = (self.res.measure_text_width_tabular(&txt, &self.res.fmt_small_center) + 28.0).clamp(80.0, 132.0);
+        let pill_h = 28.0_f32;
+        let scale = lerp_f(0.92, 1.0, a);
+        let sw = pill_w * scale;
+        let sh = pill_h * scale;
+        let r = RectF::new((w - sw) * 0.5, top_y + (pill_h - sh) * 0.5, sw, sh);
+        unsafe {
+            self.rt.FillRoundedRectangle(
+                &rr(r, sh * 0.5),
+                self.solid(rgba(0.05, 0.08, 0.14, 0.78 * a)),
+            );
+            self.rt.DrawRoundedRectangle(
+                &rr(r, sh * 0.5),
+                self.solid(self.accent_hi(0.68 * a)),
+                1.1,
+                None,
+            );
+        }
+        self.draw_text_tabular(
+            &txt,
+            &self.res.fmt_small_center,
+            r,
+            rgba(0.98, 0.99, 1.0, 0.98 * a),
+        );
+    }
+
+    /// Floating fine-scrub precision pill (`1/2x` / `1/4x`) positioned cleanly outside the control bar
+    /// so it never overlaps the seekbar track or knob in horizontal, vertical, or audio layouts.
+    pub fn draw_fine_scrub_badge(
+        &self,
+        bar_rect: RectF,
+        seek_bar_rect: RectF,
+        frac: f32,
+        scale: f32,
+        bar_pos: ControlBarPosition,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) {
+        if scale >= 0.99 || canvas_w < 120.0 || canvas_h < 80.0 {
+            return;
+        }
+        let badge = if scale <= 0.30 { "1/4x" } else { "1/2x" };
+        let bw = 44.0_f32;
+        let bh = 20.0_f32;
+        let f = frac.clamp(0.0, 1.0);
+        let br = match bar_pos {
+            ControlBarPosition::Bottom => {
+                let kx = seek_bar_rect.x + seek_bar_rect.w * f;
+                let max_x = (seek_bar_rect.right() - bw).max(seek_bar_rect.x);
+                let bx = (kx - bw * 0.5).clamp(seek_bar_rect.x, max_x);
+                let by = (bar_rect.y - bh - 8.0).max(6.0);
+                RectF::new(bx, by, bw, bh)
+            }
+            ControlBarPosition::Top => {
+                let kx = seek_bar_rect.x + seek_bar_rect.w * f;
+                let max_x = (seek_bar_rect.right() - bw).max(seek_bar_rect.x);
+                let bx = (kx - bw * 0.5).clamp(seek_bar_rect.x, max_x);
+                let by = (bar_rect.bottom() + 8.0).min((canvas_h - bh - 6.0).max(6.0));
+                RectF::new(bx, by, bw, bh)
+            }
+            ControlBarPosition::Left => {
+                let ky = seek_bar_rect.y + seek_bar_rect.h * f;
+                let max_y = (seek_bar_rect.bottom() - bh).max(seek_bar_rect.y);
+                let by = (ky - bh * 0.5).clamp(seek_bar_rect.y, max_y);
+                let bx = (bar_rect.right() + 8.0).min((canvas_w - bw - 6.0).max(6.0));
+                RectF::new(bx, by, bw, bh)
+            }
+            ControlBarPosition::Right => {
+                let ky = seek_bar_rect.y + seek_bar_rect.h * f;
+                let max_y = (seek_bar_rect.bottom() - bh).max(seek_bar_rect.y);
+                let by = (ky - bh * 0.5).clamp(seek_bar_rect.y, max_y);
+                let bx = (bar_rect.x - bw - 8.0).max(6.0);
+                RectF::new(bx, by, bw, bh)
+            }
+        };
+        unsafe {
+            self.rt.FillRoundedRectangle(
+                &rr(br, bh * 0.5),
+                self.solid(rgba(0.05, 0.08, 0.14, 0.84)),
+            );
+            self.rt.DrawRoundedRectangle(
+                &rr(br, bh * 0.5),
+                self.solid(self.accent_hi(0.76)),
+                1.0,
+                None,
+            );
+        }
+        self.draw_text_tabular(badge, &self.res.fmt_small_center, br, rgba(0.98, 0.99, 1.0, 0.98));
     }
 
     // =========================================================================
@@ -3010,7 +3308,15 @@ impl<'a> DrawCtx<'a> {
         } else {
             0.0
         };
-        let fw = (tr.w * frac).max(0.0);
+        let kr_base = 3.6_f32.min(tr.w * 0.5);
+        let knob_x = tr.x + kr_base + (tr.w - kr_base * 2.0).max(0.0) * frac;
+        let fw = if frac >= 0.999 {
+            tr.w
+        } else if frac <= 0.001 {
+            0.0
+        } else {
+            (knob_x - tr.x).clamp(0.0, tr.w)
+        };
         if fw > 0.5 {
             let fill_col = if self.is_liquid() {
                 lerp_col(rgba(1.0, 1.0, 1.0, 0.96), rgba(0.06, 0.08, 0.14, 0.88), self.light_factor())
@@ -3052,7 +3358,7 @@ impl<'a> DrawCtx<'a> {
             }
         }
 
-        let knob_r = lerp_f(3.8, 6.6, seek_t);
+        let knob_r = lerp_f(3.8, 6.4, seek_t);
         unsafe {
             let knob_col = lerp_col(
                 rgba(1.0, 1.0, 1.0, lerp_f(0.92, 1.0, seek_t)),
@@ -3061,12 +3367,12 @@ impl<'a> DrawCtx<'a> {
             );
             if self.is_liquid() && self.light_factor() < 0.5 {
                 self.rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: pt(tr.x + fw, tr.y + track_h * 0.5 + 1.0), radiusX: knob_r + 0.6, radiusY: knob_r + 0.6 },
+                    &D2D1_ELLIPSE { point: pt(knob_x, tr.y + track_h * 0.5 + 1.0), radiusX: knob_r + 0.6, radiusY: knob_r + 0.6 },
                     self.solid(rgba(0.0, 0.0, 0.0, 0.30 * (1.0 - self.light_factor()))),
                 );
             }
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(tr.x + fw, tr.y + track_h * 0.5), radiusX: knob_r, radiusY: knob_r },
+                &D2D1_ELLIPSE { point: pt(knob_x, tr.y + track_h * 0.5), radiusX: knob_r, radiusY: knob_r },
                 self.solid(knob_col),
             );
         }
@@ -3074,13 +3380,16 @@ impl<'a> DrawCtx<'a> {
         let row_y = 32.0;
         let bs = 32.0;
         let gap = 6.0;
-        let inner_x = 14.0;
-        let inner_w = (w - 28.0).max(40.0);
+        // Identical left & right inset (`pad_x`) so control row edges align pixel-for-pixel with the seekbar above.
+        let inner_x = pad_x;
+        let inner_w = (w - pad_x * 2.0).max(40.0);
         let vol_slider_w = if w >= 600.0 { 78.0 } else { 54.0 };
         let show_pct = w >= 540.0;
+        let pct_gap = 4.0_f32;
+        let pct_w = 34.0_f32;
         let skip_sec = cfg.edge_seek_sec.round() as i32;
         let full_time = format!("{} / {}", format_time(playback.time_pos), format_time(playback.duration));
-        let full_time_w = self.res.measure_text_width_tabular(&full_time, &self.res.fmt_small) + 12.0;
+        let full_time_w = self.res.measure_text_width_tabular(&full_time, &self.res.fmt_small) + 4.0;
 
         let placed = Self::layout_3zone_horizontal(
             &cfg.control_bar_items,
@@ -3098,8 +3407,8 @@ impl<'a> DrawCtx<'a> {
                 | ControlBarItem::Fullscreen => bs,
                 ControlBarItem::PlayPause => 36.0,
                 ControlBarItem::Speed => 46.0,
-                ControlBarItem::Volume => vol_slider_w + if show_pct { 40.0 } else { 0.0 },
-                ControlBarItem::Time => full_time_w.clamp(64.0, 148.0),
+                ControlBarItem::Volume => vol_slider_w + if show_pct { pct_gap + pct_w } else { 0.0 },
+                ControlBarItem::Time => full_time_w.clamp(60.0, 148.0),
             },
             &[
                 ControlBarItem::Volume,
@@ -3113,7 +3422,7 @@ impl<'a> DrawCtx<'a> {
             false,
         );
 
-        for (_slot_idx, item, _zone, x, iw) in placed {
+        for (_slot_idx, item, zone, x, iw) in placed {
             match item {
                 ControlBarItem::Prev => {
                     let r = RectF::new(x, row_y, bs, bs);
@@ -3158,7 +3467,12 @@ impl<'a> DrawCtx<'a> {
                     } else {
                         format_time(playback.time_pos)
                     };
-                    self.draw_text_tabular(&txt, &self.res.fmt_small_center, RectF::new(x, row_y, iw, bs), self.ink_secondary());
+                    let fmt = match zone {
+                        ControlBarZone::Left => &self.res.fmt_small,
+                        ControlBarZone::Center => &self.res.fmt_small_center,
+                        ControlBarZone::Right => &self.res.fmt_small_right,
+                    };
+                    self.draw_text_tabular(&txt, fmt, RectF::new(x, row_y, iw, bs), self.ink_secondary());
                 }
                 ControlBarItem::Shuffle => {
                     let r = RectF::new(x, row_y, bs, bs);
@@ -3190,7 +3504,12 @@ impl<'a> DrawCtx<'a> {
                     ui.hits_bottom.push(HitBox { id: HitId::BtnMute, rect: r });
                 }
                 ControlBarItem::Volume => {
-                    let r_vol = RectF::new(x, row_y + 6.0, vol_slider_w, 20.0);
+                    let slider_w = if show_pct {
+                        (iw - pct_gap - pct_w).max(24.0)
+                    } else {
+                        iw
+                    };
+                    let r_vol = RectF::new(x, row_y + 6.0, slider_w, 20.0);
                     ui.volume_bar_rect = r_vol;
                     ui.hits_bottom.push(HitBox { id: HitId::VolumeBar, rect: r_vol });
                     let vh = ui.hovered_bottom == Some(HitId::VolumeBar) || ui.dragging_volume;
@@ -3205,8 +3524,8 @@ impl<'a> DrawCtx<'a> {
                         };
                         self.draw_text_tabular(
                             &format!("{}%", playback.volume.round() as i32),
-                            &self.res.fmt_small_center,
-                            RectF::new(r_vol.right() + 2.0, row_y, 38.0, bs),
+                            &self.res.fmt_small_right,
+                            RectF::new(r_vol.right() + pct_gap, row_y, (x + iw - (r_vol.right() + pct_gap)).max(20.0), bs),
                             col,
                         );
                     }
@@ -3599,7 +3918,15 @@ impl<'a> DrawCtx<'a> {
         } else {
             0.0
         };
-        let fh = (tr.h * frac).max(0.0);
+        let kr_base = 3.6_f32.min(tr.h * 0.5);
+        let knob_y = tr.y + kr_base + (tr.h - kr_base * 2.0).max(0.0) * frac;
+        let fh = if frac >= 0.999 {
+            tr.h
+        } else if frac <= 0.001 {
+            0.0
+        } else {
+            (knob_y - tr.y).clamp(0.0, tr.h)
+        };
         if fh > 0.5 {
             let (wave_amp, wave_phase) = if cfg.wavy_seekbar {
                 self.anim.map(|a| (a.seek_wave_amp.value, a.seek_wave_phase)).unwrap_or((0.0, 0.0))
@@ -3628,7 +3955,7 @@ impl<'a> DrawCtx<'a> {
             }
         }
 
-        let knob_r = lerp_f(3.8, 6.2, seek_t);
+        let knob_r = lerp_f(3.8, 6.0, seek_t);
         unsafe {
             let knob_col = lerp_col(
                 rgba(1.0, 1.0, 1.0, lerp_f(0.92, 1.0, seek_t)),
@@ -3636,7 +3963,7 @@ impl<'a> DrawCtx<'a> {
                 self.light_factor(),
             );
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(cx, tr.y + fh), radiusX: knob_r, radiusY: knob_r },
+                &D2D1_ELLIPSE { point: pt(cx, knob_y), radiusX: knob_r, radiusY: knob_r },
                 self.solid(knob_col),
             );
         }
@@ -3681,7 +4008,7 @@ impl<'a> DrawCtx<'a> {
 
         rx -= bs;
         let r_fs = RectF::new(rx, y, bs, bs);
-        self.draw_button_bg(r_fs, 8.0, ui.hovered_bottom == Some(HitId::BtnFullscreen), fullscreen, false, false, false);
+        self.draw_button_bg(r_fs, 16.0, ui.hovered_bottom == Some(HitId::BtnFullscreen), fullscreen, false, false, false);
         self.draw_icon_fullscreen(r_fs.x + 16.0, r_fs.y + 16.0, fullscreen, self.ink_primary());
         ui.hits_bottom.push(HitBox { id: HitId::BtnFullscreen, rect: r_fs });
         rx -= 6.0;
@@ -3951,6 +4278,8 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_audio_mini_player(
         &self,
         w: f32,
@@ -3970,6 +4299,33 @@ impl<'a> DrawCtx<'a> {
         ui: &mut UiState,
         cover_cache: &mut Option<CachedBitmap>,
     ) {
+        self.draw_audio_mini_player_ex(
+            w, h, file_label, playlist_pos, has_prev, has_next, playback, meta, None,
+            vis_bars, vis_spectrum, vis_waveform, cfg, maximized, fullscreen, ui, cover_cache,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_audio_mini_player_ex(
+        &self,
+        w: f32,
+        h: f32,
+        file_label: &str,
+        playlist_pos: &str,
+        has_prev: bool,
+        has_next: bool,
+        playback: &PlaybackState,
+        meta: &AudioMeta,
+        prev_cover: Option<&DecodedImage>,
+        vis_bars: &[f32; VIS_BAR_COUNT],
+        vis_spectrum: &[f32; VIS_BAR_COUNT],
+        vis_waveform: &[f32; VIS_WAVE_SAMPLES],
+        cfg: &AppConfig,
+        maximized: bool,
+        fullscreen: bool,
+        ui: &mut UiState,
+        cover_cache: &mut Option<CachedBitmap>,
+    ) {
         ui.hits_main.clear();
         ui.volume_bar_rect = RectF::default();
         let lay = compute_audio_layout(w, h);
@@ -3980,7 +4336,7 @@ impl<'a> DrawCtx<'a> {
         let art_draw = RectF::new(art_rect.x + swipe_x, art_rect.y, art_rect.w, art_rect.h);
         ui.hits_main.push(HitBox { id: HitId::AudioArt, rect: art_rect });
 
-        if !self.shader_glass_rendered {
+        if !self.layer0_blitted {
             unsafe {
                 let bg_c = if self.theme == UiTheme::Solid {
                     rgba(0.055, 0.063, 0.086, 1.0)
@@ -3991,6 +4347,8 @@ impl<'a> DrawCtx<'a> {
                 };
                 self.rt.FillRectangle(&r2d(RectF::new(0.0, 0.0, w, h)), self.solid(bg_c));
             }
+        }
+        if !self.shader_glass_rendered {
             self.draw_liquid_glass_chrome(lay.chrome_pill, lay.chrome_pill.h * 0.5, cfg.glass_style);
             if let Some(r_pl) = pl_rect {
                 self.draw_liquid_glass_chrome(r_pl, r_pl.h * 0.5, cfg.glass_style);
@@ -4013,9 +4371,8 @@ impl<'a> DrawCtx<'a> {
             self.rt.FillRoundedRectangle(&rr(sh, art_radius + 2.0), self.solid(rgba(0.0, 0.0, 0.0, 0.34)));
         }
 
-        if let Some(cover) = meta.cover.as_ref() {
-            self.draw_rounded_image(cover_cache, cover, art_draw, art_radius);
-        } else {
+        let xfade_t = self.anim.map(|a| a.art_xfade_t.value).unwrap_or(1.0).clamp(0.0, 1.0);
+        if meta.cover.is_none() || (xfade_t < 0.995 && prev_cover.is_none()) {
             self.draw_recessed_well(art_draw, art_radius);
             let note_col = if self.is_liquid() {
                 rgba(1.0, 1.0, 1.0, 0.80)
@@ -4023,6 +4380,16 @@ impl<'a> DrawCtx<'a> {
                 rgba(0.76, 0.88, 1.0, 0.72)
             };
             self.draw_icon_note(art_draw.x + art_draw.w * 0.5, art_draw.y + art_draw.h * 0.5, note_col);
+        }
+        if meta.cover.is_some() || (xfade_t < 0.995 && prev_cover.is_some()) {
+            self.draw_rounded_image_crossfade(
+                cover_cache,
+                meta.cover.as_ref(),
+                prev_cover,
+                art_draw,
+                art_radius,
+                xfade_t,
+            );
         }
         unsafe {
             self.rt.DrawRoundedRectangle(
@@ -4139,14 +4506,14 @@ impl<'a> DrawCtx<'a> {
             self.draw_text(
                 title,
                 &self.res.fmt_title_center,
-                RectF::new(32.0, lay.title_y, w - 64.0, 26.0),
+                RectF::new(lay.col_x, lay.title_y, lay.col_w, 24.0),
                 rgba(0.98, 0.99, 1.0, 0.97),
             );
             if !sub.is_empty() {
                 self.draw_text(
                     &sub,
                     &self.res.fmt_small_center,
-                    RectF::new(32.0, lay.sub_y, w - 64.0, 22.0),
+                    RectF::new(lay.col_x, lay.sub_y, lay.col_w, 18.0),
                     rgba(0.86, 0.90, 0.96, 0.84),
                 );
             }
@@ -4155,7 +4522,7 @@ impl<'a> DrawCtx<'a> {
             let title_w = if lay.stacked_header {
                 lay.col_w
             } else {
-                (top_right_edge - col_x).max(160.0).min(lay.col_w)
+                (top_right_edge - col_x).max(40.0).min(lay.col_w)
             };
             self.draw_text(
                 title,
@@ -4189,8 +4556,10 @@ impl<'a> DrawCtx<'a> {
         }
 
         let dock = lay.dock_rect;
-        let seek_x = dock.x + 12.0;
-        let seek_w = (dock.w - 24.0).max(80.0);
+        // Identical left & right inset (`dock_pad_x`) so seekbar, visualizer (expanded), and control row/volume slider edges align pixel-for-pixel.
+        let dock_pad_x = if lay.expanded { 16.0_f32 } else { 12.0_f32 };
+        let seek_x = dock.x + dock_pad_x;
+        let seek_w = (dock.w - dock_pad_x * 2.0).max(80.0);
         let seek_top = if dock.h <= 65.0 { 6.0 } else { 8.0 };
         let seek_hit = RectF::new(seek_x, dock.y + seek_top, seek_w, 16.0);
         ui.seek_bar_rect = seek_hit;
@@ -4211,7 +4580,15 @@ impl<'a> DrawCtx<'a> {
         } else {
             0.0
         };
-        let fw = tr.w * frac;
+        let kr_base = 3.6_f32.min(tr.w * 0.5);
+        let knob_x = tr.x + kr_base + (tr.w - kr_base * 2.0).max(0.0) * frac;
+        let fw = if frac >= 0.999 {
+            tr.w
+        } else if frac <= 0.001 {
+            0.0
+        } else {
+            (knob_x - tr.x).clamp(0.0, tr.w)
+        };
         if fw > 0.5 {
             let fill_c = if self.is_liquid() { rgba(1.0, 1.0, 1.0, 0.95) } else { self.accent_hi(0.94) };
             let (wave_amp, wave_phase) = if cfg.wavy_seekbar {
@@ -4221,25 +4598,38 @@ impl<'a> DrawCtx<'a> {
             };
             self.draw_wavy_progress(tr, fw, wave_amp, wave_phase, fill_c);
         }
-        let kr = lerp_f(3.6, 5.8, seek_t);
+        let kr = lerp_f(3.6, 5.6, seek_t);
         unsafe {
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(tr.x + fw, tr.y + th * 0.5), radiusX: kr, radiusY: kr },
+                &D2D1_ELLIPSE { point: pt(knob_x, tr.y + th * 0.5), radiusX: kr, radiusY: kr },
                 self.solid(rgba(1.0, 1.0, 1.0, lerp_f(0.92, 0.99, seek_t))),
+            );
+        }
+        if ui.dragging_seek && ui.fine_scrub_scale < 0.99 {
+            self.draw_fine_scrub_badge(
+                dock,
+                seek_hit,
+                frac,
+                ui.fine_scrub_scale,
+                ControlBarPosition::Bottom,
+                w,
+                h,
             );
         }
 
         let ctrl_h = 30.0;
         let ctrl_y = dock.bottom() - 8.0 - ctrl_h;
         let bs = 28.0;
-        let inner_x = dock.x + 8.0;
-        let inner_w = (dock.w - 16.0).max(120.0);
+        let inner_x = dock.x + dock_pad_x;
+        let inner_w = (dock.w - dock_pad_x * 2.0).max(120.0);
         let gap = if lay.expanded { 4.0 } else { 3.0 };
         let vol_w = if lay.expanded { 78.0 } else { 52.0 };
         let show_pct = lay.expanded && inner_w >= 540.0;
+        let pct_gap = 4.0_f32;
+        let pct_w = 34.0_f32;
         let skip_sec = cfg.edge_seek_sec.round() as i32;
         let full_time = format!("{} / {}", format_time(playback.time_pos), format_time(playback.duration));
-        let full_time_w = self.res.measure_text_width_tabular(&full_time, &self.res.fmt_small) + 10.0;
+        let full_time_w = self.res.measure_text_width_tabular(&full_time, &self.res.fmt_small) + 4.0;
 
         let compact_time = inner_w < 540.0;
         let placed = Self::layout_3zone_horizontal(
@@ -4258,14 +4648,14 @@ impl<'a> DrawCtx<'a> {
                 | ControlBarItem::Fullscreen => bs,
                 ControlBarItem::PlayPause => ctrl_h,
                 ControlBarItem::Speed => 42.0,
-                ControlBarItem::Volume => vol_w + if show_pct { 36.0 } else { 0.0 },
+                ControlBarItem::Volume => vol_w + if show_pct { pct_gap + pct_w } else { 0.0 },
                 ControlBarItem::Time => {
                     if compact_time {
-                        44.0
+                        42.0
                     } else if lay.expanded {
-                        full_time_w.clamp(60.0, 136.0)
+                        full_time_w.clamp(58.0, 136.0)
                     } else {
-                        full_time_w.clamp(48.0, 96.0)
+                        full_time_w.clamp(46.0, 96.0)
                     }
                 }
             },
@@ -4282,7 +4672,7 @@ impl<'a> DrawCtx<'a> {
             false,
         );
 
-        for (_slot_idx, item, _zone, x, iw) in placed {
+        for (_slot_idx, item, zone, x, iw) in placed {
             match item {
                 ControlBarItem::Prev => {
                     let r = RectF::new(x, ctrl_y + 1.0, bs, bs);
@@ -4332,7 +4722,12 @@ impl<'a> DrawCtx<'a> {
                     } else {
                         format_time(playback.time_pos)
                     };
-                    self.draw_text_tabular(&txt, &self.res.fmt_small_center, RectF::new(x, ctrl_y, iw, ctrl_h), rgba(0.94, 0.97, 1.0, 0.92));
+                    let fmt = match zone {
+                        ControlBarZone::Left => &self.res.fmt_small,
+                        ControlBarZone::Center => &self.res.fmt_small_center,
+                        ControlBarZone::Right => &self.res.fmt_small_right,
+                    };
+                    self.draw_text_tabular(&txt, fmt, RectF::new(x, ctrl_y, iw, ctrl_h), rgba(0.94, 0.97, 1.0, 0.92));
                 }
                 ControlBarItem::Loop => {
                     let r_loop = RectF::new(x, ctrl_y + 1.0, bs, bs);
@@ -4364,7 +4759,12 @@ impl<'a> DrawCtx<'a> {
                     ui.hits_main.push(HitBox { id: HitId::BtnMute, rect: r_mute });
                 }
                 ControlBarItem::Volume => {
-                    let r_vol = RectF::new(x, ctrl_y + 5.0, vol_w, 20.0);
+                    let slider_w = if show_pct {
+                        (iw - pct_gap - pct_w).max(24.0)
+                    } else {
+                        iw
+                    };
+                    let r_vol = RectF::new(x, ctrl_y + 5.0, slider_w, 20.0);
                     ui.volume_bar_rect = r_vol;
                     ui.hits_main.push(HitBox { id: HitId::VolumeBar, rect: r_vol });
                     let vh = ui.hovered_main == Some(HitId::VolumeBar) || ui.dragging_volume;
@@ -4379,8 +4779,8 @@ impl<'a> DrawCtx<'a> {
                         };
                         self.draw_text_tabular(
                             &format!("{}%", playback.volume.round() as i32),
-                            &self.res.fmt_small_center,
-                            RectF::new(r_vol.right() + 2.0, ctrl_y, 34.0, ctrl_h),
+                            &self.res.fmt_small_right,
+                            RectF::new(r_vol.right() + pct_gap, ctrl_y, (x + iw - (r_vol.right() + pct_gap)).max(20.0), ctrl_h),
                             col,
                         );
                     }
@@ -4407,8 +4807,27 @@ impl<'a> DrawCtx<'a> {
         style: GlassStyle,
         thumb_cache: &mut Option<CachedBitmap>,
     ) {
+        self.draw_thumb_preview_window_ex(w, h, time_sec, 1.0, img, style, thumb_cache);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_thumb_preview_window_ex(
+        &self,
+        w: f32,
+        h: f32,
+        time_sec: f64,
+        fine_scrub_scale: f32,
+        img: Option<&DecodedImage>,
+        style: GlassStyle,
+        thumb_cache: &mut Option<CachedBitmap>,
+    ) {
         self.draw_liquid_glass_chrome(RectF::new(0.0, 0.0, w, h), 14.0, style);
-        let time_txt = format_time(time_sec);
+        let time_txt = if fine_scrub_scale < 0.99 {
+            let tag = if fine_scrub_scale <= 0.30 { "1/4x" } else { "1/2x" };
+            format!("{} · {}", format_time(time_sec), tag)
+        } else {
+            format_time(time_sec)
+        };
         if let Some(im) = img {
             // Concentric 6 DIP uniform margin on all 4 sides (outer r=14, inner r=8 -> 14 - 6 = 8)
             let pad = 6.0;
@@ -4729,9 +5148,43 @@ impl<'a> DrawCtx<'a> {
         self.draw_glass_surface(RectF::new(0.0, 0.0, w, h), 16.0, cfg.glass_style, GlassSurface::Menu);
 
         let lang = cfg.ui_language;
+        let query_norm = st.search_query.trim().to_lowercase();
+        let filtered_indices: Vec<usize> = if query_norm.is_empty() {
+            (0..playlist.items.len()).collect()
+        } else {
+            playlist
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, path)| {
+                    let name = playlist
+                        .meta
+                        .get(i)
+                        .map(|m| m.name.as_str())
+                        .or_else(|| path.file_name().and_then(|s| s.to_str()))
+                        .unwrap_or("");
+                    if name.to_lowercase().contains(&query_norm) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
         // Header
+        let header_txt = if query_norm.is_empty() {
+            format!("{} ({})", tr(lang, "フォルダ一覧", "Playlist"), playlist.items.len())
+        } else {
+            format!(
+                "{} ({}/{})",
+                tr(lang, "フォルダ一覧", "Playlist"),
+                filtered_indices.len(),
+                playlist.items.len()
+            )
+        };
         self.draw_text(
-            &format!("{} ({})", tr(lang, "フォルダ一覧", "Playlist"), playlist.items.len()),
+            &header_txt,
             &self.res.fmt_section,
             RectF::new(16.0, 12.0, w - 88.0, 22.0),
             rgba(0.98, 0.99, 1.0, 0.96),
@@ -4746,8 +5199,63 @@ impl<'a> DrawCtx<'a> {
         self.draw_icon_clear_x(r_close.x + 12.0, r_close.y + 12.0, rgba(0.96, 0.98, 1.0, 0.90));
         st.hits.push(HitBox { id: HitId::PlaylistClose, rect: r_close });
 
+        // Incremental search input bar
+        let search_r = RectF::new(12.0, 38.0, w - 24.0, 26.0);
+        st.search_rect = search_r;
+        self.draw_recessed_well(search_r, 13.0);
+        if st.search_focused {
+            unsafe {
+                self.rt.DrawRoundedRectangle(
+                    &rr(search_r, 13.0),
+                    self.solid(self.accent_hi(0.74)),
+                    1.2,
+                    None,
+                );
+            }
+        }
+        self.draw_icon_search(
+            search_r.x + 13.0,
+            search_r.y + search_r.h * 0.5,
+            if st.search_focused { self.accent_hi(0.96) } else { rgba(0.82, 0.88, 0.96, 0.68) },
+        );
+        let has_query = !st.search_query.is_empty();
+        let text_r = RectF::new(
+            search_r.x + 26.0,
+            search_r.y,
+            (search_r.w - if has_query { 50.0 } else { 34.0 }).max(40.0),
+            search_r.h,
+        );
+        if has_query {
+            let shown = if st.search_focused {
+                format!("{}|", st.search_query)
+            } else {
+                st.search_query.clone()
+            };
+            let disp = self.res.middle_ellipsis(&shown, text_r.w, &self.res.fmt_small);
+            self.draw_text(&disp, &self.res.fmt_small, text_r, rgba(0.98, 0.99, 1.0, 0.96));
+        } else {
+            let ph = if st.search_focused {
+                tr(lang, "キーワードを入力...|", "Type to filter...|")
+            } else {
+                tr(lang, "ファイル検索... (Ctrl+F)", "Search files... (Ctrl+F)")
+            };
+            self.draw_text(
+                ph,
+                &self.res.fmt_small,
+                text_r,
+                rgba(0.80, 0.86, 0.95, if st.search_focused { 0.62 } else { 0.46 }),
+            );
+        }
+        st.hits.push(HitBox { id: HitId::PlaylistSearchBox, rect: search_r });
+        if has_query {
+            let r_clr = RectF::new(search_r.right() - 23.0, search_r.y + 3.0, 20.0, 20.0);
+            self.draw_button_bg(r_clr, 10.0, st.hovered == Some(HitId::PlaylistSearchClear), false, false, false, false);
+            self.draw_icon_clear_x(r_clr.x + 10.0, r_clr.y + 10.0, rgba(0.92, 0.96, 1.0, 0.86));
+            st.hits.push(HitBox { id: HitId::PlaylistSearchClear, rect: r_clr });
+        }
+
         // Sort bar: 4 compact pills + Asc/Desc button
-        let sort_y = 40.0;
+        let sort_y = 70.0;
         let sort_h = 26.0;
         let dir_w = 28.0;
         let seg_box = RectF::new(12.0, sort_y, w - 24.0 - dir_w - 6.0, sort_h);
@@ -4781,7 +5289,7 @@ impl<'a> DrawCtx<'a> {
         st.hits.push(HitBox { id: HitId::PlaylistSortDir, rect: r_dir });
 
         // Thin divider
-        let div_y = 74.0;
+        let div_y = 102.0;
         unsafe {
             self.rt.DrawLine(
                 pt(12.0, div_y),
@@ -4793,9 +5301,9 @@ impl<'a> DrawCtx<'a> {
         }
 
         // Scrollable file list
-        let list_area = RectF::new(10.0, 80.0, w - 20.0, (h - 90.0).max(32.0));
+        let list_area = RectF::new(10.0, 108.0, w - 20.0, (h - 118.0).max(32.0));
         let row_h = 30.0;
-        let content_h = playlist.items.len() as f32 * row_h + 4.0;
+        let content_h = filtered_indices.len() as f32 * row_h + 4.0;
         st.max_scroll_y = (content_h - list_area.h).max(0.0);
         st.scroll_target = st.scroll_target.clamp(0.0, st.max_scroll_y);
         if let Some(a) = self.anim.filter(|_| !st.dragging_scroll) {
@@ -4810,46 +5318,56 @@ impl<'a> DrawCtx<'a> {
         unsafe {
             self.rt.PushAxisAlignedClip(&r2d(list_area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        let mut y = list_area.y - st.scroll_y;
-        for (i, path) in playlist.items.iter().enumerate() {
-            let row = RectF::new(list_area.x, y + 1.0, row_w, row_h - 2.0);
-            if let Some(vis) = row.intersect(list_area) {
-                let active = i == playlist.index;
-                let hov = st.hovered == Some(HitId::PlaylistItem(i));
-                if active || hov {
-                    self.draw_button_bg(row, 8.0, hov, active, false, false, false);
-                }
-                if active {
-                    unsafe {
-                        self.rt.FillEllipse(
-                            &D2D1_ELLIPSE { point: pt(row.x + 10.0, row.y + row.h * 0.5), radiusX: 3.0, radiusY: 3.0 },
-                            self.solid(self.active_tint_color()),
-                        );
+        if filtered_indices.is_empty() && !query_norm.is_empty() {
+            self.draw_text(
+                tr(lang, "一致するファイルがありません", "No matching files"),
+                &self.res.fmt_small_center,
+                list_area,
+                rgba(0.84, 0.88, 0.96, 0.64),
+            );
+        } else {
+            let mut y = list_area.y - st.scroll_y;
+            for orig_idx in filtered_indices {
+                let path = &playlist.items[orig_idx];
+                let row = RectF::new(list_area.x, y + 1.0, row_w, row_h - 2.0);
+                if let Some(vis) = row.intersect(list_area) {
+                    let active = orig_idx == playlist.index;
+                    let hov = st.hovered == Some(HitId::PlaylistItem(orig_idx));
+                    if active || hov {
+                        self.draw_button_bg(row, 8.0, hov, active, false, false, false);
                     }
+                    if active {
+                        unsafe {
+                            self.rt.FillEllipse(
+                                &D2D1_ELLIPSE { point: pt(row.x + 10.0, row.y + row.h * 0.5), radiusX: 3.0, radiusY: 3.0 },
+                                self.solid(self.active_tint_color()),
+                            );
+                        }
+                    }
+                    self.draw_text_tabular(
+                        &format!("{}", orig_idx + 1),
+                        &self.res.fmt_small_right,
+                        RectF::new(row.x + 14.0, row.y, 26.0, row.h),
+                        if active { self.active_tint_color() } else { rgba(0.80, 0.84, 0.92, 0.60) },
+                    );
+                    let name = playlist
+                        .meta
+                        .get(orig_idx)
+                        .map(|m| m.name.as_str())
+                        .or_else(|| path.file_name().and_then(|s| s.to_str()))
+                        .unwrap_or("");
+                    let name_w = (row.w - 54.0).max(40.0);
+                    let disp = self.res.middle_ellipsis(name, name_w, &self.res.fmt_small);
+                    self.draw_text(
+                        &disp,
+                        &self.res.fmt_small,
+                        RectF::new(row.x + 46.0, row.y, name_w, row.h),
+                        if active { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.92, 0.95, 1.0, 0.88) },
+                    );
+                    st.hits.push(HitBox { id: HitId::PlaylistItem(orig_idx), rect: vis });
                 }
-                self.draw_text_tabular(
-                    &format!("{}", i + 1),
-                    &self.res.fmt_small_right,
-                    RectF::new(row.x + 14.0, row.y, 26.0, row.h),
-                    if active { self.active_tint_color() } else { rgba(0.80, 0.84, 0.92, 0.60) },
-                );
-                let name = playlist
-                    .meta
-                    .get(i)
-                    .map(|m| m.name.as_str())
-                    .or_else(|| path.file_name().and_then(|s| s.to_str()))
-                    .unwrap_or("");
-                let name_w = (row.w - 54.0).max(40.0);
-                let disp = self.res.middle_ellipsis(name, name_w, &self.res.fmt_small);
-                self.draw_text(
-                    &disp,
-                    &self.res.fmt_small,
-                    RectF::new(row.x + 46.0, row.y, name_w, row.h),
-                    if active { rgba(1.0, 1.0, 1.0, 0.99) } else { rgba(0.92, 0.95, 1.0, 0.88) },
-                );
-                st.hits.push(HitBox { id: HitId::PlaylistItem(i), rect: vis });
+                y += row_h;
             }
-            y += row_h;
         }
         unsafe {
             self.rt.PopAxisAlignedClip();
@@ -5539,6 +6057,10 @@ impl<'a> DrawCtx<'a> {
             HitId::ToggleSleepFadeOut => 23,
             HitId::ToggleAudioLimiter => 24,
             HitId::ToggleSeparateModeState => 25,
+            HitId::ToggleAudioMicroFade => 26,
+            HitId::ToggleHoldSpeed => 27,
+            HitId::ToggleSmoothZoomPan => 28,
+            HitId::ToggleHighRefreshAnim => 29,
             _ => 47,
         }
     }
@@ -5789,8 +6311,8 @@ impl<'a> DrawCtx<'a> {
     fn draw_tab_playback(&self, body: RectF, cfg: &AppConfig, st: &mut SettingsState) {
         let lang = cfg.ui_language;
         let en = is_en(lang);
-        // Sections: 5 headers (26+4*32=154) + 10 seg rows (420) + 7 compact toggles (280) + 4 color sliders (160) + sleep card (106) + pad
-        let content_h = 158.0 + 10.0 * 42.0 + 7.0 * 40.0 + 4.0 * 40.0 + 106.0 + 20.0;
+        // Sections: 5 headers (26+4*32=154) + 11 seg rows (462) + 9 compact toggles (360) + 4 color sliders (160) + sleep card (106) + pad
+        let content_h = 158.0 + 11.0 * 42.0 + 9.0 * 40.0 + 4.0 * 40.0 + 106.0 + 20.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -5864,6 +6386,38 @@ impl<'a> DrawCtx<'a> {
             x, row_w, y, &edge_lbl, &edge_hint,
             cfg.edge_dblclick_seek, HitId::ToggleEdgeDblClickSeek, body, st,
         );
+        let strict_lock_top = cfg.bit_perfect_mode == BitPerfectMode::Strict;
+        let hold_disabled = if strict_lock_top {
+            Some(tr(lang, "厳密ビットパーフェクト有効中は再生速度 1.00x 固定のため無効", "Disabled while Strict Bit-Perfect locks playback speed at 1.00x"))
+        } else {
+            None
+        };
+        y = self.draw_toggle_row_ex(
+            x, row_w, y,
+            tr(lang, "長押し倍速再生", "Hold-to-Speedup"),
+            tr(lang, "動画画面の左クリック長押しまたは Space 長押し中だけ一時的に倍速再生", "Hold left-click on video or Spacebar while playing to temporarily speed up"),
+            hold_disabled,
+            cfg.hold_speed_enabled, HitId::ToggleHoldSpeed, body, st,
+        );
+        let hold_rate_disabled = if strict_lock_top {
+            hold_disabled
+        } else if !cfg.hold_speed_enabled {
+            Some(tr(lang, "長押し倍速再生がオフのため無効", "Enable Hold-to-Speedup to configure speed"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            35, x, row_w, y, tr(lang, "長押し時の倍速", "Hold Speed Rate"),
+            tr(lang, "長押し中に適用する再生速度", "Temporary playback rate while holding click or Spacebar"),
+            hold_rate_disabled, (cfg.hold_speed_rate * 100.0).round() as u32,
+            &[
+                (150, "1.5x", HitId::SetHoldSpeedRate(150)),
+                (200, "2.0x", HitId::SetHoldSpeedRate(200)),
+                (250, "2.5x", HitId::SetHoldSpeedRate(250)),
+                (300, "3.0x", HitId::SetHoldSpeedRate(300)),
+            ],
+            body, st,
+        );
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "動作・画質", "Playback & Video"), true, body);
         y = self.draw_segmented_row_ex(
@@ -5923,6 +6477,12 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "ハードウェアデコード", "Hardware Decoding"),
             tr(lang, "GPU (D3D11VA) を使用して低負荷・省電力で動画をデコード", "Use GPU D3D11VA decoding for lower CPU and power usage"),
             cfg.hwdec_enabled, HitId::ToggleHwdec, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
+            tr(lang, "滑らかなズーム・パン", "Smooth Zoom & Pan"),
+            tr(lang, "静止画・動画の拡大縮小とドラッグ移動に慣性スプリング補間を適用", "Apply spring interpolation and gentle inertia to zoom and pan"),
+            cfg.smooth_zoom_pan, HitId::ToggleSmoothZoomPan, body, st,
         );
 
         let color_hdr_y = y;
@@ -6169,9 +6729,9 @@ impl<'a> DrawCtx<'a> {
             0.0
         };
         // 5 headers (154) + device row (44 + dropdown) + signal card (72)
-        // + 17 seg rows (714) + EQ preset grid (86) + EQ studio (eq_card_h + 10) + 8 compact toggles (320) + pad (20)
+        // + 18 seg rows (756) + EQ preset grid (86) + EQ studio (eq_card_h + 10) + 9 compact toggles (360) + pad (20)
         let content_h =
-            154.0 + 44.0 + dev_dropdown_h + 72.0 + 17.0 * 42.0 + 86.0 + eq_card_h + 10.0 + 8.0 * 40.0 + 20.0;
+            154.0 + 44.0 + dev_dropdown_h + 72.0 + 18.0 * 42.0 + 86.0 + eq_card_h + 10.0 + 9.0 * 40.0 + 20.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -6810,6 +7370,27 @@ impl<'a> DrawCtx<'a> {
             tr(lang, "前回の音量を記憶", "Remember Volume"),
             tr(lang, "終了時の音量・ミュート状態を次回起動時に復元", "Restore last volume and mute state on startup"),
             cfg.remember_volume, HitId::ToggleRememberVolume, body, st,
+        );
+        let curve_disabled = if strict_on {
+            Some(tr(lang, "厳密ビットパーフェクト有効中は音量 100% 固定のため無効", "Disabled while Strict Bit-Perfect locks volume at 100%"))
+        } else {
+            None
+        };
+        y = self.draw_segmented_row_ex(
+            36, x, row_w, y, tr(lang, "音量カーブ", "Volume Curve"),
+            tr(lang, "対数カーブは小音量域の微調整を聴感上なめらかにします", "Logarithmic curve gives finer perceptual control at low volumes"),
+            curve_disabled, cfg.volume_curve,
+            &[
+                (VolumeCurve::Linear, VolumeCurve::Linear.label(lang), HitId::SetVolumeCurve(VolumeCurve::Linear)),
+                (VolumeCurve::Logarithmic, VolumeCurve::Logarithmic.label(lang), HitId::SetVolumeCurve(VolumeCurve::Logarithmic)),
+            ],
+            body, st,
+        );
+        y = self.draw_toggle_row_ex(
+            x, row_w, y,
+            tr(lang, "停止・ミュート時のマイクロフェード", "Pause / Mute Micro-Fade"),
+            tr(lang, "再生/一時停止・ミュート時に約 70ms の極短フェードでプチノイズを防止", "Apply a ~70ms micro-fade on pause/resume/mute to prevent audio clicks"),
+            bp_reason, cfg.audio_micro_fade, HitId::ToggleAudioMicroFade, body, st,
         );
 
         y = self.draw_settings_section_header(x, y, row_w, tr(lang, "ビジュアライザ", "Audio Visualizer"), true, body);
@@ -7606,8 +8187,8 @@ impl<'a> DrawCtx<'a> {
         };
         let picker_h = if st.accent_picker_open { 134.0 } else { 0.0 };
         let editor_h = 178.0 + tray_h;
-        // 3 headers (90) + 8 rows (7 seg + accent = 336) + picker + 6 compact toggles (240) + editor + pad
-        let content_h = 92.0 + 8.0 * 42.0 + picker_h + 6.0 * 40.0 + editor_h + 16.0;
+        // 3 headers (90) + 8 rows (7 seg + accent = 336) + picker + 7 compact toggles (280) + editor + pad
+        let content_h = 92.0 + 8.0 * 42.0 + picker_h + 7.0 * 40.0 + editor_h + 16.0;
         self.prepare_settings_scroll(body, content_h, st);
         let row_w = if st.max_scroll_y > 1.0 { body.w - 14.0 } else { body.w };
         let x = body.x;
@@ -7915,6 +8496,12 @@ impl<'a> DrawCtx<'a> {
         );
         y = self.draw_toggle_row(
             x, row_w, y,
+            tr(lang, "高リフレッシュレート描画 (120Hz+)", "High-Refresh Animations (120Hz+)"),
+            tr(lang, "120Hz / 144Hz モニタ接続時に UI アニメーションを最大 120fps で滑らかに描画（静止時は 0Hz）", "Render UI animations up to 120fps on 120Hz+ displays (0Hz when idle)"),
+            cfg.high_refresh_anim, HitId::ToggleHighRefreshAnim, body, st,
+        );
+        y = self.draw_toggle_row(
+            x, row_w, y,
             tr(lang, "波形シークバー", "Wavy Seekbar"),
             tr(lang, "再生中のシークバー進行部分を滑らかに波打たせる", "Animate seekbar progress with a smooth wave while playing"),
             cfg.wavy_seekbar, HitId::ToggleWavySeekbar, body, st,
@@ -8037,8 +8624,8 @@ impl<'a> DrawCtx<'a> {
 
         let p_placed = Self::layout_3zone_horizontal(
             active_slots,
-            preview.x + 12.0,
-            preview.w - 24.0,
+            preview.x + 16.0,
+            preview.w - 32.0,
             4.0,
             |item| match item {
                 ControlBarItem::PlayPause => 34.0,
@@ -8865,7 +9452,16 @@ impl<'a> DrawCtx<'a> {
             self.rt.FillRoundedRectangle(&rr(tr, th * 0.5), self.solid(track_col));
 
             let eff = if muted { 0.0 } else { (disp_vol / vol_max.max(100.0)).clamp(0.0, 1.0) as f32 };
-            let fw = tr.w * eff;
+            let kr_base = 3.5_f32.min(tr.w * 0.5);
+            let span = (tr.w - kr_base * 2.0).max(0.0);
+            let knob_x = tr.x + kr_base + span * eff;
+            let fw = if eff >= 0.999 {
+                tr.w
+            } else if eff <= 0.001 {
+                0.0
+            } else {
+                (knob_x - tr.x).clamp(0.0, tr.w)
+            };
             if fw > 0.5 {
                 let color = if disp_vol > 100.5 && !muted {
                     lerp_col(rgba(1.0, 0.80, 0.42, 0.96), rgba(0.84, 0.50, 0.05, 0.95), self.light_factor())
@@ -8877,16 +9473,16 @@ impl<'a> DrawCtx<'a> {
                 self.rt.FillRoundedRectangle(&rr(RectF::new(tr.x, tr.y, fw, th), th * 0.5), self.solid(color));
             }
 
-            // Crisp 100% nominal notch drawn above progress fill so it stays legible during >100% boost
+            // Crisp 100% nominal notch drawn on the exact same travel span as the knob
             if vol_max > 105.0 {
-                let nx = tr.x + tr.w * (100.0 / vol_max) as f32;
+                let nx = tr.x + kr_base + span * (100.0 / vol_max) as f32;
                 let notch_bg = lerp_col(rgba(0.0, 0.0, 0.0, 0.42), rgba(1.0, 1.0, 1.0, 0.55), self.light_factor());
                 let notch_fg = lerp_col(rgba(1.0, 1.0, 1.0, 0.88), rgba(0.06, 0.08, 0.14, 0.82), self.light_factor());
                 self.rt.DrawLine(pt(nx, tr.y - 3.2), pt(nx, tr.bottom() + 3.2), self.solid(notch_bg), 2.8, None);
                 self.rt.DrawLine(pt(nx, tr.y - 3.0), pt(nx, tr.bottom() + 3.0), self.solid(notch_fg), 1.4, None);
             }
 
-            let kr = lerp_f(3.5, 5.8, vt);
+            let kr = lerp_f(3.5, 5.4, vt);
             let knob_col = lerp_col(
                 rgba(1.0, 1.0, 1.0, lerp_f(0.90, 0.99, vt)),
                 rgba(0.06, 0.08, 0.14, 0.94),
@@ -8894,12 +9490,12 @@ impl<'a> DrawCtx<'a> {
             );
             if self.is_liquid() && self.light_factor() < 0.5 {
                 self.rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: pt(tr.x + fw, tr.y + th * 0.5 + 0.9), radiusX: kr + 0.4, radiusY: kr + 0.4 },
+                    &D2D1_ELLIPSE { point: pt(knob_x, tr.y + th * 0.5 + 0.9), radiusX: kr + 0.4, radiusY: kr + 0.4 },
                     self.solid(rgba(0.0, 0.0, 0.0, 0.28 * (1.0 - self.light_factor()))),
                 );
             }
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(tr.x + fw, tr.y + th * 0.5), radiusX: kr, radiusY: kr },
+                &D2D1_ELLIPSE { point: pt(knob_x, tr.y + th * 0.5), radiusX: kr, radiusY: kr },
                 self.solid(knob_col),
             );
         }
@@ -8925,7 +9521,16 @@ impl<'a> DrawCtx<'a> {
             self.rt.FillRoundedRectangle(&rr(tr, tw * 0.5), self.solid(track_col));
 
             let eff = if muted { 0.0 } else { (disp_vol / vol_max.max(100.0)).clamp(0.0, 1.0) as f32 };
-            let fh = tr.h * eff;
+            let kr_base = 3.5_f32.min(tr.h * 0.5);
+            let span = (tr.h - kr_base * 2.0).max(0.0);
+            let knob_y = tr.bottom() - kr_base - span * eff;
+            let fh = if eff >= 0.999 {
+                tr.h
+            } else if eff <= 0.001 {
+                0.0
+            } else {
+                (tr.bottom() - knob_y).clamp(0.0, tr.h)
+            };
             if fh > 0.5 {
                 let color = if disp_vol > 100.5 && !muted {
                     lerp_col(rgba(1.0, 0.80, 0.42, 0.96), rgba(0.84, 0.50, 0.05, 0.95), self.light_factor())
@@ -8937,18 +9542,18 @@ impl<'a> DrawCtx<'a> {
                 self.rt.FillRoundedRectangle(&rr(RectF::new(tr.x, tr.bottom() - fh, tw, fh), tw * 0.5), self.solid(color));
             }
             if vol_max > 105.0 {
-                let ny = tr.bottom() - tr.h * (100.0 / vol_max) as f32;
+                let ny = tr.bottom() - kr_base - span * (100.0 / vol_max) as f32;
                 let notch_fg = lerp_col(rgba(1.0, 1.0, 1.0, 0.88), rgba(0.06, 0.08, 0.14, 0.82), self.light_factor());
                 self.rt.DrawLine(pt(tr.x - 3.0, ny), pt(tr.right() + 3.0, ny), self.solid(notch_fg), 1.4, None);
             }
-            let kr = lerp_f(3.5, 5.5, vt);
+            let kr = lerp_f(3.5, 5.2, vt);
             let knob_col = lerp_col(
                 rgba(1.0, 1.0, 1.0, lerp_f(0.90, 0.99, vt)),
                 rgba(0.06, 0.08, 0.14, 0.94),
                 self.light_factor(),
             );
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(tr.x + tw * 0.5, tr.bottom() - fh), radiusX: kr, radiusY: kr },
+                &D2D1_ELLIPSE { point: pt(tr.x + tw * 0.5, knob_y), radiusX: kr, radiusY: kr },
                 self.solid(knob_col),
             );
         }
@@ -8956,6 +9561,7 @@ impl<'a> DrawCtx<'a> {
 
     fn draw_chrome_icon(&self, id: &HitId, cx: f32, cy: f32, maximized: bool, ic: D2D1_COLOR_F) {
         match id {
+            HitId::BtnPip => self.draw_icon_pip(cx, cy, ic),
             HitId::BtnPin => self.draw_icon_pin(cx, cy, ic),
             HitId::BtnSettings => self.draw_icon_gear(cx, cy, ic),
             HitId::BtnMinimize => self.draw_icon_minimize(cx, cy, ic),
@@ -9432,6 +10038,37 @@ impl<'a> DrawCtx<'a> {
             }
         });
     }
+
+    fn draw_icon_pip(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.shadowed(color, |oy, c| unsafe {
+            let cy = cy + oy;
+            let b = self.solid(c);
+            let outer = RectF::new(cx - 6.2, cy - 4.6, 12.4, 9.2);
+            self.rt.DrawRoundedRectangle(&rr(outer, 1.8), b, 1.3, &self.res.stroke_round);
+            let mini = RectF::new(cx - 0.2, cy + 0.1, 4.8, 3.2);
+            self.rt.FillRoundedRectangle(&rr(mini, 0.9), b);
+        });
+    }
+
+    fn draw_icon_search(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.shadowed(color, |oy, c| unsafe {
+            let cy = cy + oy;
+            let b = self.solid(c);
+            self.rt.DrawEllipse(
+                &D2D1_ELLIPSE { point: pt(cx - 1.2, cy - 1.2), radiusX: 4.0, radiusY: 4.0 },
+                b,
+                1.35,
+                None,
+            );
+            self.rt.DrawLine(
+                pt(cx + 1.8, cy + 1.8),
+                pt(cx + 5.0, cy + 5.0),
+                b,
+                1.45,
+                &self.res.stroke_round,
+            );
+        });
+    }
 }
 
 fn make_format(
@@ -9701,10 +10338,14 @@ mod ui_snapshot_tests {
 
             let gpu = TestGpuTarget::create(d3d, d2d_dev, pw, ph).expect("gpu target");
             assert!(shader.blit_canvas_layer0_to_rtv(d3d_ctx, &gpu.rtv, pw, ph));
-            for card in cards {
-                assert!(shader.render_in_window_glass_to_rtv(
-                    d3d_ctx, &gpu.rtv, pw, ph, self.scale, card.rect_dip, &card.params,
-                ));
+            let mut shader_drawn = false;
+            if self.theme != UiTheme::Solid && !cards.is_empty() {
+                shader_drawn = true;
+                for card in cards {
+                    assert!(shader.render_in_window_glass_to_rtv(
+                        d3d_ctx, &gpu.rtv, pw, ph, self.scale, card.rect_dip, &card.params,
+                    ));
+                }
             }
 
             unsafe {
@@ -9719,7 +10360,8 @@ mod ui_snapshot_tests {
                     brush: &gpu.brush,
                     theme: self.theme,
                     light_t: 0.0,
-                    shader_glass_rendered: true,
+                    shader_glass_rendered: shader_drawn,
+                    layer0_blitted: true,
                     anim: None,
                 };
                 let mut cache = None;
@@ -9750,6 +10392,67 @@ mod ui_snapshot_tests {
                 (self.res.glass_shader.as_mut(), self.res.d3d.as_ref(), self.res.d3d_ctx.as_ref())
             {
                 assert!(sh.capture_texture_as_popup_backdrop(d3d, ctx, &gpu.tex, pw, ph, rc));
+            }
+        }
+
+        fn composite_d2d_overlay<F>(&mut self, draw_fn: F)
+        where
+            F: FnOnce(&DrawCtx, f32, f32),
+        {
+            use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
+            let pw = self.w as u32;
+            let ph = self.h as u32;
+            let lw = self.w as f32 / self.scale;
+            let lh = self.h as f32 / self.scale;
+            let d3d = self.res.d3d.as_ref().expect("d3d");
+            let d3d_ctx = self.res.d3d_ctx.as_ref().expect("d3d_ctx");
+            let d2d_dev = self.res.d2d_device.as_ref().expect("d2d_dev");
+            let gpu = TestGpuTarget::create(d3d, d2d_dev, pw, ph).expect("gpu target");
+            unsafe {
+                let rt_base: ID2D1RenderTarget = gpu.d2d_ctx.cast().expect("rt");
+                rt_base.BeginDraw();
+                rt_base.SetTransform(&Matrix3x2::identity());
+                rt_base.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                rt_base.SetTransform(&Matrix3x2 {
+                    M11: self.scale, M12: 0.0, M21: 0.0, M22: self.scale, M31: 0.0, M32: 0.0,
+                });
+                let ctx = DrawCtx {
+                    res: &self.res,
+                    rt: &rt_base,
+                    brush: &gpu.brush,
+                    theme: self.theme,
+                    light_t: 0.0,
+                    shader_glass_rendered: false,
+                    layer0_blitted: false,
+                    anim: None,
+                };
+                draw_fn(&ctx, lw, lh);
+                rt_base.EndDraw(None, None).expect("enddraw");
+
+                d3d_ctx.CopyResource(&gpu.staging, &gpu.tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                d3d_ctx.Map(&gpu.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).expect("map");
+                let pitch = mapped.RowPitch as usize;
+                let base = mapped.pData as *const u8;
+                for y in 0..self.h {
+                    for x in 0..self.w {
+                        let off = y * pitch + x * 4;
+                        let sa = *base.add(off + 3) as f32 / 255.0;
+                        if sa <= 0.001 {
+                            continue;
+                        }
+                        let sr = *base.add(off + 2) as f32;
+                        let sg = *base.add(off + 1) as f32;
+                        let sb = *base.add(off) as f32;
+                        let oi = (y * self.w + x) * 4;
+                        let inv = 1.0 - sa;
+                        self.out[oi] = (sr + self.out[oi] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        self.out[oi + 1] = (sg + self.out[oi + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        self.out[oi + 2] = (sb + self.out[oi + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        self.out[oi + 3] = 255;
+                    }
+                }
+                d3d_ctx.Unmap(&gpu.staging, 0);
             }
         }
 
@@ -9885,6 +10588,7 @@ mod ui_snapshot_tests {
                     theme: self.theme,
                     light_t,
                     shader_glass_rendered: true,
+                    layer0_blitted: false,
                     anim: None,
                 };
                 let mut cache = None;
@@ -10686,6 +11390,7 @@ mod ui_snapshot_tests {
                     theme: ctx.theme,
                     light_t: ctx.light_t,
                     shader_glass_rendered: ctx.shader_glass_rendered,
+                    layer0_blitted: ctx.layer0_blitted,
                     anim: Some(&anim),
                 };
                 anim_ctx.draw_settings_window(w, h, &cfg, cfg_path, &mut st);
@@ -11175,26 +11880,182 @@ mod ui_snapshot_tests {
             c.save(&out_dir.join("43_media_info_english.png"));
         }
 
+        // 50-52. v0.4.2 Multi-size Audio layouts (verifies exact center/edge & seekbar/volume alignment!)
+        for &(aw, ah, fname) in &[
+            (620u32, 440u32, "50_audio_expanded_620x440.png"),
+            (960u32, 620u32, "51_audio_expanded_960x620.png"),
+            (880u32, 220u32, "52_audio_wide_compact_880x220.png"),
+        ] {
+            let bgra = generate_audio_canvas_bgra(aw, ah, audio_meta.cover.as_ref(), cfg.ui_theme);
+            let mut c = OffscreenCanvas::new_opaque_layer0(UiResources::new().unwrap(), aw as usize, ah as usize, 1.0, bgra, cfg.ui_theme, cfg.glass_style);
+            let lay = compute_audio_layout(aw as f32, ah as f32);
+            let (pl_rect, info_rect, _) = compute_audio_top_buttons(&lay, "2 / 10", &c.res);
+            let mut cards = vec![
+                InWindowGlassCard { rect_dip: (lay.chrome_pill.x, lay.chrome_pill.y, lay.chrome_pill.w, lay.chrome_pill.h), params: make_card_gp(lay.chrome_pill.h * 0.5, cfg.ui_theme, cfg.glass_style, None) },
+                InWindowGlassCard { rect_dip: (lay.dock_rect.x, lay.dock_rect.y, lay.dock_rect.w, lay.dock_rect.h), params: make_card_gp(lay.dock_radius, cfg.ui_theme, cfg.glass_style, None) },
+            ];
+            if let Some(r) = pl_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            if let Some(r) = info_rect {
+                cards.push(InWindowGlassCard { rect_dip: (r.x, r.y, r.w, r.h), params: make_card_gp(r.h * 0.5, cfg.ui_theme, cfg.glass_style, None) });
+            }
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.duration = 218.0;
+            pb.time_pos = 74.0;
+            pb.volume = 100.0;
+            let mut ui = UiState::default();
+            c.render_opaque_with_cards(&cards, |ctx, w, h, cache| {
+                ctx.draw_audio_mini_player(w, h, "sample_audio.flac", "2 / 10", true, true, &pb, &audio_meta, &vis_live, &vis_live, &[0.0; VIS_WAVE_SAMPLES], &cfg, false, false, &mut ui, cache);
+            });
+            c.save(&out_dir.join(fname));
+        }
+
+        // 53. Empty screen with UiTheme::Solid + EmptyBgStyle::AnimatedGradient (verifies Layer 0 shows through!)
+        {
+            let mut solid_cfg = cfg.clone();
+            solid_cfg.ui_theme = UiTheme::Solid;
+            solid_cfg.empty_bg = EmptyBgStyle::AnimatedGradient;
+            let mut c = OffscreenCanvas::new_opaque_layer0(
+                UiResources::new().unwrap(),
+                960,
+                540,
+                1.0,
+                generate_empty_canvas_bgra(960, 540, UiTheme::LiquidGlass),
+                UiTheme::Solid,
+                solid_cfg.glass_style,
+            );
+            assert!(c.res.render_empty_bg_to_canvas(640, 360, 2.4, EmptyBgStyle::AnimatedGradient, UiTheme::Solid));
+            let mut hits = Vec::new();
+            c.render_opaque_with_cards(&[], |ctx, w, h, _| {
+                ctx.draw_empty_window(w, h, false, &solid_cfg, None, &mut hits);
+            });
+            c.save(&out_dir.join("53_empty_solid_animated_bg.png"));
+        }
+
+        // 54. Video overlay with PiP chrome button + Seek Ripple (+20s) + Hold-2.0x badge + Fine-scrub 1/2x
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 1120, 630, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut pb = PlaybackState::default();
+            pb.loaded = true;
+            pb.duration = 600.0;
+            pb.time_pos = 210.0;
+            pb.volume = 100.0;
+            let mut ui = UiState::default();
+            ui.dragging_seek = true;
+            ui.fine_scrub_scale = 0.5;
+            ui.pip_active = true;
+            let chrome_w = top_chrome_pill_width(true);
+            c.blit_glass_window(14.0, 12.0, 280.0, 36.0, 18.0, |ctx, w, h, _| {
+                ctx.draw_top_title_pill(w, h, "cinema_demo_4k.mkv", "1 / 4", cfg.glass_style);
+            });
+            c.blit_glass_window(1120.0 - chrome_w - 14.0, 12.0, chrome_w, 36.0, 18.0, |ctx, w, h, _| {
+                let mut ch = Vec::new();
+                ctx.draw_top_chrome_pill_ex(w, h, Some(true), false, false, false, cfg.glass_style, None, &mut ch);
+            });
+            let bar_r = RectF::new((1120.0 - 920.0) * 0.5, 630.0 - 76.0 - 16.0, 920.0, 76.0);
+            c.blit_glass_window(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 22.0, |ctx, w, h, _| {
+                ctx.draw_video_bottom_capsule(w, h, &pb, &cfg, false, true, true, &mut ui);
+            });
+            ui.seek_bar_rect.x += bar_r.x;
+            ui.seek_bar_rect.y += bar_r.y;
+            // Composite seek ripple, hold-speed pill & floating fine-scrub badge outside the bar
+            let rip = SeekRippleState {
+                side: 1,
+                acc_sec: 20,
+                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            };
+            let frac = (pb.time_pos / pb.duration) as f32;
+            c.composite_d2d_overlay(|ctx, w, h| {
+                ctx.draw_seek_ripple_overlay(w, h, &rip, 0.32);
+                ctx.draw_hold_speed_badge(w, 58.0, 2.0, 1.0);
+                ctx.draw_fine_scrub_badge(bar_r, ui.seek_bar_rect, frac, ui.fine_scrub_scale, ControlBarPosition::Bottom, w, h);
+            });
+            c.save(&out_dir.join("54_video_pip_ripple_hold2x.png"));
+        }
+
+        // 55. Playlist panel with incremental search bar active & filtered results
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 600, 560, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut pl = Playlist::default();
+            pl.items = vec![
+                std::path::PathBuf::from("01_Opening_Theme.flac"),
+                std::path::PathBuf::from("02_Midnight_Jazz.flac"),
+                std::path::PathBuf::from("03_Jazz_Reprise.flac"),
+                std::path::PathBuf::from("04_Closing_Credits.flac"),
+            ];
+            pl.index = 1;
+            let mut pst = PlaylistPanelState::default();
+            pst.open = true;
+            pst.search_query = "jazz".into();
+            pst.search_focused = true;
+            c.blit_glass_window_opts(130.0, 60.0, 340.0, 420.0, 16.0, 2, false, None, |ctx, w, h, _| {
+                ctx.draw_playlist_window(w, h, &pl, &cfg, &mut pst);
+            });
+            c.save(&out_dir.join("55_playlist_incremental_search.png"));
+        }
+
         unsafe { CoUninitialize(); }
     }
 
     #[test]
     fn audio_responsive_layout_preserves_wide_title_and_zero_overlap() {
-        for &(w, h) in &[(516.0_f32, 188.0_f32), (600.0, 220.0), (660.0, 260.0), (800.0, 480.0)] {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let res_probe = UiResources::new().expect("UiResources");
+        for &(w, h) in &[
+            (516.0_f32, 188.0_f32),
+            (600.0, 220.0),
+            (660.0, 260.0),
+            (720.0, 260.0),
+            (750.0, 260.0),
+            (880.0, 220.0),
+            (560.0, 340.0),
+            (620.0, 440.0),
+            (800.0, 480.0),
+            (960.0, 620.0),
+            (1180.0, 380.0),
+            (1920.0, 1080.0),
+        ] {
             let lay = compute_audio_layout(w, h);
+            let (_, _, top_right_edge) = compute_audio_top_buttons(&lay, "12 / 99", &res_probe);
             assert!(lay.dock_rect.bottom() <= h + 0.5, "dock bottom overflow at {}x{}", w, h);
             assert!(lay.vis_rect.bottom() <= lay.dock_rect.y + 0.5, "vis overlaps dock at {}x{}", w, h);
             if !lay.expanded {
+                let outer_pad = if h < 215.0 { 12.0_f32 } else { 14.0_f32 };
+                assert!((lay.art_rect.x - outer_pad).abs() < 0.01, "art left pad mismatch at {}x{}", w, h);
+                assert!(((w - lay.chrome_pill.right()) - outer_pad).abs() < 0.01, "chrome right pad mismatch at {}x{}", w, h);
+                assert!((lay.chrome_pill.y - outer_pad).abs() < 0.01, "chrome top pad mismatch at {}x{}", w, h);
+                assert!((lay.dock_rect.x - lay.col_x).abs() < 0.01, "dock left edge must align to col_x at {}x{}", w, h);
+                assert!(((w - lay.dock_rect.right()) - outer_pad).abs() < 0.01, "dock right edge must align to outer_pad at {}x{}", w, h);
+                assert!(((h - lay.dock_rect.bottom()) - outer_pad).abs() < 0.01, "dock bottom edge must align to outer_pad at {}x{}", w, h);
+                assert!((lay.vis_rect.x - lay.col_x).abs() < 0.01 && (lay.vis_rect.right() - lay.dock_rect.right()).abs() < 0.01, "vis edges must align to column at {}x{}", w, h);
                 assert!(lay.col_w >= 260.0, "right column should stay generous at {}x{}: {}", w, h, lay.col_w);
-                if w < 650.0 {
+                if w < 740.0 {
                     assert!(lay.stacked_header, "narrow compact audio must stack title below top pills at {}x{}", w, h);
                     assert!(lay.title_y >= lay.chrome_pill.bottom(), "stacked title must clear chrome pill at {}x{}", w, h);
+                } else {
+                    let title_w = (top_right_edge - lay.col_x).max(40.0).min(lay.col_w);
+                    assert!(
+                        lay.col_x + title_w <= top_right_edge + 0.01 && title_w >= 140.0,
+                        "unstacked title ({}..{}) must stay clear of top pills ({}) at {}x{}",
+                        lay.col_x,
+                        lay.col_x + title_w,
+                        top_right_edge,
+                        w,
+                        h
+                    );
                 }
                 assert!(lay.sub_y >= lay.title_y + 18.0, "subtitle must not overlap title at {}x{}", w, h);
                 assert!(lay.vis_rect.y >= lay.sub_y + 16.0, "visualizer must not overlap subtitle at {}x{}", w, h);
             } else {
+                // Expanded mode: strict center symmetry & exact alignment of vis_rect with dock inner seekbar edges
+                assert!(((lay.dock_rect.x + lay.dock_rect.right()) * 0.5 - w * 0.5).abs() < 0.1, "dock must be centered at {}x{}", w, h);
+                assert!(((lay.art_rect.x + lay.art_rect.right()) * 0.5 - w * 0.5).abs() < 0.1, "art must be centered at {}x{}", w, h);
+                assert!((lay.vis_rect.x - (lay.dock_rect.x + 16.0)).abs() < 0.1, "vis left must match seekbar left at {}x{}", w, h);
+                assert!((lay.vis_rect.right() - (lay.dock_rect.right() - 16.0)).abs() < 0.1, "vis right must match seekbar right at {}x{}", w, h);
                 assert!(lay.art_rect.y >= lay.chrome_pill.bottom(), "expanded art must clear chrome pill at {}x{}", w, h);
-                assert!(lay.sub_y + 18.0 <= lay.vis_rect.y + 2.0, "expanded meta must clear vis at {}x{}", w, h);
+                assert!(lay.sub_y + 18.0 <= lay.vis_rect.y + 1.0, "expanded meta must clear vis at {}x{}", w, h);
             }
             // Verify both short and long Audio toasts never overlap transport dock
             for &tw in &[110.0_f32, 260.0, 320.0] {
@@ -11211,6 +12072,67 @@ mod ui_snapshot_tests {
                 assert!(tr.x >= 0.0 && tr.right() <= w + 0.5, "Audio toast out of horizontal bounds at {}x{}", w, h);
             }
         }
+
+        // Verify seek ripple never panics even on extremely narrow canvas widths (120..265 DIP)
+        let mut narrow = OffscreenCanvas::new(UiResources::new().unwrap(), 160, 120, 1.0, SceneKind::VideoCity, UiTheme::Solid, GlassStyle::Standard);
+        for side in [-1i8, 1i8] {
+            let rip = SeekRippleState {
+                side,
+                acc_sec: side as i32 * 10,
+                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            };
+            narrow.composite_d2d_overlay(|ctx, w, h| {
+                ctx.draw_seek_ripple_overlay(w, h, &rip, 0.4);
+            });
+        }
+        unsafe { CoUninitialize(); }
+    }
+
+    #[test]
+    fn seekbar_and_control_row_edges_align_strictly() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let cfg = AppConfig::default();
+        let mut pb = PlaybackState::default();
+        pb.loaded = true;
+        pb.duration = 200.0;
+        pb.time_pos = 50.0;
+        pb.volume = 100.0;
+
+        // 1. Video bottom bar (920px wide, default layout: Time left, Fullscreen right)
+        {
+            let mut c = OffscreenCanvas::new(UiResources::new().unwrap(), 960, 120, 1.0, SceneKind::VideoCity, cfg.ui_theme, cfg.glass_style);
+            let mut ui = UiState::default();
+            c.blit_glass_window(20.0, 20.0, 920.0, 76.0, 22.0, |ctx, w, h, _| {
+                ctx.draw_video_bottom_capsule(w, h, &pb, &cfg, false, true, true, &mut ui);
+            });
+            let fs_hit = ui.hits_bottom.iter().find(|hb| hb.id == HitId::BtnFullscreen).expect("fs hit");
+            assert!((ui.seek_bar_rect.x - 18.0).abs() < 0.01);
+            assert!((ui.seek_bar_rect.right() - (920.0 - 18.0)).abs() < 0.01);
+            assert!(
+                (fs_hit.rect.right() - ui.seek_bar_rect.right()).abs() < 0.5,
+                "Video rightmost control ({}) must align with seekbar right ({})",
+                fs_hit.rect.right(),
+                ui.seek_bar_rect.right()
+            );
+        }
+
+        // 2. Audio compact dock (516x188, default layout: Volume slider is rightmost item with % hidden)
+        {
+            let bgra = generate_audio_canvas_bgra(516, 188, None, cfg.ui_theme);
+            let mut c = OffscreenCanvas::new_opaque_layer0(UiResources::new().unwrap(), 516, 188, 1.0, bgra, cfg.ui_theme, cfg.glass_style);
+            let mut ui = UiState::default();
+            let meta = AudioMeta::default();
+            c.render_opaque_with_cards(&[], |ctx, w, h, cache| {
+                ctx.draw_audio_mini_player(w, h, "a.flac", "", true, true, &pb, &meta, &[0.0; VIS_BAR_COUNT], &[0.0; VIS_BAR_COUNT], &[0.0; VIS_WAVE_SAMPLES], &cfg, false, false, &mut ui, cache);
+            });
+            assert!(
+                (ui.volume_bar_rect.right() - ui.seek_bar_rect.right()).abs() < 0.5,
+                "Audio compact volume slider right ({}) must align pixel-for-pixel with seekbar right ({})",
+                ui.volume_bar_rect.right(),
+                ui.seek_bar_rect.right()
+            );
+        }
+        unsafe { CoUninitialize(); }
     }
 
     #[test]

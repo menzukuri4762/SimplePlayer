@@ -31,26 +31,28 @@ Inspired by **Apple Liquid Glass** optics and **Android Material** fluid motion,
 
 - **Apple Liquid Glass × Android Material Inspired UI**
   - Custom HLSL SM 4.0 optical glass shaders with refraction, specular highlights, and adaptive ink contrast (`Ultra Clear` / `Clear` / `Standard` / `Subtle`, plus `Dark Smoke` and `Solid` no-transparency modes).
+  - **High-Refresh-Rate Animations** (native 120fps+ pacing on high-Hz displays, automatic 0Hz idle), smooth **Album Art & Accent Color Crossfade**, cursor-anchored **Smooth Zoom & Inertial Pan**, and continuous empty-state gradient animation.
   - Optional **Window Corners** setting: Windows Standard (`8px`), **Match UI (`20px` GPU-antialiased DirectComposition rounded corners)**, or Square (`0px`) — automatically squared when maximized or fullscreen.
   - Dynamic **Album Accent Color** extraction, 6 curated presets, plus a full **Custom HSV Color Picker** with live preview and HEX/HSV readout.
   - Automatic first-launch UI language detection (English by default; automatically selects Japanese when Windows UI language is Japanese, with instant switching in Settings).
-  - Optional Material-style animated wavy seekbar, customizable control bar placement (Bottom / Top / Left / Right), and a live drag-and-drop WYSIWYG layout editor separately for Video and Audio modes.
+  - Optional Material-style animated wavy seekbar, iOS-style **Fine Scrubbing** (`1x` / `1/2x` / `1/4x` precision by dragging away from the seekbar), customizable control bar placement (Bottom / Top / Left / Right), and a live drag-and-drop WYSIWYG layout editor separately for Video and Audio modes.
   - Organized 5-tab Settings window (`Playback` / `Audio` / `Appearance` / `Controls` / `General`) with in-app version badge, hover hint bar, automatic gray-out for mutually exclusive options, and JSON settings export/import.
 
 - **Audiophile Audio Quality, Custom EQ & Music Mode**
   - **Bit-Perfect Output** (`DSP Bypass` or `Strict 100%` with safety pause & volume lock), selectable **WASAPI Exclusive Buffer** (`Default` / `Min` / `Safe 50ms`), **DSD Output** (`PCM` or `DoP` passthrough with automatic fallback), **Audio Output Device** dropdown list, and live **Signal Path Verification** card.
-  - **SoX Audio Upsampling** (strict integer-multiple for 44.1k/48k families up to 768 kHz, or fixed 96k/192k/384k), selectable SoX filter precision (`VHQ 28-bit` / `Chebyshev` / `Ultra 33-bit`), **Gapless Playback**, and **ReplayGain** (`Off` / `Track` / `Album`).
+  - **SoX Audio Upsampling** (strict integer-multiple for 44.1k/48k families up to 768 kHz, or fixed 96k/192k/384k), selectable SoX filter precision (`VHQ 28-bit` / `Chebyshev` / `Ultra 33-bit`), **Gapless Playback**, **Perceptual Logarithmic Volume Curve**, anti-click **Pause/Resume/Mute Micro-Fade** (auto-bypassed in Bit-Perfect/DoP), and **ReplayGain** (`Off` / `Track` / `Album`).
   - **Full Custom EQ Studio**: 7 built-in presets, 10-band GEQ, and up to 24-band **Parametric EQ** (`PK` / `LSC` / `HSC` / `LP` / `HP`) with real-time frequency response graph, auto clip-prevention preamp, double-click 0 dB reset, and **Equalizer APO / AutoEq (`.txt`) & JSON** profile import/export.
-  - **Per-Track Loudness Normalization (ITU-R BS.1770-4 LUFS)** with selectable target (`-14` / `-16` / `-18` / `-23 LUFS`) and zero mid-song pumping (plus legacy dynamic mode), paired with an optional **Peak Limiter (`alimiter`)** for sudden volume spikes.
+  - **Pre-Load Per-Track Loudness Normalization (ITU-R BS.1770-4 LUFS)** with selectable target (`-14` / `-16` / `-18` / `-23 LUFS`), instant pre-load gain application from sample 0 (cache / ReplayGain tags / bounded fast scan) with zero mid-song pumping (plus legacy dynamic mode), paired with an optional **Peak Limiter (`alimiter`)** for sudden volume spikes.
   - Non-destructive **Head/Tail Silence Skip** (preserves mid-track rests; compatible with Bit-Perfect & DoP) and **Sleep Timer** with *Finish Current Track* and *Fade Out* options.
   - Optional **Separate Audio / Video Playback State** (keeps volume, mute, shuffle, loop, and playback speed independent between Music and Video modes).
   - Responsive dedicated Audio mode (`516×188` to fullscreen) with album art drag-swipe track switching, 5 real-time visualizers (`Bars` / `Spectrum` / `Waveform` / `Mirror` / `Mirror FFT`), **Process-Scoped WASAPI Loopback**, and automatic smooth dummy Mirror/Bars fallback when audio capture is unavailable (e.g., WASAPI Exclusive).
   - Press `I` or click the Info button for detailed, localized media metadata (resolution, FPS, codecs, HDR/color space, sample rate, bit depth, bitrates, live signal path, tags) with one-click copy.
 
 - **Everyday Windows Media Replacement**
+  - **One-Click Picture-in-Picture (PiP)** (`Alt+P` or top bar button), **Hold-to-Speedup** (`1.5x`–`3.0x` by holding left-click on video or holding `Space`), and **Accumulated Edge Double-Click Seek** with translucent ripple indicator (`+10s → +20s → +30s`).
   - **Video Color Adjustments** (Brightness, Contrast, Saturation, Gamma) in Settings and the context menu, plus 90° rotation, horizontal flip, and ±50ms audio/subtitle delay sync.
   - **Windows SMTC** integration (volume flyout, lock screen artwork, hardware media keys) and optional **Single Instance Mode** (`--new-window` supported for one-off extra windows).
-  - Double-click left/right screen edges to skip, Loop All / Loop One / Shuffle, sortable folder playlist panel, and dual keybinds (up to 2 keys per action).
+  - Loop All / Loop One / Shuffle, sortable folder playlist panel with **Incremental Search (`Ctrl+F`)**, and dual keybinds (up to 2 keys per action).
   - Automatic **NVIDIA RTX Video Super Resolution (VSR)** when upscaling hardware-decoded video on supported GPUs (transparently falls back on other hardware).
   - Per-user (no UAC/admin required) registration of 60+ video, audio, and image extensions into Windows Default Apps and "Open With".
   - Optional in-app **GitHub Releases Updater** (disabled by default; manual "Check Now" or opt-in startup check). Verifies `SHA256SUMS.txt` + `update-manifest.json` over TLS 1.2/1.3 from official GitHub domains and performs fast EXE-only portable updates unless `libmpv-2.dll` or license files changed.
@@ -107,25 +109,27 @@ UI は **Apple の Liquid Glass** の透明感・光学的なガラス表現と�
 
 - **Apple Liquid Glass × Android Material 着想の UI**
   - カスタム HLSL シェーダによる屈折・光沢・エッジ表現を備えた Liquid Glass UI（`透明` / `クリア` / `標準` / `濃いめ` の 4 段階の透け感、`ダークスモーク`、`透過オフ` を切替可能）。
+  - **高リフレッシュレート対応アニメーション**（高 Hz 環境で最大 120fps+、アイドル時は 0Hz）、滑らかな**アルバムアート＆アクセント色クロスフェード**、カーソル起点の**スムーズズーム＆慣性パン**、未読込み時の常時アニメーション背景に対応。
   - メインウィンドウの角丸設定に対応（Windows 標準 `8px` / UI に合わせる `20px` の DirectComposition 角丸 / 角丸なし `0px`、最大化・全画面時は自動で直角）。
   - アルバムアートから自動で主色を抽出して連動するアクセントカラー、6 色プリセット、およびリアルタイム反映の**カスタム HSV カラーピッカー**に対応。
   - 初回起動時は Windows の表示言語が日本語なら日本語、それ以外は英語を自動選択（設定から即時切替可能）。
-  - 再生中に波打つ Android Material 風の波形シークバー（オン／オフ切替可能）、コントロールバー位置の上・下・左・右切替、動画・音楽モード別のドラッグ＆ドロップ WYSIWYG レイアウト編集に対応。
+  - 再生中に波打つ Android Material 風の波形シークバー（オン／オフ切替可能）、ドラッグ距離で精度を切り替える iOS 風**精密シーク**（`1x` / `1/2x` / `1/4x`）、コントロールバー位置の上・下・左・右切替、動画・音楽モード別のドラッグ＆ドロップ WYSIWYG レイアウト編集に対応。
   - アプリ内バージョン表記、ホバーヒントバー、排他項目の自動グレーアウトを備えた 5 タブ設定画面（`再生` / `音声` / `外観` / `操作` / `一般`）と JSON 設定インポート／エクスポート。
 
 - **高音質再生・カスタム EQ・音楽モード**
   - **ビットパーフェクト再生**（`DSP バイパス` / `厳密 100%`・安全一時停止ガード付き）、**WASAPI 排他バッファ選択**（標準 / 最小 / 安定 50ms）、**DSD 出力**（`PCM 変換` / `DoP (WASAPI 排他)` パススルー＋自動フォールバック）、**出力デバイス一覧選択**、およびリアルタイムの**シグナルパス検証表示**を搭載。
-  - **SoX 音声アップサンプリング**（44.1k/48k 系の厳密整数倍・上限最大 768kHz、または固定 96k/192k/384k）、SoX フィルタ精度選択（`VHQ 28bit` / `Chebyshev` / `Ultra 33bit`）、**ギャップレス再生**、**ReplayGain**（オフ / トラック / アルバム）。
+  - **SoX 音声アップサンプリング**（44.1k/48k 系の厳密整数倍・上限最大 768kHz、または固定 96k/192k/384k）、SoX フィルタ精度選択（`VHQ 28bit` / `Chebyshev` / `Ultra 33bit`）、**ギャップレス再生**、聴感に自然な**対数音量カーブ**、クリックノイズを防ぐ**一時停止／ミュート時マイクロフェード**（ビットパーフェクト／DoP 中は自動バイパス）、**ReplayGain**（オフ / トラック / アルバム）。
   - **自由な EQ スタジオ**: 内蔵 7 プリセットに加え、10 バンド GEQ と最大 24 バンドの**パラメトリック EQ**（`PK` / `LSC` / `HSC` / `LP` / `HP`）、リアルタイム周波数応答グラフ、自動クリップ防止プリゲイン、ダブルクリック 0 dB リセット、**Equalizer APO / AutoEq（`.txt`）・JSON プロファイル読込／書出**に対応。
-  - **曲ごと音量正規化（ITU-R BS.1770-4 LUFS）**（基準音量 `-14` / `-16` / `-18` / `-23 LUFS` 選択可・曲中変動なし／従来の動的モードも選択可）と、突発的な大音量を抑える**爆音抑制リミッター（`alimiter`）**を搭載。
+  - **先読み対応の曲ごと音量正規化（ITU-R BS.1770-4 LUFS）**（基準音量 `-14` / `-16` / `-18` / `-23 LUFS` 選択可。キャッシュ／ReplayGain タグ／高速先読み解析により再生 0ms から曲中変動なしで一定適用／従来の動的モードも選択可）と、突発的な大音量を抑える**爆音抑制リミッター（`alimiter`）**を搭載。
   - 曲中の無音は維持する**先頭・末尾の無音スキップ**（ビットパーフェクト／DoP 併用可）、**スリープタイマー**（曲の最後まで再生・曲末フェードアウト・元音量自動復元）、**音楽・動画モード別の再生状態分離**（音量・ミュート・シャッフル・ループ・再生速度）に対応。
   - 最小サイズ（`516×188`）から拡大・全画面まで自動最適化する音楽モード、アルバムアートスワイプ曲送り、5 種類の波形ビジュアライザ、プロセス単位 WASAPI ループバック、および排他出力等で音声取得不可時の滑らかなダミーミラー／バー自動フォールバックを備えます。
   - `I` キーや情報ボタンから日本語／英語対応の詳細メタデータ・実測シグナルパスを確認・コピー可能。
 
 - **快適な操作と Windows 標準置き換え機能**
+  - **ワンクリック PiP（ピクチャーインピクチャー）**（`Alt+P`／上部バーボタン）、**長押し倍速再生**（動画左クリック長押し・`Space` 長押しで `1.5x`〜`3.0x`）、連続スキップ積算＆半透明リプル演出（`+10s → +20s → +30s`）付きの**画面端ダブルタップシーク**に対応。
   - **映像カラー調整**（明るさ・コントラスト・彩度・ガンマ）、動画・静止画の 90° 回転／左右反転、音声・字幕タイミングの ±50ms 微調整に対応。
   - Windows システムメディアコントロール（SMTC）連携、単一ウィンドウ（シングルインスタンス）モード切替（`--new-window` 対応）。
-  - 画面左右端ダブルタップスキップ、全ループ／1 曲ループ／シャッフル、フォルダ内プレイリスト表示・並び替え、1 操作につき最大 2 キーのキーバインド設定。
+  - 全ループ／1 曲ループ／シャッフル、**インクリメンタル検索（`Ctrl+F`）**・並び替え対応のフォルダ内プレイリストパネル、1 操作につき最大 2 キーのキーバインド設定。
   - ハードウェアデコード中の動画拡大再生時には、対応環境で NVIDIA RTX Video Super Resolution (VSR) を自動的に適用します。
   - 管理者権限不要（HKCU）で 60 種以上の拡張子を Windows の「既定のアプリ」「プログラムから開く」へ登録・解除可能。
   - GitHub Releases からのアプリ内アップデート機能を搭載（既定はオフ。TLS 1.2/1.3 + `SHA256SUMS.txt` / `update-manifest.json` 検証付きで、ポータブル版は通常 `simpleplayer.exe` 単体のみを高速取得）。

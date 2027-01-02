@@ -476,16 +476,16 @@ float4 empty_bg_ps(VSOut inp) : SV_TARGET {
         return float4(saturate(col + dither), 1.0);
     }
 
-    // Commensurate low-frequency harmonic angular speeds (smooth seamless loop at TAU * 64.0)
-    float p1 = t * 0.25;
-    float p2 = t * 0.1875;
-    float p3 = t * 0.3125;
-    float p4 = t * 0.125;
+    // Commensurate fluid harmonic angular speeds (clearly alive & seamless loop at TAU * 64.0)
+    float p1 = t * 0.625;
+    float p2 = t * 0.46875;
+    float p3 = t * 0.78125;
+    float p4 = t * 0.3125;
 
-    float2 c1 = float2(0.32 + 0.22 * sin(p1),          0.42 + 0.18 * cos(p2 + 0.7));
-    float2 c2 = float2(0.70 + 0.20 * cos(p2 + 1.4),    0.58 + 0.20 * sin(p3 + 0.2));
-    float2 c3 = float2(0.52 + 0.26 * sin(p3 + 2.3),    0.26 + 0.16 * cos(p1 + 1.9));
-    float2 c4 = float2(0.84 + 0.10 * sin(p4 + 0.8),    0.10 + 0.08 * cos(p1 + 2.5));
+    float2 c1 = float2(0.32 + 0.25 * sin(p1),          0.42 + 0.22 * cos(p2 + 0.7));
+    float2 c2 = float2(0.70 + 0.24 * cos(p2 + 1.4),    0.58 + 0.22 * sin(p3 + 0.2));
+    float2 c3 = float2(0.50 + 0.28 * sin(p3 + 2.3),    0.26 + 0.18 * cos(p1 + 1.9));
+    float2 c4 = float2(0.84 + 0.14 * sin(p4 + 0.8),    0.14 + 0.10 * cos(p1 + 2.5));
 
     float2 q = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
     float2 q1 = float2((uv.x - c1.x) * aspect, uv.y - c1.y);
@@ -493,19 +493,19 @@ float4 empty_bg_ps(VSOut inp) : SV_TARGET {
     float2 q3 = float2((uv.x - c3.x) * aspect, uv.y - c3.y);
     float2 q4 = float2((uv.x - c4.x) * aspect, uv.y - c4.y);
 
-    float l1 = exp(-dot(q1, q1) * 1.95);
-    float l2 = exp(-dot(q2, q2) * 1.85);
-    float l3 = exp(-dot(q3, q3) * 2.50);
-    float l4 = exp(-dot(q4, q4) * 5.20);
+    float l1 = exp(-dot(q1, q1) * 1.85);
+    float l2 = exp(-dot(q2, q2) * 1.75);
+    float l3 = exp(-dot(q3, q3) * 2.30);
+    float l4 = exp(-dot(q4, q4) * 4.60);
 
-    // Subtle drifting diagonal silk wave passing behind the center drop card for refractive life
-    float wave_y = 0.50 + 0.14 * sin(uv.x * 2.6 + p1 * 1.25) + 0.08 * cos(uv.x * 1.7 - p2);
-    float dw1    = (uv.y - wave_y) * 3.4;
+    // Fluid diagonal silk waves passing behind the center drop card for tangible refractive motion
+    float wave_y = 0.50 + 0.16 * sin(uv.x * 2.8 + p1 * 1.25) + 0.09 * cos(uv.x * 1.8 - p2);
+    float dw1    = (uv.y - wave_y) * 3.1;
     float silk   = exp(-(dw1 * dw1)) * (0.45 + 0.55 * sin(uv.x * 3.14159));
 
-    float wave_y2 = 0.36 + 0.16 * cos(uv.x * 2.2 - p3) - 0.06 * sin(p4);
-    float dw2     = (uv.y - wave_y2) * 4.2;
-    float dx2     = (uv.x - 0.50) * 1.6;
+    float wave_y2 = 0.36 + 0.18 * cos(uv.x * 2.4 - p3) - 0.07 * sin(p4);
+    float dw2     = (uv.y - wave_y2) * 3.8;
+    float dx2     = (uv.x - 0.50) * 1.45;
     float silk2   = exp(-(dw2 * dw2)) * exp(-(dx2 * dx2));
 
     float vig = clamp(1.0 - dot(q, q) * 0.22, 0.72, 1.0);
@@ -513,19 +513,20 @@ float4 empty_bg_ps(VSOut inp) : SV_TARGET {
     if (dark_smoke > 0.5) {
         float3 base_c = lerp(float3(0.043, 0.050, 0.070), float3(0.068, 0.078, 0.106), uv.y * 0.65 + uv.x * 0.35);
         rgb = base_c
-            + l1 * float3(0.055, 0.070, 0.115)
-            + l2 * float3(0.040, 0.065, 0.095)
-            + l3 * float3(0.048, 0.052, 0.086)
-            + silk * float3(0.032, 0.040, 0.062);
+            + l1 * float3(0.095, 0.125, 0.205)
+            + l2 * float3(0.070, 0.120, 0.175)
+            + l3 * float3(0.085, 0.092, 0.165)
+            + silk * float3(0.068, 0.085, 0.130)
+            + silk2 * float3(0.048, 0.065, 0.105);
     } else {
         float3 base_c = lerp(float3(0.034, 0.048, 0.084), float3(0.052, 0.074, 0.132), uv.y * 0.62 + (1.0 - uv.x) * 0.28);
         rgb = base_c
-            + l1 * float3(0.110, 0.215, 0.425)  // deep sapphire
-            + l2 * float3(0.065, 0.235, 0.365)  // indigo-teal
-            + l3 * float3(0.125, 0.145, 0.355)  // cobalt-violet
-            + l4 * float3(0.180, 0.235, 0.355)  // silver-cobalt behind chrome pill
-            + silk * float3(0.078, 0.122, 0.210)
-            + silk2 * float3(0.052, 0.092, 0.165);
+            + l1 * float3(0.130, 0.245, 0.465)  // deep sapphire
+            + l2 * float3(0.085, 0.265, 0.405)  // indigo-teal
+            + l3 * float3(0.145, 0.165, 0.395)  // cobalt-violet
+            + l4 * float3(0.195, 0.255, 0.385)  // silver-cobalt behind chrome pill
+            + silk * float3(0.105, 0.155, 0.255)
+            + silk2 * float3(0.075, 0.120, 0.210);
     }
     rgb = saturate(rgb * vig + dither);
     return float4(rgb, 1.0);
