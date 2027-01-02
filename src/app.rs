@@ -1480,6 +1480,9 @@ impl App {
     }
 
     fn sync_audio_pipeline_live(&mut self, allow_ao_reload: bool, warn_on_vol_lock: bool) {
+        if allow_ao_reload {
+            self.visualizer.invalidate_meter();
+        }
         let was_speed_locked = self.is_audio_speed_locked();
         let outcome = if let Some(p) = self.player.as_mut() {
             Some(p.sync_audio_pipeline(&self.config, allow_ao_reload))

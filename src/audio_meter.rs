@@ -8,15 +8,16 @@ use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    eMultimedia, eRender, ActivateAudioInterfaceAsync, AudioSessionStateActive,
+    AudioSessionStateExpired, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
@@ -51,6 +52,14 @@ impl Drop for DoneGuard {
     }
 }
 
+struct SessionRunningGuard(Arc<AtomicBool>);
+
+impl Drop for SessionRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct LoopbackBuffer {
     samples: VecDeque<f32>,
     sample_rate: u32,
@@ -63,6 +72,7 @@ struct LoopbackCapture {
     buf: Arc<Mutex<LoopbackBuffer>>,
     active: Arc<(Mutex<bool>, Condvar)>,
     process_scoped: Arc<AtomicBool>,
+    session_running: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -78,6 +88,7 @@ impl LoopbackCapture {
         }));
         let active = Arc::new((Mutex::new(false), Condvar::new()));
         let process_scoped = Arc::new(AtomicBool::new(process_scoped_init));
+        let session_running = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(true), Condvar::new()));
 
@@ -86,10 +97,15 @@ impl LoopbackCapture {
             buf,
             active,
             process_scoped,
+            session_running,
             shutdown,
             done,
             thread: Mutex::new(None),
         }
+    }
+
+    fn is_running(&self) -> bool {
+        self.session_running.load(Ordering::Acquire)
     }
 
     fn ensure_thread_started(&self) {
@@ -108,6 +124,7 @@ impl LoopbackCapture {
         let buf_w = Arc::clone(&self.buf);
         let active_w = Arc::clone(&self.active);
         let proc_w = Arc::clone(&self.process_scoped);
+        let run_w = Arc::clone(&self.session_running);
         let shut_w = Arc::clone(&self.shutdown);
         let done_w = Arc::clone(&self.done);
         let pid = self.pid;
@@ -144,7 +161,7 @@ impl LoopbackCapture {
                     }
 
                     // Run WASAPI loopback (process-scoped when enabled & supported, with system fallback)
-                    run_loopback_session(&buf_w, &active_w.0, &proc_w, pid, &shut_w);
+                    run_loopback_session(&buf_w, &active_w.0, &proc_w, &run_w, pid, &shut_w);
                     if !shut_w.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(80));
                     }
@@ -387,6 +404,7 @@ fn run_loopback_session(
     buf: &Mutex<LoopbackBuffer>,
     active_flag: &Mutex<bool>,
     process_scoped: &AtomicBool,
+    session_running: &Arc<AtomicBool>,
     pid: u32,
     shutdown: &AtomicBool,
 ) {
@@ -509,6 +527,8 @@ fn run_loopback_session(
             }
             return;
         }
+        session_running.store(true, Ordering::Release);
+        let _run_guard = SessionRunningGuard(Arc::clone(session_running));
 
         let mut tmp_mono = Vec::with_capacity(512);
         while !shutdown.load(Ordering::Acquire) {
@@ -774,7 +794,7 @@ fn build_band_specs(sample_rate: u32) -> [BandSpec; VIS_BAR_COUNT] {
 }
 
 pub struct AudioVisualizer {
-    meter: Option<IAudioMeterInformation>,
+    meter: Option<(IAudioMeterInformation, IAudioSessionControl2)>,
     loopback: LoopbackCapture,
     last_probe: Instant,
     silent_since: Option<Instant>,
@@ -784,7 +804,8 @@ pub struct AudioVisualizer {
     pub spectrum: [f32; VIS_BAR_COUNT],
     pub waveform: [f32; VIS_WAVE_SAMPLES],
     pub dummy_fallback_active: bool,
-    no_signal_since: Option<Instant>,
+    capture_unavailable_since: Option<Instant>,
+    real_signal_seen: bool,
     band_sr: u32,
     band_specs: [BandSpec; VIS_BAR_COUNT],
     agc_peak: f32,
@@ -806,7 +827,8 @@ impl AudioVisualizer {
             spectrum: [0.0; VIS_BAR_COUNT],
             waveform: [0.0; VIS_WAVE_SAMPLES],
             dummy_fallback_active: false,
-            no_signal_since: None,
+            capture_unavailable_since: None,
+            real_signal_seen: false,
             band_sr: 48_000,
             band_specs: build_band_specs(48_000),
             agc_peak: 0.18,
@@ -819,11 +841,20 @@ impl AudioVisualizer {
         self.loopback.set_process_scoped(enabled);
     }
 
+    /// Invalidates cached WASAPI session meter (call after switching audio output device or exclusive mode).
+    pub fn invalidate_meter(&mut self) {
+        self.meter = None;
+        self.silent_since = None;
+        self.capture_unavailable_since = None;
+        self.real_signal_seen = false;
+        self.last_probe = Instant::now() - Duration::from_secs(5);
+    }
+
     fn ensure_meter(&mut self) {
         if self.meter.is_some() {
             return;
         }
-        if self.last_probe.elapsed().as_millis() < 600 {
+        if self.last_probe.elapsed().as_millis() < 250 {
             return;
         }
         self.last_probe = Instant::now();
@@ -843,7 +874,8 @@ impl AudioVisualizer {
     pub fn reset_visual_energy(&mut self) {
         self.loopback.set_active(false);
         self.silent_since = None;
-        self.no_signal_since = None;
+        self.capture_unavailable_since = None;
+        self.real_signal_seen = false;
         self.dummy_fallback_active = false;
         self.history = [0.0; VIS_BAR_COUNT];
         self.bars = [0.0; VIS_BAR_COUNT];
@@ -851,24 +883,28 @@ impl AudioVisualizer {
         self.waveform = [0.0; VIS_WAVE_SAMPLES];
     }
 
+    fn decay_to_silence(&mut self, active_playing: bool) {
+        self.shape_peak(0.0, active_playing);
+        for i in 0..VIS_BAR_COUNT {
+            self.spectrum[i] *= 0.80;
+            if self.spectrum[i] < 0.004 {
+                self.spectrum[i] = 0.0;
+            }
+        }
+        for v in &mut self.waveform {
+            *v *= 0.76;
+            if v.abs() < 0.004 {
+                *v = 0.0;
+            }
+        }
+    }
+
     pub fn tick(&mut self, active_playing: bool, style: AudioVisStyle, force_dummy: bool) {
         if !active_playing {
             self.loopback.set_active(false);
             self.silent_since = None;
-            self.no_signal_since = None;
-            self.shape_peak(0.0, false);
-            for i in 0..VIS_BAR_COUNT {
-                self.spectrum[i] *= 0.80;
-                if self.spectrum[i] < 0.004 {
-                    self.spectrum[i] = 0.0;
-                }
-            }
-            for v in &mut self.waveform {
-                *v *= 0.76;
-                if v.abs() < 0.004 {
-                    *v = 0.0;
-                }
-            }
+            self.capture_unavailable_since = None;
+            self.decay_to_silence(false);
             if !self.has_visual_energy() {
                 self.dummy_fallback_active = false;
             }
@@ -877,6 +913,8 @@ impl AudioVisualizer {
 
         if force_dummy {
             self.loopback.set_active(false);
+            self.capture_unavailable_since = None;
+            self.real_signal_seen = false;
             self.dummy_fallback_active = true;
             self.animate_dummy();
             return;
@@ -889,16 +927,42 @@ impl AudioVisualizer {
         self.loopback.set_active(need_pcm);
 
         let mut peak = 0.0_f32;
+        let mut meter_ok = false;
         self.ensure_meter();
-        if let Some(m) = &self.meter {
+        if let Some((_, ctrl)) = &self.meter {
+            let state = unsafe { ctrl.GetState() };
+            let expired = matches!(state, Ok(s) if s == AudioSessionStateExpired) || state.is_err();
+            if expired {
+                self.last_probe = Instant::now();
+                self.meter = find_self_session_meter(self.pid);
+                self.silent_since = None;
+            }
+        }
+        if let Some((m, ctrl)) = &self.meter {
             match unsafe { m.GetPeakValue() } {
                 Ok(v) => {
                     peak = v.clamp(0.0, 1.0);
+                    let is_active_sess = matches!(unsafe { ctrl.GetState() }, Ok(s) if s == AudioSessionStateActive);
+                    meter_ok = is_active_sess || peak >= 0.0005;
                     if peak < 0.0005 {
                         let start = *self.silent_since.get_or_insert_with(Instant::now);
-                        if start.elapsed().as_secs() >= 2 {
-                            self.meter = None;
+                        let reprobe_ms: u128 = if is_active_sess { 2000 } else { 600 };
+                        if start.elapsed().as_millis() >= reprobe_ms {
+                            // Re-probe in place without dropping `self.meter` to `None` during genuine silence
+                            self.last_probe = Instant::now();
+                            self.meter = find_self_session_meter(self.pid);
                             self.silent_since = None;
+                            if let Some((ref m2, ref c2)) = self.meter {
+                                if let Ok(v2) = unsafe { m2.GetPeakValue() } {
+                                    peak = v2.clamp(0.0, 1.0);
+                                    meter_ok = matches!(unsafe { c2.GetState() }, Ok(s) if s == AudioSessionStateActive)
+                                        || peak >= 0.0005;
+                                } else {
+                                    meter_ok = false;
+                                }
+                            } else {
+                                meter_ok = false;
+                            }
                         }
                     } else {
                         self.silent_since = None;
@@ -919,34 +983,53 @@ impl AudioVisualizer {
             None
         };
         let mut pcm_peak = 0.0_f32;
-        if let Some((_, true)) = pcm_res {
+        if let Some((_, is_proc)) = pcm_res {
             for &s in &pcm[FFT_SIZE - 512..] {
                 let a = s.abs();
                 if a > pcm_peak {
                     pcm_peak = a;
                 }
             }
-            if pcm_peak > peak {
+            if is_proc && pcm_peak > peak {
                 peak = pcm_peak;
             }
         }
 
+        let loopback_ok = need_pcm && self.loopback.is_running();
+        let pcm_sample = pcm_res.map(|(sr, is_proc)| (&pcm, sr, is_proc, pcm_peak));
+        self.apply_tick_sample(style, meter_ok, loopback_ok, peak, pcm_sample, Instant::now());
+    }
+
+    fn apply_tick_sample(
+        &mut self,
+        style: AudioVisStyle,
+        meter_ok: bool,
+        loopback_ok: bool,
+        peak: f32,
+        pcm_sample: Option<(&[f32; FFT_SIZE], u32, bool, f32)>,
+        now: Instant,
+    ) {
         let self_audible = peak >= 0.0008;
-        let use_pcm_sr = match pcm_res {
-            Some((sr, true)) if pcm_peak >= 0.0004 || self_audible => Some(sr),
-            Some((sr, false)) if self_audible => Some(sr),
+        let pcm_audible = pcm_sample.map(|(_, _, _, pp)| pp >= 0.0004).unwrap_or(false);
+        if self_audible || pcm_audible {
+            self.real_signal_seen = true;
+        }
+
+        let use_pcm = match pcm_sample {
+            Some((pcm, sr, true, pp)) if pp >= 0.0004 || self_audible => Some((pcm, sr)),
+            Some((pcm, sr, false, pp)) if self_audible && pp >= 0.0004 => Some((pcm, sr)),
             _ => None,
         };
 
-        if let Some(sr) = use_pcm_sr {
-            self.no_signal_since = None;
+        if let Some((pcm, sr)) = use_pcm {
+            self.capture_unavailable_since = None;
             self.dummy_fallback_active = false;
             self.shape_peak(peak, true);
-            self.update_from_pcm(&pcm, sr);
+            self.update_from_pcm(pcm, sr);
         } else if self_audible {
-            self.no_signal_since = None;
-            // Real session peak meter works, but loopback PCM is unavailable (e.g., Waveform style cannot render real PCM)
-            self.dummy_fallback_active = style == AudioVisStyle::Waveform;
+            self.capture_unavailable_since = None;
+            // Real session peak meter works, but loopback PCM is unavailable (e.g., Waveform cannot render real PCM)
+            self.dummy_fallback_active = style == AudioVisStyle::Waveform && !loopback_ok;
             self.shape_peak(peak, true);
             if matches!(
                 style,
@@ -958,24 +1041,22 @@ impl AudioVisualizer {
                 }
             }
         } else {
-            // Active playback with no detectable loopback/session signal (WASAPI Exclusive / external routing / capture unavailable)
-            let since = *self.no_signal_since.get_or_insert_with(Instant::now);
-            if since.elapsed().as_millis() >= 650 {
-                self.dummy_fallback_active = true;
-                self.animate_dummy();
-            } else {
-                self.shape_peak(0.0, true);
-                for i in 0..VIS_BAR_COUNT {
-                    self.spectrum[i] *= 0.85;
-                    if self.spectrum[i] < 0.004 {
-                        self.spectrum[i] = 0.0;
-                    }
+            // Silent audio frame: distinguish genuine track silence (capture available -> settle to 0)
+            // from true capture unavailability (no active WASAPI session & no loopback signal -> dummy fallback).
+            let capture_available = meter_ok || (self.real_signal_seen && loopback_ok);
+            if capture_available {
+                self.capture_unavailable_since = None;
+                if !(style == AudioVisStyle::Waveform && !loopback_ok && self.has_visual_energy()) {
+                    self.dummy_fallback_active = false;
                 }
-                for v in &mut self.waveform {
-                    *v *= 0.82;
-                    if v.abs() < 0.004 {
-                        *v = 0.0;
-                    }
+                self.decay_to_silence(true);
+            } else {
+                let since = *self.capture_unavailable_since.get_or_insert(now);
+                if now.saturating_duration_since(since).as_millis() >= 1200 {
+                    self.dummy_fallback_active = true;
+                    self.animate_dummy();
+                } else {
+                    self.decay_to_silence(true);
                 }
             }
         }
@@ -1134,28 +1215,76 @@ impl AudioVisualizer {
     }
 }
 
-fn find_self_session_meter(target_pid: u32) -> Option<IAudioMeterInformation> {
+fn find_self_session_meter_on_device(
+    device: &IMMDevice,
+    target_pid: u32,
+) -> Option<(IAudioMeterInformation, IAudioSessionControl2, bool, f32)> {
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .ok()?;
         let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
         let session_enum = mgr.GetSessionEnumerator().ok()?;
         let count = session_enum.GetCount().ok()?;
+        let mut best: Option<(IAudioMeterInformation, IAudioSessionControl2, bool, f32)> = None;
         for i in 0..count {
             let Ok(ctrl) = session_enum.GetSession(i) else { continue };
             let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
             let Ok(pid) = ctrl2.GetProcessId() else { continue };
-            if pid == target_pid {
-                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
-                    return Some(meter);
+            if pid != target_pid {
+                continue;
+            }
+            let Ok(state) = ctrl2.GetState() else { continue };
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() else { continue };
+            let peak = meter.GetPeakValue().unwrap_or(0.0).clamp(0.0, 1.0);
+            let is_active = state == AudioSessionStateActive;
+            let better = match &best {
+                None => true,
+                Some((_, _, b_active, b_peak)) => {
+                    (is_active && !*b_active) || (is_active == *b_active && peak > *b_peak)
+                }
+            };
+            if better {
+                best = Some((meter, ctrl2, is_active, peak));
+            }
+        }
+        best
+    }
+}
+
+fn find_self_session_meter(
+    target_pid: u32,
+) -> Option<(IAudioMeterInformation, IAudioSessionControl2)> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let mut best: Option<(IAudioMeterInformation, IAudioSessionControl2, bool, f32)> = None;
+        if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            if let Ok(dev_count) = collection.GetCount() {
+                for i in 0..dev_count {
+                    let Ok(device) = collection.Item(i) else { continue };
+                    if let Some(cand) = find_self_session_meter_on_device(&device, target_pid) {
+                        let better = match &best {
+                            None => true,
+                            Some((_, _, b_active, b_peak)) => {
+                                (cand.2 && !*b_active)
+                                    || (cand.2 == *b_active && cand.3 > *b_peak)
+                            }
+                        };
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
                 }
             }
         }
+        if best.is_none() {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                best = find_self_session_meter_on_device(&device, target_pid);
+            }
+        }
+        best.map(|(m, c, _, _)| (m, c))
     }
-    None
 }
 
 #[cfg(test)]
@@ -1259,6 +1388,129 @@ mod tests {
     }
 
     #[test]
+    fn track_silence_never_triggers_dummy_when_capture_is_available() {
+        let silent_pcm = [0.0_f32; FFT_SIZE];
+        let t0 = Instant::now();
+
+        for style in [
+            AudioVisStyle::Bars,
+            AudioVisStyle::MirrorBars,
+            AudioVisStyle::Spectrum,
+            AudioVisStyle::MirrorSpectrum,
+            AudioVisStyle::Waveform,
+        ] {
+            let mut vis = AudioVisualizer::new(false);
+            let need_pcm = matches!(
+                style,
+                AudioVisStyle::Spectrum | AudioVisStyle::Waveform | AudioVisStyle::MirrorSpectrum
+            );
+
+            // Simulate 10 seconds of silence from track start with an active WASAPI session (`meter_ok = true`)
+            for step in 0..600 {
+                let now = t0 + Duration::from_millis(step * 17);
+                let pcm_sample = if need_pcm {
+                    Some((&silent_pcm, 48_000, true, 0.0))
+                } else {
+                    None
+                };
+                vis.apply_tick_sample(style, true, need_pcm, 0.0, pcm_sample, now);
+                assert!(
+                    !vis.dummy_fallback_active,
+                    "style {:?} must NOT activate dummy visualizer during track silence (step={})",
+                    style,
+                    step
+                );
+            }
+            assert!(
+                !vis.has_visual_energy(),
+                "style {:?} should settle cleanly to zero during track silence",
+                style
+            );
+
+            // Now simulate loud music followed by 5 seconds of mid-track silence even if meter temporarily unavailable
+            // while process loopback previously observed real signal
+            let mut tone = [0.0_f32; FFT_SIZE];
+            for (i, s) in tone.iter_mut().enumerate() {
+                *s = (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5;
+            }
+            let t1 = t0 + Duration::from_secs(12);
+            for step in 0..10 {
+                let now = t1 + Duration::from_millis(step * 16);
+                let pcm_sample = if need_pcm {
+                    Some((&tone, 48_000, true, 0.5))
+                } else {
+                    None
+                };
+                vis.apply_tick_sample(style, true, need_pcm, 0.5, pcm_sample, now);
+            }
+            assert!(vis.has_visual_energy());
+            assert!(!vis.dummy_fallback_active);
+
+            let t2 = t1 + Duration::from_millis(200);
+            for step in 0..300 {
+                let now = t2 + Duration::from_millis(step * 17);
+                let pcm_sample = if need_pcm {
+                    Some((&silent_pcm, 48_000, true, 0.0))
+                } else {
+                    None
+                };
+                // Even with meter_ok=false for PCM styles once real_signal_seen && loopback_ok, silence must stay silent
+                vis.apply_tick_sample(style, !need_pcm, need_pcm, 0.0, pcm_sample, now);
+                assert!(
+                    !vis.dummy_fallback_active,
+                    "style {:?} must NOT activate dummy during mid-track silence (step={})",
+                    style,
+                    step
+                );
+            }
+            assert!(
+                !vis.has_visual_energy(),
+                "style {:?} should decay cleanly to zero during mid-track silence",
+                style
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_capture_unavailability_activates_dummy_after_grace_period() {
+        let mut vis = AudioVisualizer::new(false);
+        let t0 = Instant::now();
+
+        // Within startup grace period (< 1200ms), dummy must NOT flash prematurely
+        for step in 0..40 {
+            let now = t0 + Duration::from_millis(step * 25);
+            vis.apply_tick_sample(AudioVisStyle::Waveform, false, false, 0.0, None, now);
+            assert!(!vis.dummy_fallback_active, "must not flash dummy during startup grace period");
+        }
+
+        // After >= 1200ms with no active WASAPI session & no real signal, dummy fallback engages
+        let t_after = t0 + Duration::from_millis(1250);
+        for step in 0..10 {
+            vis.apply_tick_sample(
+                AudioVisStyle::Waveform,
+                false,
+                false,
+                0.0,
+                None,
+                t_after + Duration::from_millis(step * 16),
+            );
+        }
+        assert!(vis.dummy_fallback_active, "genuine capture unavailability must engage dummy fallback");
+        assert!(vis.has_visual_energy());
+
+        // As soon as real WASAPI capture recovers (even on a silent frame), dummy stops cleanly
+        vis.apply_tick_sample(
+            AudioVisStyle::Waveform,
+            true,
+            true,
+            0.0,
+            None,
+            t_after + Duration::from_millis(300),
+        );
+        assert!(!vis.dummy_fallback_active, "recovering active WASAPI capture must disable dummy immediately");
+    }
+
+    #[test]
     fn process_loopback_initializes_on_supported_windows() {
         unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -1295,6 +1547,89 @@ mod tests {
                     let _ = CloseHandle(h);
                 }
             }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn live_wasapi_silent_playback_never_triggers_dummy() {
+        use crate::mpv_ffi::MpvApi;
+        use std::fs;
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let has_render_endpoint = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+                .is_ok();
+            if !has_render_endpoint {
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            }
+            let Ok(api) = MpvApi::load() else {
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            };
+
+            let dir = std::env::temp_dir().join(format!("sp_vis_silent_e2e_{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let wav = dir.join("pure_silence.wav");
+            let sr: u32 = 48_000;
+            let frames = sr * 4;
+            let data_bytes = frames * 4;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 4).to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            buf.resize(44 + data_bytes as usize, 0);
+            fs::write(&wav, &buf).unwrap();
+
+            let handle = (api.create)();
+            assert!(!handle.is_null());
+            api.set_opt_str(handle, "config", "no");
+            api.set_opt_str(handle, "vid", "no");
+            api.set_opt_str(handle, "ao", "wasapi");
+            api.set_opt_str(handle, "audio-exclusive", "no");
+            api.set_opt_str(handle, "volume", "100");
+            assert!((api.initialize)(handle) >= 0);
+            let p_str = wav.to_string_lossy().into_owned();
+            api.cmd(handle, &["loadfile", &p_str, "replace"]);
+
+            let mut vis = AudioVisualizer::new(true);
+            let start = Instant::now();
+            let mut saw_meter = false;
+            while start.elapsed() < Duration::from_millis(2200) {
+                vis.tick(true, AudioVisStyle::Waveform, false);
+                if vis.meter.is_some() {
+                    saw_meter = true;
+                }
+                assert!(
+                    !vis.dummy_fallback_active,
+                    "WASAPI Shared silent playback must NEVER activate dummy visualizer (elapsed={}ms, saw_meter={})",
+                    start.elapsed().as_millis(),
+                    saw_meter
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(saw_meter, "live libmpv WASAPI Shared stream must expose self session meter even during silence");
+            assert!(!vis.has_visual_energy(), "silent playback should have zero visual energy");
+
+            drop(vis);
+            (api.terminate_destroy)(handle);
+            let _ = fs::remove_dir_all(&dir);
             if com_ok {
                 CoUninitialize();
             }
